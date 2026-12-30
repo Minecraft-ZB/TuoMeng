@@ -2,14 +2,28 @@
 
 #include <cstdint>
 #include <optional>
+#include <utility>
 #include <variant>
 
 #include "default_audio_devices.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "microphone_gain.h"
+#include "playback_suppression.h"
+#include "physical_interfaces.h"
 
 namespace {
 using Value = flutter::EncodableValue;
+
+void HandleNetworkMethod(const flutter::MethodCall<Value>& call,
+                         std::unique_ptr<flutter::MethodResult<Value>> result) {
+  if (call.method_name() != "physicalInterfaces") {
+    result->NotImplemented();
+    return;
+  }
+  flutter::EncodableList indices;
+  for (const auto index : PhysicalIpv4Interfaces()) indices.emplace_back(index);
+  result->Success(Value(std::move(indices)));
+}
 
 void HandleAudioMethod(const flutter::MethodCall<Value>& call,
                        std::unique_ptr<flutter::MethodResult<Value>> result) {
@@ -22,6 +36,34 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     result->Success(Value(flutter::EncodableMap{
         {Value("input"), Value(devices->input_id)},
         {Value("output"), Value(devices->output_id)}}));
+    return;
+  }
+  if (call.method_name() == "playbackSuppressionStatus") {
+    result->Success(Value(std::string(tuomeng::PlaybackSuppressionStatus())));
+    return;
+  }
+  if (call.method_name() == "setPlaybackSuppression") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (!args) {
+      result->Error("audio_reference", "Expected playback settings");
+      return;
+    }
+    const auto entry = args->find(Value("enabled"));
+    const auto* enabled = entry == args->end()
+        ? nullptr : std::get_if<bool>(&entry->second);
+    if (!enabled) {
+      result->Error("audio_reference", "Missing enabled flag");
+      return;
+    }
+    const auto output = args->find(Value("outputDeviceId"));
+    const auto* id = output == args->end()
+        ? nullptr : std::get_if<std::string>(&output->second);
+    if (*enabled && !AttachMicrophoneProcessing()) {
+      result->Success(Value(false));
+      return;
+    }
+    result->Success(Value(tuomeng::ConfigurePlaybackSuppression(
+        *enabled, id ? *id : std::string{})));
     return;
   }
   if (call.method_name() == "setMicrophoneGain") {
@@ -62,6 +104,10 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "tuomeng/windows_audio",
       &flutter::StandardMethodCodec::GetInstance());
   audio_channel_->SetMethodCallHandler(HandleAudioMethod);
+  network_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
+      flutter_controller_->engine()->messenger(), "tuomeng/network",
+      &flutter::StandardMethodCodec::GetInstance());
+  network_channel_->SetMethodCallHandler(HandleNetworkMethod);
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -78,6 +124,10 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
+    if (network_channel_) {
+      network_channel_->SetMethodCallHandler(nullptr);
+      network_channel_.reset();
+    }
     if (audio_channel_) {
       audio_channel_->SetMethodCallHandler(nullptr);
       audio_channel_.reset();

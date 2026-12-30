@@ -58,7 +58,7 @@ class _Room extends VoiceRoomController {
         isMuted: false,
         isHostMuted: false,
         isDeafened: false,
-        inputMode: VoiceInputMode.vad,
+        inputMode: local ? VoiceInputMode.vad : VoiceInputMode.ptt,
         volume: local ? 1 : peerVolume,
       ),
   ];
@@ -207,6 +207,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(room.settings.microphoneGainPercent, 200);
       expect(room.peerVolume, 1);
+      await tester.drag(peer, const Offset(800, 0));
+      await tester.pumpAndSettle();
+      expect(room.peerVolume, 2);
+      expect(find.text('按键说话'), findsOneWidget);
       await tester.drag(peer, const Offset(-800, 0));
       await tester.pumpAndSettle();
       expect(room.peerVolume, 0);
@@ -223,20 +227,48 @@ void main() {
     },
   );
 
-  testWidgets('mobile room keeps per-member volume without unsupported gain', (
-    tester,
-  ) async {
-    final room = await _open(tester, inVoice: true, platform: 'android');
-    expect(find.byKey(const Key('room_volume_player')), findsNothing);
-    expect(find.byKey(const Key('room_volume_peer')), findsOneWidget);
-    expect(room.peerVolume, 1);
-  });
+  for (final platform in ['android', 'ios']) {
+    testWidgets('$platform supports 200% listening and no PTT in either layout', (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1120, 730));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final room = await _open(tester, inVoice: true, platform: platform);
+      expect(find.byKey(const Key('room_volume_player')), findsNothing);
+      final peer = find.byKey(const Key('room_volume_peer'));
+      expect(room.peerVolume, 1);
+      await tester.drag(peer, const Offset(800, 0));
+      await tester.pumpAndSettle();
+      expect(room.peerVolume, 2);
+      await tester.tap(find.byKey(const Key('volume_reset_peer')));
+      await tester.pumpAndSettle();
+      expect(room.peerVolume, 1);
+      for (final size in [const Size(1120, 730), const Size(320, 568)]) {
+        await tester.binding.setSurfaceSize(size);
+        await tester.pumpAndSettle();
+        expect(find.textContaining('按键说话'), findsNothing);
+        expect(find.byTooltip('切换说话模式'), findsNothing);
+        expect(find.byKey(const Key('ptt_hold_button')), findsNothing);
+        expect(find.byKey(const Key('mute_toggle_button')), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      }
+    });
+
+    testWidgets('$platform voice settings keep quality without push-to-talk', (tester) async {
+      await _open(tester, platform: platform);
+      expect(find.byKey(const Key('playback_suppression')), findsNothing);
+      expect(find.text('语音音质'), findsOneWidget);
+      expect(find.textContaining('按键说话'), findsNothing);
+      expect(find.textContaining('按住说话'), findsNothing);
+      expect(find.byType(SegmentedButton<VoiceInputMode>), findsNothing);
+    });
+  }
 
   testWidgets(
     'gain can reach 0 and 200 before loading devices and resets to 100',
     (tester) async {
       final room = await _open(tester);
       final slider = find.byKey(const Key('microphone_gain'));
+      expect(find.byKey(const Key('playback_suppression')), findsOneWidget);
+      expect(find.textContaining('参考声音不会保存或上传'), findsOneWidget);
       await tester.ensureVisible(slider);
       await tester.pumpAndSettle();
       expect(tester.widget<Slider>(slider).value, 100);

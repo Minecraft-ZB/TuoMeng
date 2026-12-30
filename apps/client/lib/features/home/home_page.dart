@@ -83,7 +83,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) _consumeLink();
+    if (state == AppLifecycleState.resumed) _resume();
+  }
+
+  Future<void> _resume() async {
+    await _consumeLink();
+    if (mounted) await lobby.refreshOnResume();
   }
 
   Future<void> _consumeLink() async {
@@ -105,6 +110,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           context: context,
           builder: (ctx) => AlertDialog(
             title: Text(title),
+            scrollable: true,
             content: Text(description),
             actions: [
               TextButton(
@@ -216,12 +222,45 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _existingAccount() => _form(
+    '登录已有账号',
+    '账号恢复码',
+    'recovery_code',
+    hint: '输入 DLR 开头的恢复码',
+    private: true,
+    paste: true,
+    submit: (code, _) => lobby.recover(code, confirm: (preview) async {
+      if (!mounted) return false;
+      final first = preview.firstSpace;
+      return _confirm(
+        '切换到这个账号？',
+        '${preview.nickname} · 尾号 ${preview.suffix}\n'
+        '已加入 ${preview.spaceCount} 个服务器${first == null ? '' : '，包括「$first」'}。\n\n'
+        '当前账号会留在本机，可点头像切回。两个账号的小队不会合并。',
+        '确认切换',
+      );
+    }),
+  );
+
+  Widget _existingLoginButton() => TextButton.icon(
+    key: const Key('recover_login'),
+    icon: const Icon(Icons.key_rounded, size: 17),
+    onPressed: lobby.busy ? null : _existingAccount,
+    label: const Text('登录已有账号'),
+  );
+
   Future<void> _accountAction(String value) async {
+    if (value.startsWith('back:')) {
+      await lobby.switchBack(int.parse(value.substring(5)));
+      return;
+    }
     switch (value) {
+      case 'existing':
+        await _existingAccount();
       case 'recovery':
         if (!await _confirm(
               '生成新的账号恢复码？',
-              '换电脑或重装后，用它可以找回原来的服务器和房主身份。生成后旧码立即失效，已登录的设备不受影响。',
+              '在自己的另一台设备上选“登录已有账号”，输入这里生成的恢复码。它可以反复登录，请严格保密。生成新码后，旧码立即失效，已登录设备不受影响。',
               '生成恢复码',
             ) || !mounted) {
           return;
@@ -239,7 +278,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Text('仅显示这一次。拿到它的人就能登录你的账号，请抄在安全的地方，别当成邀请码发给朋友。'),
+                  if (lobby.accountSuffix != null) Text('账号尾号 ${lobby.accountSuffix}'),
+                  const Text('仅显示这一次，可以反复使用。拿到它的人就能登录你的账号。请私下保存，千万别当成邀请码发给朋友。'),
                   const SizedBox(height: 20),
                   SelectableText(
                     code,
@@ -268,7 +308,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (await _confirm(
               '退出登录？',
               lobby.deviceLogin
-                  ? '退出会取消本机自动登录。要找回原账号和房主身份，需先在“个人资料”里生成并保存账号恢复码。暂时离开请直接关窗口。'
+                  ? '只会移除这个账号在本机的登录。为免丢失账号，请先私下保存恢复码。登录其他账号可直接选“登录已有账号”，不用退出。'
                   : lobby.local ? '退出后无法用同一昵称找回账号。临时离开请直接关闭应用。' : '这台设备将不再记住本次登录。',
               '退出登录',
             ) &&
@@ -355,7 +395,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
         ),
-      if (lobby.busy && !lobby.waiting)
+      if (lobby.busy && !lobby.waiting && !lobby.confirmingLogin)
         const Padding(
           padding: EdgeInsets.only(bottom: 10),
           child: LinearProgressIndicator(minHeight: 2, color: dreamMint),
@@ -438,8 +478,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             onSelected: _accountAction,
             itemBuilder: (_) => [
               const PopupMenuItem(value: 'rename', child: Text('修改昵称')),
-              if (lobby.deviceLogin)
+              if (lobby.deviceLogin) ...[
                 const PopupMenuItem(value: 'recovery', child: Text('账号恢复码')),
+                const PopupMenuItem(value: 'existing', child: Text('登录已有账号')),
+                for (final (i, name) in lobby.savedAccounts.indexed)
+                  PopupMenuItem(
+                    value: 'back:$i',
+                    child: Text('切回 $name', maxLines: 2, overflow: TextOverflow.ellipsis),
+                  ),
+              ],
               const PopupMenuItem(value: 'logout', child: Text('退出登录')),
             ],
             child: Padding(
@@ -649,9 +696,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       ),
                     ),
                     const SizedBox(height: 4),
-                    const Text(
-                      '点击头像进入',
-                      style: TextStyle(fontSize: 13, color: dreamMint),
+                    Text(
+                      lobby.accountSuffix == null
+                          ? '点击头像进入'
+                          : '尾号 ${lobby.accountSuffix} · 点击进入',
+                      style: const TextStyle(fontSize: 13, color: dreamMint),
                     ),
                   ],
                 ),
@@ -661,12 +710,26 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
         ),
         const SizedBox(height: 16),
+        if (lobby.deviceLogin) ...[
+          _existingLoginButton(),
+          for (final (i, name) in lobby.savedAccounts.indexed)
+            TextButton(
+              onPressed: busy ? null : () => lobby.switchBack(i),
+              child: Text('切回 $name', maxLines: 2, overflow: TextOverflow.ellipsis),
+            ),
+        ],
         TextButton(
           onPressed: busy ? null : () => _accountAction('logout'),
           child: const Text('退出此账号', style: TextStyle(color: starlight)),
         ),
       ] else ...[
         if (lobby.local) ...[
+          if (lobby.deviceLogin) ...[
+            _existingLoginButton(),
+            const SizedBox(height: 10),
+            const Divider(color: nightLine),
+            const SizedBox(height: 12),
+          ],
           const Text('昵称', style: label),
           const SizedBox(height: 8),
           TextField(
@@ -723,7 +786,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
                 Text(
-                  '进入托梦',
+                  '创建新账号',
                   style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
                 ),
                 SizedBox(width: 10),
@@ -744,7 +807,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               Flexible(
                 child: Text(
                   lobby.deviceLogin
-                      ? '本机会记住账号。换电脑前，请点头像保存账号恢复码。'
+                      ? '同名也会创建新账号。要同步原来的小队和身份，请选“登录已有账号”。'
                       : lobby.beta
                       ? '本机保留登录 30 天，下次点头像即可进入。'
                       : '本地试用 · 登录在这台设备保留 30 天',
@@ -758,21 +821,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
         ],
-        if (lobby.deviceLogin)
-          TextButton.icon(
-            key: const Key('recover_login'),
-            icon: const Icon(Icons.key_rounded, size: 17),
-            onPressed: busy ? null : () => _form(
-              '找回原账号',
-              '账号恢复码',
-              'recovery_code',
-              hint: '输入 DLR 开头的恢复码',
-              private: true,
-              paste: true,
-              submit: (code, _) => lobby.recover(code),
-            ),
-            label: const Text('用恢复码找回原账号'),
-          ),
         for (final provider in ['qq', 'wechat'])
           if (lobby.providers.contains(provider))
             Padding(
@@ -900,7 +948,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 ),
                                 const SizedBox(height: 8),
                                 Text(
-                                  wide ? '建个小队，或者用朋友的邀请加入。' : '今天和谁一起开麦？',
+                                  lobby.accountSuffix != null
+                                      ? '账号尾号 ${lobby.accountSuffix}'
+                                      : wide ? '建个小队，或者用朋友的邀请加入。' : '今天和谁一起开麦？',
                                   style: const TextStyle(
                                     color: Color(0xFFCFD9F0),
                                     fontSize: 13,
@@ -988,17 +1038,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     ),
                     const SizedBox(height: 16),
                     if (spaces.isEmpty)
-                      const Padding(
-                        padding: EdgeInsets.symmetric(vertical: 32),
+                      Padding(
+                        padding: const EdgeInsets.symmetric(vertical: 22),
                         child: Column(
                           children: [
-                            Icon(
+                            const Icon(
                               Icons.headphones_rounded,
                               size: 42,
                               color: dreamLilac,
                             ),
-                            SizedBox(height: 16),
-                            Text(
+                            const SizedBox(height: 16),
+                            const Text(
                               '还没有加入服务器',
                               style: TextStyle(
                                 fontSize: 17,
@@ -1006,11 +1056,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                 fontWeight: FontWeight.w600,
                               ),
                             ),
-                            SizedBox(height: 6),
+                            const SizedBox(height: 6),
                             Text(
-                              '加入后，小队会一直保留在这里。',
-                              style: TextStyle(color: starlight),
+                              lobby.deviceLogin
+                                  ? '其他设备上有小队？核对账号尾号，或用那台设备上的恢复码登录。'
+                                  : '加入后，小队会一直保留在这里。',
+                              textAlign: TextAlign.center,
+                              style: const TextStyle(color: starlight),
                             ),
+                            if (lobby.deviceLogin) _existingLoginButton(),
                           ],
                         ),
                       )
@@ -1241,6 +1295,10 @@ class _EntryDialogState extends State<_EntryDialog> {
                   : null,
             ),
           ),
+          if (widget.fieldKey == 'recovery_code') ...[
+            const SizedBox(height: 12),
+            const Text('在已登录的设备上点头像，选“账号恢复码”。恢复码可反复登录，只能自己使用，请勿分享。'),
+          ],
           if (widget.secret) ...[
             const SizedBox(height: 12),
             TextField(

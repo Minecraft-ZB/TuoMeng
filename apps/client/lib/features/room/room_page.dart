@@ -572,6 +572,7 @@ class _MembersPane extends StatelessWidget {
                     width: width,
                     child: _MemberCard(
                       member: member,
+                      showInputMode: controller.supportsPushToTalk,
                       grid: columns > 1,
                       canModerate: controller.isHost && !member.isLocal,
                       volumeControl:
@@ -598,6 +599,7 @@ class _MembersPane extends StatelessWidget {
 class _MemberCard extends StatelessWidget {
   const _MemberCard({
     required this.member,
+    required this.showInputMode,
     required this.grid,
     required this.canModerate,
     required this.volumeControl,
@@ -606,6 +608,7 @@ class _MemberCard extends StatelessWidget {
   });
 
   final RoomMemberView member;
+  final bool showInputMode;
   final bool grid;
   final bool canModerate;
   final Widget? volumeControl;
@@ -701,10 +704,11 @@ class _MemberCard extends StatelessWidget {
                     : starlight,
               ),
             ),
-            Text(
-              member.inputMode == VoiceInputMode.ptt ? '· 按键说话' : '· 自由麦',
-              style: const TextStyle(fontSize: 12, color: starlight),
-            ),
+            if (showInputMode)
+              Text(
+                member.inputMode == VoiceInputMode.ptt ? '· 按键说话' : '· 自由麦',
+                style: const TextStyle(fontSize: 12, color: starlight),
+              ),
           ],
         ),
       ],
@@ -827,7 +831,7 @@ class _RoomVolume extends StatelessWidget {
     final label = local ? '我的麦克风' : '收听音量';
     final hint = local
         ? '调整队友听到的声音，超过 100% 可能失真'
-        : '只调整你听到的${member.nickname}的声音';
+        : '只调整你听到的${member.nickname}的声音，超过 100% 可能失真';
     final error = local ? controller.microphoneGainError : null;
     void change(double value) {
       if (local) {
@@ -904,7 +908,7 @@ class _RoomVolume extends StatelessWidget {
                 child: Slider(
                   key: ValueKey('room_volume_${member.participantId}'),
                   value: percent.toDouble(),
-                  max: local ? 200 : 100,
+                  max: local ? 200 : RoomMemberView.maxListeningVolume * 100,
                   semanticFormatterCallback: (v) => '${v.round()}%',
                   onChanged: change,
                 ),
@@ -1108,7 +1112,8 @@ class _VoiceControlDock extends StatelessWidget {
   Widget build(BuildContext context) {
     final muted = controller.isManualMuted || controller.isHostMuted;
     final deaf = controller.isDeafened;
-    final ptt = controller.inputMode == VoiceInputMode.ptt;
+    final allowPtt = controller.supportsPushToTalk;
+    final ptt = allowPtt && controller.inputMode == VoiceInputMode.ptt;
     final active = controller.isMicActivelyPublishing;
     final mic = controller.isHostMuted
         ? '房主禁麦中'
@@ -1259,7 +1264,7 @@ class _VoiceControlDock extends StatelessWidget {
                     action: controller.toggleDeafen,
                     iconOnly: tiny,
                   ),
-                  if (wide) ...[
+                  if (allowPtt && wide) ...[
                     const SizedBox(width: 20),
                     for (final mode in [VoiceInputMode.vad, VoiceInputMode.ptt])
                       TextButton(
@@ -1279,7 +1284,7 @@ class _VoiceControlDock extends StatelessWidget {
                           mode == VoiceInputMode.vad ? '自由麦' : '按键说话',
                         ),
                       ),
-                  ] else
+                  ] else if (allowPtt)
                     PopupMenuButton<VoiceInputMode>(
                       tooltip: '切换说话模式',
                       initialValue: controller.inputMode,

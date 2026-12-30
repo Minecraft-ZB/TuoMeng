@@ -1,0 +1,135 @@
+import 'dart:async';
+import 'dart:io';
+
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tuomeng/core/direct_network.dart';
+import 'package:tuomeng/core/direct_voice.dart';
+
+void main() {
+  test(
+    'only the configured secure endpoint and its signaling path qualify',
+    () {
+      final network = DirectNetwork(
+        'https://app.example/dreamlink/',
+        '203.0.113.9',
+      );
+      expect(
+        network.matches(
+          Uri.parse('https://app.example/dreamlink/api/v1/auth/options'),
+        ),
+        isTrue,
+      );
+      expect(
+        network.matches(
+          Uri.parse('wss://app.example/dreamlink-signal/rtc?x=1'),
+        ),
+        isTrue,
+      );
+      for (final uri in [
+        'https://app.example.evil/dreamlink',
+        'https://app.example:9443/dreamlink',
+        'https://app.example/a',
+        'http://app.example/dreamlink',
+        'wss://app.example/dreamlink-signal2',
+        'https://a@app.example/dreamlink',
+      ]) {
+        expect(network.matches(Uri.parse(uri)), isFalse);
+      }
+      network.enabled.value = false;
+      expect(
+        network.matches(Uri.parse('https://app.example/dreamlink')),
+        isFalse,
+      );
+    },
+  );
+
+  test(
+    'ignore missing, internal, VPN-synthetic or malformed address hints',
+    () {
+      for (final hint in [
+        '',
+        'localhost',
+        '::1',
+        '127.0.0.1',
+        '169.254.1.2',
+        '192.168.1.7',
+        '10.50.1.2',
+        '172.16.10.10',
+        '100.82.0.1',
+        '198.18.0.123',
+        '198.19.1.1',
+        '224.0.0.1',
+        '255.255.255.255',
+      ]) {
+        expect(publicGateway(hint), isNull);
+      }
+      expect(publicGateway('203.0.113.9'), isNotNull);
+    },
+  );
+
+  final local = InternetAddress.loopbackIPv4;
+  final gateway = InternetAddress('127.0.0.2');
+  final route = (local: local, index: 1, gateway: gateway);
+  const candidate =
+      'candidate:100 1 udp 2113994751 127.0.0.2 7882 typ host generation 0';
+
+  test(
+    'do not substitute TCP, TURN, arbitrary ports or non-service ICE targets',
+    () {
+      expect(isGatewayCandidate(candidate, route), isTrue);
+      for (final bad in [
+        '',
+        'candidate:x',
+        candidate.replaceFirst('udp', 'tcp'),
+        candidate.replaceFirst('7882', '9999'),
+        candidate.replaceFirst('host', 'relay'),
+        candidate.replaceFirst('127.0.0.2', '127.0.0.3'),
+      ]) {
+        expect(isGatewayCandidate(bad, route), isFalse);
+      }
+    },
+  );
+
+  test(
+    'loopback voice path pins both endpoints, returns opaque payload and closes',
+    () async {
+      final path = await VoiceDatagramPath.open(route);
+      addTearDown(path.close);
+      final normal = path.alternate(candidate);
+      expect(normal, contains(' 127.0.0.1 ${path.port} typ host generation 0'));
+      final service = await RawDatagramSocket.bind(gateway, 7882);
+      final peer = await RawDatagramSocket.bind(local, 0);
+      final wrong = await RawDatagramSocket.bind(gateway, 0);
+      addTearDown(service.close);
+      addTearDown(peer.close);
+      addTearDown(wrong.close);
+      final received = Completer<List<int>>();
+      final packets = <List<int>>[];
+      service.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final data = service.receive()!;
+        packets.add(data.data);
+        wrong.send([8], local, path.port);
+        service.send([1, 5, 9], local, path.port);
+      });
+      peer.listen((e) {
+        if (e != RawSocketEvent.read) return;
+        final data = peer.receive()!;
+        if (!received.isCompleted) received.complete(data.data);
+      });
+      peer.send([2, 4, 6], local, path.port);
+      expect(await received.future.timeout(const Duration(seconds: 3)), [
+        1,
+        5,
+        9,
+      ]);
+      expect(packets, [
+        [2, 4, 6],
+      ]);
+      path.close();
+      path.close();
+      expect(path.closed, isTrue);
+    },
+    skip: !Platform.isLinux,
+  );
+}

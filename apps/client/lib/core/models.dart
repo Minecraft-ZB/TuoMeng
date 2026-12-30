@@ -534,6 +534,11 @@ class RoomServerSnapshot {
 
 /// 客户端 UI 展示用的合并成员视图模型（整合服务端角色/硬禁麦 + LiveKit 说话/连接状态 + 本地单人音量）。
 class RoomMemberView {
+  static const double maxListeningVolume = 2.0;
+
+  static double listeningVolume(double value) =>
+      value.isFinite ? value.clamp(0.0, maxListeningVolume) : 1.0;
+
   const RoomMemberView({
     required this.participantId,
     required this.nickname,
@@ -558,7 +563,7 @@ class RoomMemberView {
   final bool isDeafened;
   final VoiceInputMode inputMode;
 
-  /// 单人音量范围 0.0 ~ 1.0（受 flutter_webrtc 跨端接口限制，稳定范围 0% ~ 100%）。
+  /// 本机收听该成员的倍率，0 静音，1 原音量，最高 2 倍。
   final double volume;
   final bool isLiveKitConnected;
 
@@ -585,7 +590,7 @@ class RoomMemberView {
       isHostMuted: isHostMuted ?? this.isHostMuted,
       isDeafened: isDeafened ?? this.isDeafened,
       inputMode: inputMode ?? this.inputMode,
-      volume: (volume ?? this.volume).clamp(0.0, 1.0),
+      volume: listeningVolume(volume ?? this.volume),
       isLiveKitConnected: isLiveKitConnected ?? this.isLiveKitConnected,
     );
   }

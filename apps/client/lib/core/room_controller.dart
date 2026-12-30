@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 
 import '../platform/platform_bridge.dart';
 import '../platform/windows_audio.dart';
+import '../platform/playback_suppression.dart';
 import 'api_client.dart';
 import 'channel_sounds.dart';
 import 'livekit_adapter.dart';
@@ -51,6 +52,41 @@ class VoiceRoomController extends ChangeNotifier {
   String? _errorMessage;
   String? _microphoneError;
   int _micRevision = 0;
+  bool _micRunning = false;
+  bool _pttDown = false;
+  late final _playback = WindowsPlaybackSuppression(_safeNotify);
+  String get playbackSuppressionStatus => _playback.status;
+
+  void _syncPlaybackSuppression() {
+    if (_bridge.platformName != 'windows') return;
+    _playback.request(!_disposed &&
+        _settings.playbackSuppressionEnabled &&
+        _readyForAudioFeedback &&
+        !_openingMedia &&
+        _micRunning &&
+        isMicActivelyPublishing &&
+        (inputMode != VoiceInputMode.ptt || _pttDown) &&
+        (_liveKit is! RealLiveKitAdapter || _liveKit.isMicrophoneLive));
+  }
+
+  void _stopPlaybackSuppression() {
+    _micRunning = false;
+    _pttDown = false;
+    _playback.request(false);
+  }
+
+  Future<void> setPlaybackSuppression(bool enabled) async {
+    if (_disposed || _bridge.platformName != 'windows') return;
+    _settings = _settings.copyWith(playbackSuppressionEnabled: enabled);
+    _syncPlaybackSuppression();
+    _safeNotify();
+    try {
+      await _profileStore.save(_settings);
+    } catch (_) {
+      _statusMessage = '外放串音抑制的选择未能保存。';
+      _safeNotify();
+    }
+  }
 
   ServerHealth? _lastHealth;
   MicPermissionState _micPermission = MicPermissionState.denied;
@@ -152,6 +188,11 @@ class VoiceRoomController extends ChangeNotifier {
       !_disposed && channelSoundsEnabled && !_policy.shouldSilenceRemoteAudio;
   bool get isHostMuted => _policy.hostMuted;
   bool get isInterruptedBySystem => _policy.interruptedBySystem;
+  bool get supportsPushToTalk =>
+      _bridge.platformName != 'android' && _bridge.platformName != 'ios';
+  bool get _needsMobileUnmute =>
+      !supportsPushToTalk && _settings.mobileUnmuteRequired;
+  static const _mobileMuteNotice = '手机已改用自由麦，当前保持静音。点麦克风即可开麦。';
   VoiceInputMode get inputMode => _policy.inputMode;
   bool get isPttTransmitting => _policy.pttTransmitting;
   bool get _blockedInput => _windowsAudio != null &&
@@ -268,6 +309,15 @@ class VoiceRoomController extends ChangeNotifier {
     await _bridge.initializeDesktopWindow(title: '托梦');
 
     _settings = await _profileStore.load();
+    if (!supportsPushToTalk && _settings.inputMode == VoiceInputMode.ptt) {
+      // Save the safety latch together with the mode. Merely launching the
+      // app, or leaving a channel without speaking, must not unlock the mic.
+      _settings = _settings.copyWith(
+        inputMode: VoiceInputMode.vad,
+        mobileUnmuteRequired: true,
+      );
+      await _profileStore.save(_settings);
+    }
     _policy.setInputMode(_settings.inputMode);
 
     await refreshMicrophonePermission();
@@ -289,11 +339,13 @@ class VoiceRoomController extends ChangeNotifier {
         unawaited(_handlePlatformLifecycleEvent(event));
       }),
     );
-    _subscriptions.add(
-      _bridge.pttEvents.listen((event) {
-        unawaited(_handlePttKeyEvent(event));
-      }),
-    );
+    if (supportsPushToTalk) {
+      _subscriptions.add(
+        _bridge.pttEvents.listen((event) {
+          unawaited(_handlePttKeyEvent(event));
+        }),
+      );
+    }
     _subscriptions.add(
       _bridge.trayActions.listen((action) {
         unawaited(_handleTrayAction(action));
@@ -302,6 +354,11 @@ class VoiceRoomController extends ChangeNotifier {
   }
 
   void _bindLiveKitEvents() {
+    if (_bridge.platformName == 'windows' && _liveKit is RealLiveKitAdapter) {
+      _subscriptions.add(_liveKit.localAudioChanged.listen((_) {
+        _syncPlaybackSuppression();
+      }));
+    }
     if (_liveKit case MicrophoneHealthSource source) {
       _subscriptions.add(source.microphoneRecoveryStream.listen((_) {
         unawaited(_recoverMissingMicrophone());
@@ -359,6 +416,7 @@ class VoiceRoomController extends ChangeNotifier {
             _connectionPhase == RoomConnectionPhase.reconnecting;
         _connectionPhase = phase;
         if (phase != RoomConnectionPhase.connected) {
+          _stopPlaybackSuppression();
           _networkMetrics = const NetworkMetricsSnapshot();
         }
         if (phase != RoomConnectionPhase.connected) _channelSounds.suspend();
@@ -815,7 +873,8 @@ class VoiceRoomController extends ChangeNotifier {
     _networkMetrics = const NetworkMetricsSnapshot();
 
     _policy.resetForLeave();
-    _policy.setManualMuted(muted);
+    _policy.setManualMuted(muted || _needsMobileUnmute);
+    if (_needsMobileUnmute) _statusMessage = _mobileMuteNotice;
     _policy.setDeafened(deafened);
     _policy.setInputMode(_settings.inputMode);
     _policy.setHostMuted(session.isHostMuted);
@@ -868,6 +927,7 @@ class VoiceRoomController extends ChangeNotifier {
   }
 
   Future<void> _leaveCurrentRoom(String? notice) async {
+    _stopPlaybackSuppression();
     final current = _session;
     final server = _settings.serverUrl;
     final audible = _canPlayChannelSounds;
@@ -936,6 +996,7 @@ class VoiceRoomController extends ChangeNotifier {
 
   Future<void> setManualMuted(bool muted) async {
     if (_policy.manualMuted == muted) return;
+    if (!muted && _needsMobileUnmute && (!isInRoom || isHostMuted)) return;
     _pttReleaseTimer?.cancel();
     final wasOpen = isMicActivelyPublishing;
     final manual = _readyForAudioFeedback && inputMode == VoiceInputMode.vad;
@@ -944,6 +1005,16 @@ class VoiceRoomController extends ChangeNotifier {
     final revision = _micRevision;
     await applying;
     if (_disposed || revision != _micRevision) return;
+    if (!muted && _needsMobileUnmute && _microphoneError == null) {
+      _settings = _settings.copyWith(mobileUnmuteRequired: false);
+      if (_statusMessage == _mobileMuteNotice) _statusMessage = null;
+      try {
+        await _profileStore.save(_settings);
+      } catch (_) {
+        _statusMessage = '已取消静音，但设置未保存，下次启动时将继续静音。';
+      }
+      if (_disposed || revision != _micRevision) return;
+    }
     final changed = manual && _readyForAudioFeedback &&
         _microphoneError == null && wasOpen != isMicActivelyPublishing;
     if (changed) {
@@ -972,8 +1043,11 @@ class VoiceRoomController extends ChangeNotifier {
 
   /// 切换自由麦（VAD）与按键说话（PTT）。
   Future<void> setInputMode(VoiceInputMode mode) async {
+    if (!supportsPushToTalk) return;
     _pttReleaseTimer?.cancel();
     _policy.setInputMode(mode);
+    _pttDown = false;
+    _syncPlaybackSuppression();
     _settings = _settings.copyWith(inputMode: mode);
     await _profileStore.save(_settings);
     await _configureGlobalPttIfSupported();
@@ -984,8 +1058,9 @@ class VoiceRoomController extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// 手动按住/松开界面上的“按住说话”按钮（移动端与桌面兜底共用，带 180ms 松手延尾）。
+  /// 桌面端按住或松开发言按钮。
   Future<void> setManualPttHeld(bool pressed) async {
+    if (!supportsPushToTalk) return;
     await _handlePttKeyEvent(
       PttKeyEvent(
         pressed: pressed,
@@ -997,6 +1072,7 @@ class VoiceRoomController extends ChangeNotifier {
 
   /// 配置 Windows 全局 PTT 热键与松手延尾。
   Future<void> setPttBinding(PttKeyBinding binding) async {
+    if (!supportsPushToTalk) return;
     _settings = _settings.copyWith(pttVirtualKeyCode: binding.virtualKeyCode);
     await _profileStore.save(_settings);
     await _configureGlobalPttIfSupported();
@@ -1057,9 +1133,9 @@ class VoiceRoomController extends ChangeNotifier {
     }
   }
 
-  /// 调节单个远端成员音量（0.0 ~ 1.0，即 0% ~ 100%）。
+  /// 调节单个远端成员的收听音量（0% ~ 200%）。
   Future<void> setMemberVolume(String participantId, double volume) async {
-    final clamped = volume.clamp(0.0, 1.0);
+    final clamped = RoomMemberView.listeningVolume(volume);
     _memberVolumes[participantId] = clamped;
     _safeNotify();
     await _applyRemoteVolumesToLiveKit();
@@ -1382,12 +1458,18 @@ class VoiceRoomController extends ChangeNotifier {
 
     if (event.pressed) {
       _pttReleaseTimer?.cancel();
+      _pttDown = true;
       if (!_policy.pttTransmitting) {
         _policy.setPttTransmitting(true);
         await _applyMicPolicyToLiveKit();
         _safeNotify();
+      } else {
+        _syncPlaybackSuppression();
       }
     } else {
+      // Do not keep the playback reference open during the PTT audio tail.
+      _pttDown = false;
+      _syncPlaybackSuppression();
       _pttReleaseTimer?.cancel();
       final delayMs = _settings.pttReleaseDelayMs;
       if (delayMs <= 0) {
@@ -1539,6 +1621,7 @@ class VoiceRoomController extends ChangeNotifier {
     if (_disposed || current == null || _reconnectingSession) {
       return;
     }
+    _stopPlaybackSuppression();
     if (info.isKicked) {
       await leaveRoom(notice: '你已被房主移出房间');
       return;
@@ -1645,7 +1728,10 @@ class VoiceRoomController extends ChangeNotifier {
       await _syncBackgroundAndTray();
       _safeNotify();
     } finally {
-      if (_currentCall(generation)) _reconnectingSession = false;
+      if (_currentCall(generation)) {
+        _reconnectingSession = false;
+        _syncPlaybackSuppression();
+      }
     }
   }
 
@@ -1731,6 +1817,10 @@ class VoiceRoomController extends ChangeNotifier {
       return;
     }
     final enabled = isMicActivelyPublishing;
+    if (!enabled || forceRestartTrack) {
+      _micRunning = false;
+      _syncPlaybackSuppression();
+    }
     if (enabled && _openingMedia) return;
     final revision = ++_micRevision;
     try {
@@ -1740,9 +1830,15 @@ class VoiceRoomController extends ChangeNotifier {
         inputDeviceId: _inputId,
         forceRestartTrack: forceRestartTrack,
       );
-      if (revision == _micRevision) _microphoneError = null;
+      if (!_disposed && revision == _micRevision && isInRoom) {
+        _microphoneError = null;
+        _micRunning = enabled;
+        _syncPlaybackSuppression();
+      }
     } catch (_) {
       if (_disposed || revision != _micRevision || !isInRoom) return;
+      _micRunning = false;
+      _syncPlaybackSuppression();
       _microphoneError = enabled
           ? '麦克风设置未能应用，请检查输入设备后重试。'
           : '未能确认麦克风已静音，请先离开语音。';
@@ -1782,7 +1878,7 @@ class VoiceRoomController extends ChangeNotifier {
   }
 
   Future<void> _configureGlobalPttIfSupported() async {
-    if (!_bridge.supportsGlobalPtt) {
+    if (!supportsPushToTalk || !_bridge.supportsGlobalPtt) {
       return;
     }
     await _bridge.configureGlobalPtt(
@@ -1911,6 +2007,7 @@ class VoiceRoomController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _stopPlaybackSuppression();
     _watchDevices();
     if (_gainSave?.isActive ?? false) {
       _gainSave?.cancel();

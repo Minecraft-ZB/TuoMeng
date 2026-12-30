@@ -33,6 +33,7 @@ class MainActivity : FlutterActivity() {
 
     private lateinit var audioController: TuoMengAudioController
     private lateinit var apkInstaller: TuoMengApkInstaller
+    private var network: TuoMengNetwork? = null
 
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
@@ -75,6 +76,7 @@ class MainActivity : FlutterActivity() {
         apkInstaller = TuoMengApkInstaller(this)
 
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        network = TuoMengNetwork(applicationContext, messenger)
         eventChannel = EventChannel(messenger, EVENT_CHANNEL_NAME).apply {
             setStreamHandler(TuoMengEventBridge)
         }
@@ -84,6 +86,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        network?.close()
+        network = null
         if (::apkInstaller.isInitialized) apkInstaller.cancelPendingInstall()
         channelCue?.release()
         channelCue = null

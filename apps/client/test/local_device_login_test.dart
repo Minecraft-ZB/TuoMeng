@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -16,10 +17,14 @@ import 'package:tuomeng/platform/platform_bridge.dart';
 
 class _Vault extends LoginVault {
   String? saved;
+  bool failWrite = false;
   @override
   Future<String?> read(String key) async => saved;
   @override
-  Future<void> write(String key, String? value) async => saved = value;
+  Future<void> write(String key, String? value) async {
+    if (failWrite) throw const FileSystemException('unavailable');
+    saved = value;
+  }
 }
 
 void main() {
@@ -35,6 +40,10 @@ void main() {
   late bool deviceEnabled;
   late bool renewalOffline;
   late bool revoked;
+  late bool distinct;
+  late bool mismatch;
+  late bool hasSpace;
+  Completer<void>? freezeMobile;
 
   setUp(() async {
     requests = [];
@@ -44,12 +53,47 @@ void main() {
     deviceEnabled = true;
     renewalOffline = false;
     revoked = false;
+    distinct = false;
+    mismatch = false;
+    hasSpace = false;
+    freezeMobile = null;
     final bridge = FallbackPlatformBridge();
     final client = MockClient((request) async {
       requests.add(request);
       http.Response json(Object value) =>
           http.Response.bytes(utf8.encode(jsonEncode(value)), 200);
       if (offline) throw const SocketException('offline');
+      if (distinct) {
+        const phone = {'id': 'u_test_00112233', 'nickname': '同名'};
+        const pc = {'id': 'u_test_44556677', 'nickname': '同名'};
+        final auth = request.headers['authorization'];
+        final desktop = auth == 'Bearer pc-token' || auth == 'Bearer pc-next';
+        const first = <String, Object>{
+          'id': 'original', 'name': '桌面小队', 'role': 'owner', 'memberCount': 2,
+        };
+        switch (request.url.path) {
+          case '/api/v1/auth/local':
+            return json({'user': phone, 'token': 'phone-token'});
+          case '/api/v1/auth/recover':
+            if (jsonDecode(request.body)['recoveryCode'] != recovery) {
+              return http.Response('{}', 401);
+            }
+            return json({'user': pc, 'token': 'pc-token'});
+          case '/api/v1/auth/device':
+            return json({'deviceKey': desktop ? 'pc-key' : 'phone-key'});
+          case '/api/v1/auth/renew':
+            if (auth == 'Bearer pc-key') return json({'user': pc, 'token': 'pc-next'});
+            if (auth == 'Bearer phone-key') return json({'user': phone, 'token': 'phone-next'});
+            return http.Response('{}', 401);
+          case '/api/v1/spaces':
+            if (expired && !auth!.endsWith('-next')) return http.Response('{}', 401);
+            if (!desktop) await freezeMobile?.future;
+            return json({
+              'user': desktop && !mismatch ? pc : phone,
+              'spaces': [if (desktop || hasSpace) first],
+            });
+        }
+      }
       switch (request.url.path) {
         case '/api/v1/auth/options':
           return json({
@@ -220,6 +264,142 @@ void main() {
       expect(requests.where((r) => r.url.path.endsWith('/local')), isEmpty);
     },
   );
+
+  test('same nickname switches accounts, renews independently and logs out only the selected device', () async {
+    distinct = true;
+    final phone = await open();
+    await phone.tryLocal('同名');
+    expect(phone.spaces, isEmpty);
+    expect(phone.accountSuffix, '00112233');
+    await phone.recover(recovery, confirm: (preview) async {
+      expect(preview.suffix, '44556677');
+      expect(preview.firstSpace, '桌面小队');
+      expect(preview.spaceCount, 1);
+      return true;
+    });
+    expect(phone.accountSuffix, '44556677');
+    expect(phone.spaces.single.owner, isTrue);
+    expect(phone.savedAccounts.single, contains('00112233'));
+    expect(vault.saved, isNot(contains(recovery)));
+    final snapshot = jsonDecode(vault.saved!);
+    expect(snapshot['deviceKey'], 'pc-key');
+    expect(snapshot['previous'].single['deviceKey'], 'phone-key');
+    expired = true;
+    final reboot = await open();
+    await reboot.refresh();
+    expect(reboot.spaces.single.owner, isTrue);
+    expect(reboot.accountSuffix, '44556677');
+    await reboot.switchBack(0);
+    expect(reboot.accountSuffix, '00112233');
+    expect(reboot.spaces, isEmpty);
+    expect(reboot.savedAccounts.single, contains('44556677'));
+    await reboot.logout();
+    expect(requests.last.headers['authorization'], 'Bearer phone-key');
+    expect(reboot.signedIn, isFalse);
+    expect(reboot.savedName, '同名');
+    expect(vault.saved, isNot(contains('phone-key')));
+    await reboot.refresh();
+    expect(reboot.accountSuffix, '44556677');
+    expect(reboot.spaces.single.owner, isTrue);
+    expect(requests.where((r) => r.url.path.endsWith('/local')), hasLength(1));
+  });
+
+  test('cancel, invalid recovery, account mismatch and storage failure all preserve the current login', () async {
+    distinct = true;
+    final phone = await open();
+    await phone.tryLocal('同名');
+    final original = vault.saved;
+    await phone.recover('invalid');
+    expect(phone.error, isNotNull);
+    expect(vault.saved, original);
+    await phone.recover(recovery, confirm: (_) async => false);
+    expect(vault.saved, original);
+    expect(requests.last.url.path, '/api/v1/auth/logout');
+    expect(requests.last.headers['authorization'], 'Bearer pc-token');
+    mismatch = true;
+    await phone.recover(recovery);
+    expect(phone.error, isNotNull);
+    expect(vault.saved, original);
+    mismatch = false;
+    vault.failWrite = true;
+    await phone.recover(recovery);
+    expect(phone.error, contains('安全保存'));
+    expect(vault.saved, original);
+    expect(phone.signedIn, isTrue);
+    expect(phone.accountSuffix, '00112233');
+    expect(phone.spaces, isEmpty);
+    expect(phone.savedAccounts, isEmpty);
+    expect(requests.where((r) => r.url.path.endsWith('/logout')).every(
+      (r) => r.headers['authorization'] == 'Bearer pc-token',
+    ), isTrue);
+  });
+
+  test('foreground sync preserves the list offline and ignores the previous account after switching', () async {
+    distinct = true;
+    final phone = await open();
+    await phone.tryLocal('同名');
+    hasSpace = true;
+    await phone.refreshOnResume();
+    expect(phone.spaces.single.owner, isTrue);
+    offline = true;
+    await phone.refreshOnResume();
+    expect(phone.spaces.single.owner, isTrue);
+    expect(phone.error, isNull);
+    offline = false;
+    hasSpace = false;
+    freezeMobile = Completer<void>();
+    final pending = phone.refreshOnResume();
+    await Future<void>.delayed(Duration.zero);
+    await phone.recover(recovery);
+    freezeMobile!.complete();
+    await pending;
+    expect(phone.accountSuffix, '44556677');
+    expect(phone.spaces.single.owner, isTrue);
+  });
+
+  testWidgets('empty mobile lobby switches directly and both profile and saved login allow switching', (tester) async {
+    tester.view.physicalSize = const Size(360, 720);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    distinct = true;
+    final phone = await open();
+    await phone.tryLocal('同名');
+    Future<void> render(LobbyController lobby) async {
+      await tester.pumpWidget(MaterialApp(
+        home: HomePage(key: ObjectKey(lobby), controller: room, lobby: lobby, updateService: updates),
+      ));
+      await tester.pumpAndSettle();
+    }
+    await render(phone);
+    expect(find.text('账号尾号 00112233'), findsOneWidget);
+    final existing = find.byKey(const Key('recover_login'));
+    await tester.ensureVisible(existing);
+    await tester.pumpAndSettle();
+    await tester.tap(existing);
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byKey(const Key('recovery_code')), recovery);
+    await tester.tap(find.byKey(const Key('confirm_entry')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('44556677'), findsOneWidget);
+    expect(phone.accountSuffix, '00112233');
+    await tester.tap(find.text('确认切换'));
+    await tester.pumpAndSettle();
+    expect(find.text('账号尾号 44556677'), findsOneWidget);
+    expect(find.text('桌面小队'), findsOneWidget);
+    await tester.tap(find.byTooltip('个人资料'));
+    await tester.pumpAndSettle();
+    expect(find.text('登录已有账号'), findsOneWidget);
+    await tester.tap(find.textContaining('切回 同名'));
+    await tester.pumpAndSettle();
+    expect(phone.accountSuffix, '00112233');
+    final reboot = await open();
+    await render(reboot);
+    expect(find.byKey(const Key('resume_login')), findsOneWidget);
+    expect(existing, findsOneWidget);
+    expect(find.textContaining('切回 同名'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
 
   testWidgets('recovery is masked and separate from a new nickname login', (
     tester,

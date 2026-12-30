@@ -1,8 +1,10 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart' as lk;
 
+import 'direct_voice.dart';
 import 'livekit_microphone.dart';
 import 'models.dart';
 import 'rtc_network_metrics.dart';
@@ -113,6 +115,25 @@ class RealLiveKitAdapter
 
   bool _current(lk.Room room) =>
       identical(room, _room) && !_intentionalDisconnect;
+
+  final _localAudioChanged = StreamController<void>.broadcast();
+  Stream<void> get localAudioChanged => _localAudioChanged.stream;
+
+  bool get isMicrophoneLive {
+    final room = _room;
+    final local = room?.localParticipant;
+    if (room == null || local == null || !_canPublish(room, local)) {
+      return false;
+    }
+    final track = local
+        .getTrackPublicationBySource(lk.TrackSource.microphone)
+        ?.track;
+    return track != null &&
+        track.isActive &&
+        !track.muted &&
+        track.mediaStreamTrack.enabled &&
+        track.sender != null;
+  }
 
   bool _canPublish(lk.Room room, lk.LocalParticipant local) {
     if (!_current(room) ||
@@ -250,8 +271,9 @@ class RealLiveKitAdapter
     _connectionPhaseController.add(RoomConnectionPhase.connecting);
 
     final captureOptions = _buildCaptureOptions(audioProcessing, inputDeviceId);
-    final room = lk.Room(
-      roomOptions: lk.RoomOptions(
+    final room = await createVoiceRoom(
+      url,
+      lk.RoomOptions(
         defaultAudioCaptureOptions: captureOptions,
         defaultAudioPublishOptions: microphonePublishOptions(_quality),
         defaultAudioOutputOptions: lk.AudioOutputOptions(
@@ -263,6 +285,10 @@ class RealLiveKitAdapter
         dynacast: false,
       ),
     );
+    if (_generation != generation) {
+      await room.dispose();
+      return;
+    }
     _room = room;
 
     final listener = room.createListener();
@@ -316,16 +342,23 @@ class RealLiveKitAdapter
       })
       ..on<lk.TrackMutedEvent>((event) {
         if (!_current(room)) return;
-        if (event.participant == room.localParticipant) _monitor?.resetSender();
+        if (event.participant == room.localParticipant) {
+          _localAudioChanged.add(null);
+          _monitor?.resetSender();
+        }
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.TrackUnmutedEvent>((event) {
         if (!_current(room)) return;
-        if (event.participant == room.localParticipant) _monitor?.resetSender();
+        if (event.participant == room.localParticipant) {
+          _localAudioChanged.add(null);
+          _monitor?.resetSender();
+        }
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.LocalTrackPublishedEvent>((_) {
         if (!_current(room)) return;
+        _localAudioChanged.add(null);
         _monitor?.resetSender();
       })
       ..on<lk.LocalTrackUnpublishedEvent>((event) {
@@ -333,6 +366,7 @@ class RealLiveKitAdapter
             event.publication.source != lk.TrackSource.microphone) {
           return;
         }
+        _localAudioChanged.add(null);
         _monitor?.resetSender();
         unawaited(_checkMicrophone(room));
       })
@@ -341,7 +375,7 @@ class RealLiveKitAdapter
         final track = event.track;
         if (track is lk.RemoteAudioTrack) {
           unawaited(
-            _applySingleRemoteTrackVolume(event.participant.identity, track),
+            applySingleRemoteTrackVolume(event.participant.identity, track),
           );
         }
         _emitRemoteParticipantsSnapshot(room);
@@ -353,6 +387,7 @@ class RealLiveKitAdapter
         if (!_current(room)) return;
         if (event.participant == room.localParticipant) {
           final canPublish = event.permissions.canPublish;
+          _localAudioChanged.add(null);
           if (!_localHostMutedController.isClosed) {
             _localHostMutedController.add(!canPublish);
           }
@@ -459,14 +494,17 @@ class RealLiveKitAdapter
     _remoteParticipantsController.add(snapshots);
   }
 
-  Future<void> _applySingleRemoteTrackVolume(
+  @visibleForTesting
+  Future<void> applySingleRemoteTrackVolume(
     String participantIdentity,
     lk.RemoteAudioTrack track,
   ) async {
-    // 受 flutter_webrtc 原生接口跨端差异限制，此处明确将单人音量限定在 0.0~1.0（0%~100%）。
+    // This is a remote WebRTC track gain, not a system volume fraction.
     final targetVolume = _lastDeafened
         ? 0.0
-        : (_lastVolumes[participantIdentity] ?? 1.0).clamp(0.0, 1.0);
+        : RoomMemberView.listeningVolume(
+            _lastVolumes[participantIdentity] ?? 1.0,
+          );
     try {
       await rtc.Helper.setVolume(targetVolume, track.mediaStreamTrack);
     } catch (_) {
@@ -485,7 +523,7 @@ class RealLiveKitAdapter
       for (final pub in participant.audioTrackPublications) {
         final track = pub.track;
         if (track is lk.RemoteAudioTrack) {
-          await _applySingleRemoteTrackVolume(participant.identity, track);
+          await applySingleRemoteTrackVolume(participant.identity, track);
         }
       }
     }
@@ -575,6 +613,7 @@ class RealLiveKitAdapter
   Future<void> dispose() async {
     await disconnect();
     await _recovery.close();
+    await _localAudioChanged.close();
     await _activeSpeakersController.close();
     await _remoteParticipantsController.close();
     await _dataMessagesController.close();

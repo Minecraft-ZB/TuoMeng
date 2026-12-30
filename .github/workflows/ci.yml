@@ -69,6 +69,8 @@ jobs:
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror packaging/windows/test-microphone-gain.cpp -o "$RUNNER_TEMP/test-mic"
           "$RUNNER_TEMP/test-mic"
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-playback-suppression.cpp -o "$RUNNER_TEMP/test-playback"
+          "$RUNNER_TEMP/test-playback"
 
       - name: Run local release drill (isolated staging)
         run: node scripts/release-local-drill.mjs
@@ -142,6 +144,16 @@ jobs:
             "--dart-define=TUOMENG_DEFAULT_SERVER=$env:TUOMENG_DEFAULT_SERVER",
             "--dart-define=TUOMENG_UPDATE_CHANNEL=test"
           )
+          # A public IPv4 hint keeps the service reachable with local synthetic DNS.
+          # The client still verifies the original hostname during TLS negotiation.
+          if ($env:TUOMENG_DEFAULT_SERVER) {
+            $service = [Uri]$env:TUOMENG_DEFAULT_SERVER
+            $ipv4 = [Net.Dns]::GetHostAddresses($service.Host) |
+              Where-Object { $_.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork } |
+              Select-Object -First 1
+            if (!$ipv4) { throw 'No IPv4 address for the configured voice gateway' }
+            $argsList += "--dart-define=TUOMENG_GATEWAY_IPV4=$($ipv4.IPAddressToString)"
+          }
           if (-not [string]::IsNullOrWhiteSpace($env:TUOMENG_TEST_UPDATE_PUBKEY)) {
             $cleanPubkey = ($env:TUOMENG_TEST_UPDATE_PUBKEY -replace '[\r\n\s]+', '')
             $argsList += "--dart-define=TUOMENG_UPDATE_PUBKEY=$cleanPubkey"

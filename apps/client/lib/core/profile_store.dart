@@ -18,10 +18,12 @@ class UserProfileSettings {
     this.nickname = '',
     this.lastRoomName = '托梦小队',
     this.inputMode = VoiceInputMode.vad,
+    this.mobileUnmuteRequired = false,
     this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
     this.pttReleaseDelayMs = 180,
     this.audioProcessing = const AudioProcessingSettings(),
+    bool? playbackSuppressionEnabled,
     this.microphoneGainPercent = 100,
     this.selectedInputDeviceId,
     this.selectedOutputDeviceId,
@@ -30,17 +32,23 @@ class UserProfileSettings {
     this.autoCheckUpdates = true,
     this.autoUpdateWhenIdle = false,
     this.dismissedUpdateBuild = 0,
-  });
+  }) : _playbackSuppressionEnabled = playbackSuppressionEnabled;
 
   final String clientId;
   final String serverUrl;
   final String nickname;
   final String lastRoomName;
   final VoiceInputMode inputMode;
+  /// Migrated mobile profiles stay muted across restarts until the user
+  /// explicitly opens the microphone in a call.
+  final bool mobileUnmuteRequired;
   final VoiceQuality voiceQuality;
   final int pttVirtualKeyCode;
   final int pttReleaseDelayMs;
   final AudioProcessingSettings audioProcessing;
+  final bool? _playbackSuppressionEnabled;
+  bool get playbackSuppressionEnabled =>
+      _playbackSuppressionEnabled ?? audioProcessing.echoCancellation;
   final int microphoneGainPercent;
   final String? selectedInputDeviceId;
   final String? selectedOutputDeviceId;
@@ -59,10 +67,12 @@ class UserProfileSettings {
     String? nickname,
     String? lastRoomName,
     VoiceInputMode? inputMode,
+    bool? mobileUnmuteRequired,
     VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
     int? pttReleaseDelayMs,
     AudioProcessingSettings? audioProcessing,
+    bool? playbackSuppressionEnabled,
     int? microphoneGainPercent,
     String? selectedInputDeviceId,
     bool clearSelectedInputDevice = false,
@@ -80,10 +90,13 @@ class UserProfileSettings {
       nickname: nickname ?? this.nickname,
       lastRoomName: lastRoomName ?? this.lastRoomName,
       inputMode: inputMode ?? this.inputMode,
+      mobileUnmuteRequired: mobileUnmuteRequired ?? this.mobileUnmuteRequired,
       voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
       pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
       audioProcessing: audioProcessing ?? this.audioProcessing,
+      playbackSuppressionEnabled:
+          playbackSuppressionEnabled ?? this.playbackSuppressionEnabled,
       microphoneGainPercent:
           (microphoneGainPercent ?? this.microphoneGainPercent).clamp(0, 200),
       selectedInputDeviceId: clearSelectedInputDevice
@@ -106,10 +119,12 @@ class UserProfileSettings {
         'nickname': nickname,
         'lastRoomName': lastRoomName,
         'inputMode': inputMode.name,
+        if (mobileUnmuteRequired) 'mobileUnmuteRequired': true,
         'voiceQuality': voiceQuality.name,
         'pttVirtualKeyCode': pttVirtualKeyCode,
         'pttReleaseDelayMs': pttReleaseDelayMs,
         'audioProcessing': audioProcessing.toJson(),
+        'playbackSuppressionEnabled': playbackSuppressionEnabled,
         'microphoneGainPercent': microphoneGainPercent,
         'selectedInputDeviceId': selectedInputDeviceId,
         'selectedOutputDeviceId': selectedOutputDeviceId,
@@ -133,6 +148,7 @@ class UserProfileSettings {
       nickname: (json['nickname'] ?? '').toString(),
       lastRoomName: (json['lastRoomName'] ?? '托梦小队').toString(),
       inputMode: modeRaw == 'ptt' ? VoiceInputMode.ptt : VoiceInputMode.vad,
+      mobileUnmuteRequired: json['mobileUnmuteRequired'] == true,
       voiceQuality: VoiceQuality.values.firstWhere(
         (q) => q.name == json['voiceQuality'],
         orElse: () => VoiceQuality.standard,
@@ -146,6 +162,9 @@ class UserProfileSettings {
             ? json['audioProcessing'] as Map<String, dynamic>
             : null,
       ),
+      playbackSuppressionEnabled: json['playbackSuppressionEnabled'] is bool
+          ? json['playbackSuppressionEnabled'] as bool
+          : null,
       microphoneGainPercent: json['microphoneGainPercent'] is int
           ? (json['microphoneGainPercent'] as int).clamp(0, 200)
           : 100,

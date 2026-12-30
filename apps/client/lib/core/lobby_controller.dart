@@ -70,6 +70,36 @@ class LoginVault {
       : _storage.write(key: key, value: value);
 }
 
+String _accountSuffix(String id) => id.length > 8 ? id.substring(id.length - 8) : id;
+
+/// Only display information crosses the confirmation dialog boundary.
+class LoginPreview {
+  const LoginPreview(this.nickname, this.suffix, this.spaceCount, this.firstSpace);
+  final String nickname, suffix;
+  final int spaceCount;
+  final String? firstSpace;
+}
+
+class _Login {
+  const _Login(this.nickname, this.token, this.deviceKey, this.id);
+  _Login.fromJson(Map record)
+      : nickname = record['nickname'] as String,
+        token = record['token'] as String,
+        deviceKey = record['deviceKey'] as String?,
+        id = record['userId'] as String?;
+
+  final String nickname, token;
+  final String? deviceKey, id;
+  String get label => id == null ? nickname : '$nickname · ${_accountSuffix(id!)}';
+
+  Map<String, String> toJson() => {
+    'nickname': nickname,
+    'token': token,
+    'deviceKey': ?deviceKey,
+    'userId': ?id,
+  };
+}
+
 class LobbyController extends ChangeNotifier {
   LobbyController(
     this.room, {
@@ -111,6 +141,13 @@ class LobbyController extends ChangeNotifier {
   bool local = false;
   bool deviceLogin = false;
   String? _deviceKey;
+  String? _userId;
+  List<_Login> _previous = [];
+  String? get accountSuffix => _userId == null ? null : _accountSuffix(_userId!);
+  List<String> get savedAccounts => _previous.map((a) => a.label).toList();
+  int _revision = 0;
+  bool _refreshing = false;
+  bool confirmingLogin = false;
   bool beta = false;
   bool requiresSecret = false;
   Set<String> providers = {};
@@ -140,6 +177,7 @@ class LobbyController extends ChangeNotifier {
 
   Future<void> _run(Future<void> Function() fn) async {
     if (busy || _disposed || room.isInRoom) return;
+    _revision++;
     busy = true;
     error = null;
     room.clearMessages();
@@ -188,6 +226,12 @@ class LobbyController extends ChangeNotifier {
     local = false;
     deviceLogin = false;
     _deviceKey = null;
+    _userId = null;
+    _previous = [];
+    signedIn = false;
+    spaces = [];
+    activeSpace = null;
+    activeChannel = 'default';
     beta = false;
     _token = null;
     savedName = null;
@@ -199,9 +243,10 @@ class LobbyController extends ChangeNotifier {
       final saved = await vault.read(_key);
       if (saved != null) {
         final record = jsonDecode(saved) as Map;
-        savedName = record['nickname'] as String;
-        _token = record['token'] as String;
-        _deviceKey = record['deviceKey'] as String?;
+        final login = _Login.fromJson(record);
+        _previous = (record['previous'] as List? ?? const [])
+            .cast<Map>().map(_Login.fromJson).toList();
+        _use(login);
       }
     } catch (_) {
       warning = '设备未能读取上次登录，请重新登录。';
@@ -370,6 +415,7 @@ class LobbyController extends ChangeNotifier {
       final next = await room.api.lobby(
         endpoint, 'auth/renew', token: _deviceKey, body: {},
       );
+      _checkIdentity(_userId, next['user']['id'] as String);
       _token = next['token'] as String;
       await _saveName(next['user']['nickname'] as String);
     } on ApiException catch (e) {
@@ -389,22 +435,144 @@ class LobbyController extends ChangeNotifier {
     return code;
   }
 
-  Future<void> recover(String code) => _run(() async {
-    if (!deviceLogin || _token != null) return;
+  _Login? get _current => _token == null ? null :
+      _Login(savedName!, _token!, _deviceKey, _userId);
+
+  void _use(_Login? login) {
+    savedName = login?.nickname;
+    _token = login?.token;
+    _deviceKey = login?.deviceKey;
+    _userId = login?.id;
+  }
+
+  // One secure write commits both sides. Do not split a session from the
+  // device key that renews it, even if the application closes mid-switch.
+  Future<void> _persist(_Login? login, List<_Login> previous) =>
+      vault.write(_key, login == null ? null : jsonEncode({
+        ...login.toJson(),
+        if (previous.isNotEmpty) 'previous': previous.map((a) => a.toJson()).toList(),
+      }));
+
+  void _checkIdentity(String? expected, String actual) {
+    if (actual.isEmpty || (expected != null && expected != actual)) {
+      throw const FormatException('account mismatch');
+    }
+  }
+
+  List<Space> _readSpaces(Map<String, dynamic> data) =>
+      (data['spaces'] as List).cast<Map<String, dynamic>>().map(Space.fromJson).toList();
+
+  Future<void> _discard(_Login login) async {
+    if (login.token == _token || login.deviceKey != null && login.deviceKey == _deviceKey) return;
+    try {
+      await room.api.lobby(endpoint, 'auth/logout',
+          token: login.deviceKey ?? login.token, body: {});
+    } catch (_) {
+      // This unused temporary session never entered the local vault.
+    }
+  }
+
+  Future<void> recover(String code, {
+    Future<bool> Function(LoginPreview)? confirm,
+  }) => _run(() async {
+    if (!deviceLogin) return;
     final result = await room.api.lobby(
       endpoint, 'auth/recover', body: {'recoveryCode': code.trim()},
     );
-    await _accept(result);
+    final login = _Login(result['user']['nickname'] as String, result['token'] as String,
+        null, result['user']['id'] as String);
+    try {
+      await _activate(login, confirm: confirm);
+    } finally {
+      // The server also revokes a device by its matching session token.
+      if (login.token != _token) await _discard(login);
+    }
   });
+
+  Future<void> switchBack(int index) => _run(() async {
+    if (!deviceLogin || index < 0 || index >= _previous.length) return;
+    final saved = _previous[index];
+    try {
+      await _activate(saved, saved: saved);
+    } on ApiException catch (e) {
+      if (e.statusCode != 401 || saved.deviceKey == null) rethrow;
+      final next = await room.api.lobby(
+        endpoint, 'auth/renew', token: saved.deviceKey, body: {},
+      );
+      _checkIdentity(saved.id, next['user']['id'] as String);
+      await _activate(_Login(next['user']['nickname'] as String,
+          next['token'] as String, saved.deviceKey, next['user']['id'] as String),
+          saved: saved);
+    }
+  });
+
+  Future<void> _activate(_Login candidate, {
+    _Login? saved,
+    Future<bool> Function(LoginPreview)? confirm,
+  }) async {
+    final current = _current;
+    final data = await room.api.lobby(endpoint, 'spaces', token: candidate.token);
+    final id = data['user']['id'] as String;
+    _checkIdentity(candidate.id, id);
+    final name = data['user']['nickname'] as String;
+    final list = _readSpaces(data);
+    if (current != null && confirm != null) {
+      confirmingLogin = true;
+      _refresh();
+      try {
+        final accepted = await confirm(
+          LoginPreview(name, _accountSuffix(id), list.length, list.firstOrNull?.name),
+        );
+        if (!accepted) return;
+      } finally {
+        confirmingLogin = false;
+        _refresh();
+      }
+    }
+    if (_disposed || room.isInRoom) return;
+    final device = candidate.deviceKey ?? (await room.api.lobby(
+      endpoint, 'auth/device', token: candidate.token, body: {},
+    ))['deviceKey'] as String;
+    if (device.isEmpty || (current?.id != id && current?.deviceKey == device)) {
+      throw const FormatException('invalid device');
+    }
+    final next = _Login(name, candidate.token, device, id);
+    final previous = <_Login>[
+      if (current != null && current.id != id) current,
+      for (final other in _previous)
+        if (other != saved && other.id != id) other,
+    ];
+    final replaced = [
+      if (current != null && current.id == id) current,
+      for (final old in _previous)
+        if (old != saved && old.id == id) old,
+    ];
+    try {
+      await _persist(next, previous);
+    } catch (_) {
+      error = '无法安全保存登录，已保留原账号。请检查设备存储后重试。';
+      return;
+    }
+    _use(next);
+    _previous = previous;
+    activeSpace = null;
+    activeChannel = 'default';
+    if (current != null) pendingCode = null;
+    spaces = list;
+    signedIn = true;
+    warning = null;
+    for (final old in replaced) {
+      await _discard(old);
+    }
+    if (room.settings.nickname != name) {
+      await room.updateConnectionPrefs(nickname: name);
+    }
+  }
 
   Future<void> _saveName(String name) async {
     savedName = name;
     try {
-      await vault.write(_key, jsonEncode({
-        'nickname': name,
-        'token': _token,
-        if (_deviceKey != null) 'deviceKey': _deviceKey,
-      }));
+      await _persist(_current, _previous);
     } catch (_) {
       warning = '设备未能保存登录状态，关闭应用后需要重新登录。';
     }
@@ -415,13 +583,13 @@ class LobbyController extends ChangeNotifier {
 
   Future<void> _forget() async {
     activeSpace = null;
+    activeChannel = 'default';
+    pendingCode = null;
     signedIn = false;
-    savedName = null;
-    _token = null;
-    _deviceKey = null;
+    _use(_previous.isEmpty ? null : _previous.removeAt(0));
     spaces = [];
     try {
-      await vault.write(_key, null);
+      await _persist(_current, _previous);
     } catch (_) {
       warning = '设备未能清除上次的登录记录。';
     }
@@ -451,17 +619,39 @@ class LobbyController extends ChangeNotifier {
   Future<void> _fetch() async {
     final data = await _accountRequest('spaces');
     final name = data['user']['nickname'] as String;
-    if (savedName != name || room.settings.nickname != name) {
+    final id = data['user']['id'] as String;
+    _checkIdentity(_userId, id);
+    final list = _readSpaces(data);
+    if (_userId != id || savedName != name || room.settings.nickname != name) {
+      _userId = id;
       await _saveName(name);
     }
-    spaces = (data['spaces'] as List)
-        .cast<Map<String, dynamic>>()
-        .map(Space.fromJson)
-        .toList();
+    spaces = list;
     signedIn = true;
   }
 
   Future<void> refresh() => _run(_fetch);
+
+  Future<void> refreshOnResume() async {
+    if (_refreshing || !signedIn || busy || _disposed || room.isInRoom) return;
+    final revision = _revision;
+    _refreshing = true;
+    try {
+      final data = await room.api.lobby(endpoint, 'spaces', token: _token);
+      if (_disposed || _revision != revision || room.isInRoom) return;
+      _checkIdentity(_userId, data['user']['id'] as String);
+      spaces = _readSpaces(data);
+      _refresh();
+    } on ApiException catch (e) {
+      if (e.statusCode == 401 && _revision == revision && _deviceKey != null) {
+        await refresh();
+      }
+    } catch (_) {
+      // Keep the known-good list if the resumed network is not ready.
+    } finally {
+      _refreshing = false;
+    }
+  }
 
   Future<void> _saveSpace(
     String path,

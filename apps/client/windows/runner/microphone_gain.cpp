@@ -1,6 +1,7 @@
 #include "microphone_gain.h"
 
 #include "microphone_gain_filter.h"
+#include "playback_suppression.h"
 
 // Use the same WebRTC instance as LiveKit. Keep third-party header warnings
 // local to those headers; runner code still builds with /W4 /WX.
@@ -18,14 +19,23 @@ namespace {
 
 class CaptureGain final : public libwebrtc::RTCAudioProcessing::CustomProcessing {
  public:
-  void Initialize(int, int channels) override { filter.Initialize(channels); }
+  void Initialize(int, int channels) override {
+    mono_ = channels == 1;
+    tuomeng::ResetPlaybackAnalysis();
+    filter.Initialize(channels);
+  }
   void Process(int, int frames, int capacity, float* buffer) override {
+    if (mono_) tuomeng::SuppressPlayback(frames, capacity, buffer);
     filter.Process(frames, capacity, buffer);
   }
-  void Reset(int) override { filter.Reset(); }
-  void Release() override { filter.Initialize(0); }
+  void Reset(int) override {
+    tuomeng::ResetPlaybackAnalysis();
+    filter.Reset();
+  }
+  void Release() override { Initialize(0, 0); }
 
   tuomeng::MicrophoneGainFilter filter;
+  bool mono_ = false;
 };
 
 // m150 stores a non-owning callback pointer and can dereference a null
@@ -35,21 +45,26 @@ bool attached = false;  // Flutter platform thread only.
 
 }  // namespace
 
+bool AttachMicrophoneProcessing() {
+  if (attached) return true;
+  auto* plugin = FlutterWebRTCPluginSharedInstance();
+  if (!plugin) return false;
+  auto audio = plugin->audio_processing();
+  if (!audio.get()) return false;
+  audio->SetCapturePostProcessing(&capture);
+  attached = true;
+  return true;
+}
+
 bool SetMicrophoneGain(int percent) {
   if (!tuomeng::MicrophoneGainFilter::Valid(percent)) return false;
-  if (!attached) {
-    if (percent == 100) return true;
-    auto* plugin = FlutterWebRTCPluginSharedInstance();
-    if (!plugin) return false;
-    auto audio = plugin->audio_processing();
-    if (!audio.get()) return false;
-    audio->SetCapturePostProcessing(&capture);
-    attached = true;
-  }
+  if (!attached && percent == 100) return true;
+  if (!AttachMicrophoneProcessing()) return false;
   return capture.filter.Set(percent);
 }
 
 void ShutdownMicrophoneGain() {
+  tuomeng::StopPlaybackSuppression();
   capture.filter.Set(100);
   attached = false;
 }

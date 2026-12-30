@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/services.dart' show MethodChannel;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
@@ -49,6 +50,16 @@ class _ControllableBridge extends FallbackPlatformBridge {
     await pttCtrl.close();
     await super.dispose();
   }
+}
+
+class _MobileBridge extends _ControllableBridge {
+  _MobileBridge(this.platformName);
+
+  @override
+  final String platformName;
+
+  @override
+  bool get supportsGlobalPtt => false;
 }
 
 class _WindowsBridge extends _ControllableBridge
@@ -440,6 +451,151 @@ void main() {
         liveKit: env.liveKit,
         profile: profile,
       );
+    }
+
+    test('old echo cancellation is used only as the initial playback preference', () {
+      final old = UserProfileSettings.fromJson({
+        'audioProcessing': {'echoCancellation': false},
+      }, fallbackClientId: 'test');
+      expect(old.playbackSuppressionEnabled, isFalse);
+      expect(old.copyWith(audioProcessing: const AudioProcessingSettings()).playbackSuppressionEnabled, isFalse);
+      final saved = old.copyWith(playbackSuppressionEnabled: true);
+      final fresh = UserProfileSettings.fromJson(saved.toJson(), fallbackClientId: 'test');
+      expect(fresh.audioProcessing.echoCancellation, isFalse);
+      expect(fresh.playbackSuppressionEnabled, isTrue);
+    });
+
+    test('Windows playback reference follows actual mic, deafen, PTT, reconnect and leave', () async {
+      final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+      const channel = MethodChannel('tuomeng/windows_audio');
+      final requests = <bool>[];
+      final first = Completer<bool>();
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'playbackSuppressionStatus') return 'ready';
+        expect(call.method, 'setPlaybackSuppression');
+        expect(call.arguments['outputDeviceId'], isNull);
+        requests.add(call.arguments['enabled'] as bool);
+        if (requests.length == 1) return first.future;
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final env = await joinWindows();
+      final room = env.controller;
+      expect(requests, [true]);
+      await room.toggleMute();
+      expect(requests, [true, false]);
+      first.complete(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(room.playbackSuppressionStatus, 'off');
+      await room.toggleMute();
+      await Future<void>.delayed(Duration.zero);
+      expect(room.playbackSuppressionStatus, 'ready');
+      await room.toggleDeafen();
+      expect(requests.last, isFalse);
+      await room.toggleDeafen();
+      expect(requests.last, isTrue);
+      await room.setInputMode(VoiceInputMode.ptt);
+      expect(requests.last, isFalse);
+      await room.setManualPttHeld(true);
+      expect(requests.last, isTrue);
+      await room.setManualPttHeld(false);
+      expect(requests.last, isFalse);
+      await room.setInputMode(VoiceInputMode.vad);
+      env.liveKit.hostMuted.add(true);
+      await Future<void>.delayed(Duration.zero);
+      expect(requests.last, isFalse);
+      env.liveKit.hostMuted.add(false);
+      await Future<void>.delayed(Duration.zero);
+      expect(requests.last, isTrue);
+      env.liveKit.phase.add(RoomConnectionPhase.reconnecting);
+      await Future<void>.delayed(Duration.zero);
+      expect(requests.last, isFalse);
+      env.liveKit.phase.add(RoomConnectionPhase.connected);
+      await Future<void>.delayed(Duration.zero);
+      expect(requests.last, isTrue);
+      await room.setPlaybackSuppression(false);
+      expect(requests.last, isFalse);
+      expect((await env.profile.load()).playbackSuppressionEnabled, isFalse);
+      await room.setPlaybackSuppression(true);
+      expect(requests.last, isTrue);
+      await room.leaveRoom();
+      expect(requests.last, isFalse);
+    });
+
+    test('unavailable playback reference does not interrupt Windows speech', () async {
+      final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+      const channel = MethodChannel('tuomeng/windows_audio');
+      messenger.setMockMethodCallHandler(channel, (_) async => false);
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final env = await joinWindows();
+      await Future<void>.delayed(Duration.zero);
+      expect(env.controller.playbackSuppressionStatus, 'unavailable');
+      expect(env.controller.isMicActivelyPublishing, isTrue);
+      expect(env.liveKit.micEnabledHistory.last, isTrue);
+    });
+
+    for (final os in ['android', 'ios']) {
+      test('$os old PTT stays muted through restart until explicit unmute', () async {
+        final legacy = UserProfileSettings.fromJson(
+          {'clientId': 'test-phone', 'inputMode': 'ptt'},
+          fallbackClientId: 'unused',
+        );
+        final profile = InMemoryProfileStore(legacy);
+        final first = await createJoinedController(
+          platform: _MobileBridge(os),
+          profile: profile,
+        );
+        addTearDown(first.bridge.dispose);
+        addTearDown(first.controller.dispose);
+        expect(first.controller.supportsPushToTalk, isFalse);
+        expect(first.controller.inputMode, VoiceInputMode.vad);
+        expect(first.controller.isManualMuted, isTrue);
+        await first.controller.setInputMode(VoiceInputMode.ptt);
+        await first.controller.setManualPttHeld(true);
+        await first.controller.toggleDeafen();
+        await first.controller.toggleDeafen();
+        expect(first.controller.inputMode, VoiceInputMode.vad);
+        expect(first.liveKit.micEnabledHistory, isNot(contains(true)));
+        await first.controller.leaveRoom();
+        final saved = UserProfileSettings.fromJson(
+          (await profile.load()).toJson(),
+          fallbackClientId: 'unused',
+        );
+        expect(saved.inputMode, VoiceInputMode.vad);
+        expect(saved.mobileUnmuteRequired, isTrue);
+
+        final restored = InMemoryProfileStore(saved);
+        final next = await createJoinedController(
+          platform: _MobileBridge(os),
+          profile: restored,
+        );
+        addTearDown(next.bridge.dispose);
+        addTearDown(next.controller.dispose);
+        expect(next.liveKit.micEnabledHistory, isNot(contains(true)));
+        expect(next.controller.isManualMuted, isTrue);
+        await next.controller.toggleMute();
+        expect(next.liveKit.micEnabledHistory.last, isTrue);
+        expect((await restored.load()).mobileUnmuteRequired, isFalse);
+        await next.controller.leaveRoom();
+      });
+
+      test('$os regular voice profiles keep their existing join behavior', () async {
+        final env = await createJoinedController(platform: _MobileBridge(os));
+        addTearDown(env.bridge.dispose);
+        addTearDown(env.controller.dispose);
+        expect(env.controller.isManualMuted, isFalse);
+        expect(env.controller.playbackSuppressionStatus, 'off');
+        expect(env.liveKit.micEnabledHistory.last, isTrue);
+        await env.controller.setInputMode(VoiceInputMode.ptt);
+        expect(env.controller.inputMode, VoiceInputMode.vad);
+        await env.controller.setMemberVolume('peer', 2.5);
+        expect(env.liveKit.lastVolumes['peer'], 2);
+        await env.controller.toggleDeafen();
+        expect(env.liveKit.lastDeafened, isTrue);
+        await env.controller.toggleDeafen();
+        expect(env.liveKit.lastVolumes['peer'], 2);
+        await env.controller.leaveRoom();
+      });
     }
 
     test('mute pressed during connection cannot be undone by the join snapshot', () async {

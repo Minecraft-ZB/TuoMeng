@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import '../../core/direct_network.dart';
 import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/update_service.dart';
@@ -49,6 +50,7 @@ class SettingsPage extends StatelessWidget {
         final ap = settings.audioProcessing;
         final bridge = controller.bridge;
         final windows = bridge.platformName == 'windows';
+        final allowPtt = controller.supportsPushToTalk;
         final updateState = updateService.state;
 
         final busy =
@@ -111,34 +113,37 @@ class SettingsPage extends StatelessWidget {
                       page('voice', [
                         // 1. 语音输入模式与 Windows 全局 PTT
                         _SectionCard(
-                          title: '发言方式',
+                          title: allowPtt ? '发言方式' : '语音设置',
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
-                              SegmentedButton<VoiceInputMode>(
-                                segments: const <ButtonSegment<VoiceInputMode>>[
-                                  ButtonSegment<VoiceInputMode>(
-                                    value: VoiceInputMode.vad,
-                                    icon: Icon(Icons.mic),
-                                    label: Text('自由麦'),
-                                  ),
-                                  ButtonSegment<VoiceInputMode>(
-                                    value: VoiceInputMode.ptt,
-                                    icon: Icon(Icons.keyboard_voice),
-                                    label: Text('按键说话'),
-                                  ),
-                                ],
-                                selected: <VoiceInputMode>{
-                                  controller.inputMode,
-                                },
-                                onSelectionChanged: (values) {
-                                  if (values.isNotEmpty) {
-                                    controller.setInputMode(values.first);
-                                  }
-                                },
-                              ),
-                              const SizedBox(height: 12),
-                              if (controller.inputMode == VoiceInputMode.ptt &&
+                              if (allowPtt)
+                                SegmentedButton<VoiceInputMode>(
+                                  segments:
+                                      const <ButtonSegment<VoiceInputMode>>[
+                                        ButtonSegment<VoiceInputMode>(
+                                          value: VoiceInputMode.vad,
+                                          icon: Icon(Icons.mic),
+                                          label: Text('自由麦'),
+                                        ),
+                                        ButtonSegment<VoiceInputMode>(
+                                          value: VoiceInputMode.ptt,
+                                          icon: Icon(Icons.keyboard_voice),
+                                          label: Text('按键说话'),
+                                        ),
+                                      ],
+                                  selected: <VoiceInputMode>{
+                                    controller.inputMode,
+                                  },
+                                  onSelectionChanged: (values) {
+                                    if (values.isNotEmpty) {
+                                      controller.setInputMode(values.first);
+                                    }
+                                  },
+                                ),
+                              if (allowPtt) const SizedBox(height: 12),
+                              if (allowPtt &&
+                                  controller.inputMode == VoiceInputMode.ptt &&
                                   bridge.supportsGlobalPtt) ...<Widget>[
                                 Row(
                                   children: <Widget>[
@@ -182,17 +187,9 @@ class SettingsPage extends StatelessWidget {
                                     color: Color(0xFF94A3B8),
                                   ),
                                 ),
-                              ] else if (controller.inputMode ==
-                                  VoiceInputMode.ptt) ...<Widget>[
-                                Text(
-                                  '移动端在按键说话模式下，请在语音房底部按住“按住说话”按钮发言（松手延尾 ${settings.pttReleaseDelayMs}ms）。',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: Color(0xFF94A3B8),
-                                  ),
-                                ),
                               ],
-                              const Divider(height: 16, color: nightLine),
+                              if (allowPtt)
+                                const Divider(height: 16, color: nightLine),
                               _VoiceQualityPicker(controller),
                             ],
                           ),
@@ -250,6 +247,22 @@ class SettingsPage extends StatelessWidget {
                                       ap.copyWith(echoCancellation: v),
                                     ),
                               ),
+                              if (windows)
+                                SwitchListTile(
+                                  key: const Key('playback_suppression'),
+                                  contentPadding: EdgeInsets.zero,
+                                  title: const Text('外放串音抑制'),
+                                  subtitle: Text(
+                                    '${switch (controller.playbackSuppressionStatus) {
+                                      'ready' => '正在抑制外放串音。',
+                                      'starting' => '正在启动。',
+                                      'unavailable' => '暂时不可用，语音通话可继续。',
+                                      _ => settings.playbackSuppressionEnabled ? '开麦时自动启用。' : '已关闭。',
+                                    }}仅在通话开麦期间对照 Windows 默认播放设备的声音，减少直播、游戏等声音传给队友。参考声音不会保存或上传。',
+                                  ),
+                                  value: settings.playbackSuppressionEnabled,
+                                  onChanged: controller.setPlaybackSuppression,
+                                ),
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 title: const Text('背景降噪'),
@@ -275,12 +288,34 @@ class SettingsPage extends StatelessWidget {
                         ),
                         const SizedBox(height: 14),
 
+                        if (directNetwork.supported) ...[
+                          _SectionCard(
+                            title: '网络连接',
+                            child: ValueListenableBuilder<bool>(
+                              valueListenable: directNetwork.enabled,
+                              builder: (context, enabled, _) => SwitchListTile(
+                                contentPadding: EdgeInsets.zero,
+                                title: const Text('优先直连广州'),
+                                subtitle: const Text(
+                                  '仅影响托梦。优先用本机网络，直连受限时沿用系统线路。切换后请重新加入语音。',
+                                ),
+                                value: enabled,
+                                onChanged: directNetwork.change,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 14),
+                        ],
                         _SectionCard(
                           title: '提示音',
                           child: SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text('频道进出提示音'),
-                            subtitle: const Text('进出频道、切换闭耳，以及你或队友手动开关自由麦时播放。按键说话时不会反复响。'),
+                            subtitle: Text(
+                              allowPtt
+                                  ? '进出频道、切换闭耳，以及你或队友手动开关自由麦时播放。按键说话时不会反复响。'
+                                  : '进出频道、切换闭耳，以及你或队友手动开关麦克风时播放。',
+                            ),
                             value: controller.channelSoundsEnabled,
                             onChanged: controller.setChannelSoundsEnabled,
                           ),
@@ -564,9 +599,10 @@ class SettingsPage extends StatelessWidget {
                                               UpdateCheckPhase.upToDate
                                         ? '已经是最新版本'
                                         : updateState.message ??
-                                            (updateService.supportsInCallDownload
-                                                ? '可边通话边下载。手动点更新后，校验通过才会断开语音并安装。'
-                                                : '可在通话中检查新版，通话结束后再安装。'),
+                                              (updateService
+                                                      .supportsInCallDownload
+                                                  ? '可边通话边下载。手动点更新后，校验通过才会断开语音并安装。'
+                                                  : '可在通话中检查新版，通话结束后再安装。'),
                                     style: const TextStyle(
                                       fontSize: 13,
                                       color: starlight,
@@ -575,7 +611,8 @@ class SettingsPage extends StatelessWidget {
                                   ),
                                 ),
                               FilledButton.icon(
-                                onPressed: busy || controller.isBusy || !configured
+                                onPressed:
+                                    busy || controller.isBusy || !configured
                                     ? null
                                     : () async {
                                         if (updateState.hasAvailableUpdate) {
