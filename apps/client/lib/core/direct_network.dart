@@ -100,6 +100,20 @@ InternetAddress? publicGateway(String hint) {
   return ip;
 }
 
+/// dart:io converts a WebSocket URL without an explicit port to HTTP(S)
+/// with port 0. HttpClient resolves that sentinel for its own dialer, but
+/// passes the original URI to findProxy and custom connection factories.
+Uri effectiveHttpUri(Uri uri) {
+  if (uri.port != 0) return uri;
+  if (uri.scheme == 'https') {
+    return uri.replace(port: HttpClient.defaultHttpsPort);
+  }
+  if (uri.scheme == 'http') {
+    return uri.replace(port: HttpClient.defaultHttpPort);
+  }
+  return uri;
+}
+
 /// Applies to this process only. Invites, chat links and redirects never
 /// supply the address used for a direct TLS connection or a voice route.
 class DirectNetwork extends HttpOverrides {
@@ -214,10 +228,14 @@ class DirectNetwork extends HttpOverrides {
   @override
   HttpClient createHttpClient(SecurityContext? context) {
     final client = super.createHttpClient(context);
-    client.findProxy = (uri) =>
-        matches(uri) ? 'DIRECT' : HttpClient.findProxyFromEnvironment(uri);
+    client.findProxy = (request) {
+      final uri = effectiveHttpUri(request);
+      return matches(uri) ? 'DIRECT' : HttpClient.findProxyFromEnvironment(uri);
+    };
     if (Platform.isWindows && gateway != null) {
-      client.connectionFactory = (uri, proxyHost, proxyPort) async {
+      client.connectionFactory = (request, proxyHost, proxyPort) async {
+        // Resolve before branching: the system fallback also opens a socket.
+        final uri = effectiveHttpUri(request);
         if (proxyHost != null) {
           return Socket.startConnect(proxyHost, proxyPort ?? uri.port);
         }

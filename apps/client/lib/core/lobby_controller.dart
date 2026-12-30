@@ -712,8 +712,20 @@ class LobbyController extends ChangeNotifier {
     final client = access(space);
     activeSpace = client;
     activeChannel = channel;
-    await room.enterSpaceVoice(() => client.admit(channel),
-        inviteCode: space.invite, startMuted: muted, startDeafened: deafened);
+    try {
+      await room.enterSpaceVoice(() => client.admit(channel),
+          inviteCode: space.invite, startMuted: muted, startDeafened: deafened);
+    } on ApiException {
+      rethrow;
+    } catch (_) {
+      // Never pass raw SDK exceptions or room credentials into the lobby.
+      error = '没能连上语音频道，请再点一次「加入语音」。小队和聊天记录会保留。';
+    } finally {
+      if (!room.isInRoom && identical(activeSpace, client)) {
+        activeSpace = null;
+        activeChannel = 'default';
+      }
+    }
   });
 
   bool _switching = false;

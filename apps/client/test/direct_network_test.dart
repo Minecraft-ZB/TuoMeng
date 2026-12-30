@@ -7,6 +7,42 @@ import 'package:tuomeng/core/direct_voice.dart';
 
 void main() {
   test(
+    'WebSocket handshakes resolve default ports before either socket path',
+    () async {
+      final service = DirectNetwork(
+        'https://app.example/dreamlink',
+        '203.0.113.9',
+      );
+      for (final (url, port, direct) in [
+        ('wss://app.example/dreamlink-signal/rtc', 443, true),
+        ('wss://app.example:443/dreamlink-signal/rtc/v1', 443, true),
+        ('wss://app.example:8443/dreamlink-signal/rtc', 8443, false),
+        ('ws://localhost/rtc', 80, false),
+        ('ws://localhost:7880/rtc', 7880, false),
+      ]) {
+        final client = HttpClient()..findProxy = (_) => 'DIRECT';
+        addTearDown(() => client.close(force: true));
+        Uri? seen;
+        client.connectionFactory = (request, proxy, proxyPort) async {
+          seen = effectiveHttpUri(request);
+          throw const SocketException('test stops before opening a socket');
+        };
+        await expectLater(
+          WebSocket.connect(url, customClient: client),
+          throwsA(isA<SocketException>()),
+        );
+        expect(seen?.port, port, reason: url);
+        expect(service.matches(seen!), direct, reason: url);
+      }
+      final raw = Uri.parse('https://app.example:0/dreamlink-signal/rtc?x=1');
+      service.enabled.value = false;
+      expect(service.matches(effectiveHttpUri(raw)), isFalse);
+      expect(effectiveHttpUri(raw).port, 443);
+      expect(effectiveHttpUri(raw).query, raw.query);
+    },
+  );
+
+  test(
     'only the configured secure endpoint and its signaling path qualify',
     () {
       final network = DirectNetwork(
