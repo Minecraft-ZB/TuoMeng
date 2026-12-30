@@ -11,7 +11,7 @@ import UIKit
 /// 安全约束：
 /// - 仅负责原生 `AVAudioSession` 会话激活、路由切换、权限与系统事件转发；
 /// - 绝不绕过 Dart 层 `VoiceAudioPolicy` 手动静音锁自动开麦。
-@objc public final class TuoMengAudioPlugin: NSObject, FlutterPlugin, FlutterStreamHandler {
+@objc public final class TuoMengAudioPlugin: NSObject, FlutterPlugin, FlutterStreamHandler, AVAudioPlayerDelegate {
   private static let methodChannelName = "io.github.minecraftzb.tuomeng/platform"
   private static let eventChannelName = "io.github.minecraftzb.tuomeng/platform_events"
 
@@ -32,6 +32,7 @@ import UIKit
   private var isInterrupted = false
   private var preferredOutputRoute: String?
   private var lastSessionConfig: [String: Any] = [:]
+  private var channelCue: AVAudioPlayer?
 
   public static func register(with registrar: FlutterPluginRegistrar) {
     let messenger = registrar.messenger()
@@ -75,6 +76,15 @@ import UIKit
 
   public func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
+    case "playChannelSound":
+      if !isInterrupted, let bytes = call.arguments as? FlutterStandardTypedData {
+        channelCue?.stop()
+        channelCue = try? AVAudioPlayer(data: bytes.data)
+        channelCue?.delegate = self
+        if channelCue?.play() != true { channelCue = nil }
+      }
+      result(nil)
+
     case "checkMicrophonePermission":
       result(currentMicrophonePermissionState())
 
@@ -131,6 +141,16 @@ import UIKit
 
     default:
       result(FlutterMethodNotImplemented)
+    }
+  }
+
+  public func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+    guard channelCue === player else { return }
+    channelCue = nil
+    // A local leave cue can finish after the call's audio session was stopped.
+    // Return focus without ever deactivating an ongoing or newly started call.
+    if !isCallSessionActive && !isInterrupted {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
     }
   }
 

@@ -1,5 +1,3 @@
-import 'dart:io';
-
 import 'package:flutter/material.dart';
 
 import '../../core/room_controller.dart';
@@ -17,6 +15,11 @@ class UpdateDialog extends StatelessWidget {
   final VoiceRoomController roomController;
   final TuoMengUpdateService updateService;
 
+  bool get _busy =>
+      roomController.isBusy ||
+      roomController.isInRoom ||
+      roomController.isInActiveCall;
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
@@ -24,38 +27,53 @@ class UpdateDialog extends StatelessWidget {
       builder: (context, _) {
         final state = updateService.state;
         final release = state.availableRelease;
-        final inCall = roomController.isInActiveCall;
-        final isDownloading = state.phase == UpdateCheckPhase.downloading ||
-            state.phase == UpdateCheckPhase.verifying;
+        final inCall = _busy;
+        final settings = roomController.settings;
+        final windows = updateService.supportsAutoInstall;
+        final kind = roomController.bridge.supportedUpdateKind;
+        final ios = kind == PlatformUpdateKind.iosTestFlight;
+        final progress = state.downloadProgress;
+        final isDownloading =
+            state.phase == UpdateCheckPhase.downloading ||
+            state.phase == UpdateCheckPhase.verifying ||
+            state.phase == UpdateCheckPhase.checking;
+        final disabled = isDownloading || inCall || state.requiresAppExit;
+        final explanation = switch (kind) {
+          PlatformUpdateKind.windowsInnoInstaller => '安装后托梦会自动重启，保留原来的账号和设置。',
+          PlatformUpdateKind.androidApk =>
+            '下载完成后，请在安卓系统弹窗里确认安装。如果系统询问，请允许托梦安装更新。',
+          PlatformUpdateKind.iosTestFlight => 'iPhone 需要在 TestFlight 里确认更新。',
+          PlatformUpdateKind.unsupported => '当前设备暂不支持应用内更新。',
+        };
 
         return AlertDialog(
+          scrollable: true,
           title: Row(
             children: <Widget>[
               const Icon(Icons.system_update_alt, color: Color(0xFF34D399)),
               const SizedBox(width: 8),
               Expanded(
                 child: Text(
-                  release != null
-                      ? '发现新版本 v${release.version}+${release.buildNumber}'
-                      : '版本更新',
+                  release != null ? '托梦 ${release.version} 可更新' : '版本更新',
                 ),
               ),
             ],
           ),
-          content: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 440),
+          content: SizedBox(
+            width: 396,
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.start,
               children: <Widget>[
                 Text(
-                  '当前版本：v${state.currentVersion}+${state.currentBuildNumber}（渠道：${state.channel}）',
+                  '当前版本 ${state.currentVersion}  ·  构建号 ${state.currentBuildNumber}',
                   style: Theme.of(context).textTheme.bodySmall,
                 ),
-                if (release != null && release.notes.trim().isNotEmpty) ...<Widget>[
+                if (release != null &&
+                    release.notes.trim().isNotEmpty) ...<Widget>[
                   const SizedBox(height: 12),
                   const Text(
-                    '更新说明：',
+                    '更新内容',
                     style: TextStyle(fontWeight: FontWeight.w600),
                   ),
                   const SizedBox(height: 4),
@@ -70,19 +88,40 @@ class UpdateDialog extends StatelessWidget {
                   ),
                 ],
                 const SizedBox(height: 12),
-                const Row(
+                Row(
                   children: <Widget>[
-                    Icon(Icons.verified_user_outlined,
-                        size: 16, color: Color(0xFF38BDF8)),
-                    SizedBox(width: 6),
+                    const Icon(
+                      Icons.verified_user_outlined,
+                      size: 16,
+                      color: Color(0xFF38BDF8),
+                    ),
+                    const SizedBox(width: 6),
                     Expanded(
                       child: Text(
-                        '安装包安装前自动执行 Ed25519 签名 + SHA-256 双重校验',
-                        style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                        explanation,
+                        style: const TextStyle(
+                          fontSize: 13,
+                          color: Color(0xFF94A3B8),
+                        ),
                       ),
                     ),
                   ],
                 ),
+                if (windows && release != null)
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('以后启动时自动更新'),
+                    subtitle: const Text('仅在登录页空闲时安装，通话中不会重启。'),
+                    value:
+                        settings.autoUpdateWhenIdle &&
+                        settings.autoCheckUpdates,
+                    onChanged: disabled
+                        ? null
+                        : (enabled) => roomController.updateAutoUpdatePrefs(
+                            autoCheckUpdates: enabled ? true : null,
+                            autoUpdateWhenIdle: enabled,
+                          ),
+                  ),
                 if (inCall) ...<Widget>[
                   const SizedBox(height: 12),
                   Container(
@@ -96,19 +135,27 @@ class UpdateDialog extends StatelessWidget {
                       ),
                     ),
                     child: const Text(
-                      '当前正在语音通话中，系统已锁定自动/立即安装以防打断通话；请先离开房间再执行更新。',
+                      '正在连接或通话，离开语音后再更新。',
                       style: TextStyle(fontSize: 12, color: Color(0xFFFCD34D)),
                     ),
                   ),
                 ],
                 if (isDownloading) ...<Widget>[
                   const SizedBox(height: 14),
-                  LinearProgressIndicator(value: state.downloadProgress),
+                  LinearProgressIndicator(
+                    value: state.phase == UpdateCheckPhase.downloading
+                        ? progress
+                        : null,
+                  ),
                 ],
-                if (state.message != null && state.message!.isNotEmpty) ...<Widget>[
+                if (state.phase != UpdateCheckPhase.available &&
+                    state.message != null) ...<Widget>[
                   const SizedBox(height: 10),
                   Text(
-                    state.message!,
+                    state.phase == UpdateCheckPhase.downloading &&
+                            progress != null
+                        ? '下载中 ${(progress * 100).round()}%'
+                        : state.message!,
                     style: TextStyle(
                       fontSize: 13,
                       color: state.phase == UpdateCheckPhase.error
@@ -122,46 +169,41 @@ class UpdateDialog extends StatelessWidget {
           ),
           actions: <Widget>[
             TextButton(
-              onPressed: isDownloading
+              onPressed: state.requiresAppExit
                   ? null
                   : () async {
-                      if (release != null) {
+                      Navigator.of(context).pop();
+                      if (!isDownloading && release != null) {
                         await roomController.updateAutoUpdatePrefs(
                           dismissedUpdateBuild: release.buildNumber,
                         );
                       }
-                      if (context.mounted) {
-                        Navigator.of(context).pop();
-                      }
                     },
-              child: const Text('稍后更新'),
+              child: Text(isDownloading ? '取消更新' : '稍后更新'),
             ),
-            if (release != null)
+            if (release != null && kind != PlatformUpdateKind.unsupported)
               FilledButton.icon(
-                onPressed: (isDownloading || inCall)
+                onPressed: disabled
                     ? null
                     : () async {
-                        final res = await updateService.downloadAndInstallUpdate(
-                          serverUrl: roomController.settings.serverUrl,
-                          silent: false,
+                        final endpoint = settings.serverUrl;
+                        final route = ModalRoute.of(context);
+                        await updateService.downloadAndInstallUpdate(
+                          serverUrl: endpoint,
+                          silent: windows,
+                          canContinue: () =>
+                              context.mounted &&
+                              route?.isCurrent == true &&
+                              !_busy &&
+                              roomController.settings.serverUrl == endpoint,
                         );
-                        if (res.requiresAppExit &&
-                            roomController.bridge.supportedUpdateKind ==
-                                PlatformUpdateKind.windowsInnoInstaller) {
-                          exit(0);
-                        }
                       },
-                icon: Icon(
-                  roomController.bridge.supportedUpdateKind ==
-                          PlatformUpdateKind.iosTestFlight
-                      ? Icons.open_in_new
-                      : Icons.download,
-                  size: 18,
-                ),
+                icon: Icon(ios ? Icons.open_in_new : Icons.download, size: 18),
                 label: Text(
-                  roomController.bridge.supportedUpdateKind ==
-                          PlatformUpdateKind.iosTestFlight
+                  ios
                       ? '前往 TestFlight'
+                      : windows
+                      ? '立即更新并重启'
                       : '立即更新',
                 ),
               ),

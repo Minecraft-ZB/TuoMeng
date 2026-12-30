@@ -141,6 +141,10 @@ class _WidgetDesktopBridge extends FallbackPlatformBridge {
   String get platformName => 'windows';
 
   @override
+  PlatformUpdateKind get supportedUpdateKind =>
+      PlatformUpdateKind.windowsInnoInstaller;
+
+  @override
   bool get supportsGlobalPtt => true;
 
   @override
@@ -309,6 +313,21 @@ void main() {
       expect(tester.widget<TextField>(field).obscureText, isTrue);
       expect(find.textContaining('本地试用'), findsNothing);
       expect(find.text('使用好友邀请'), findsNothing);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetViewInsets);
+      tester.view.physicalSize = const Size(320, 568);
+      await tester.pumpAndSettle();
+      await tester.showKeyboard(field);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 270);
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(submit);
+      await tester.pumpAndSettle();
+      expect(submit.hitTestable(), findsOneWidget);
+      tester.view.resetViewInsets();
+      tester.view.physicalSize = const Size(770, 526);
+      await tester.pumpAndSettle();
       await tester.enterText(find.byKey(const Key('nickname_field')), '清风');
       await tester.tap(submit);
       await tester.pumpAndSettle();
@@ -677,6 +696,34 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('中路集合'), findsOneWidget);
 
+      // Shrinking to a phone layout must preserve the call and manual mute.
+      tester.view.physicalSize = const Size(320, 568);
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('临时聊天 ('));
+      await tester.pumpAndSettle();
+      await tester.showKeyboard(find.byKey(const Key('chat_input_field')));
+      tester.view.viewInsets = const FakeViewPadding(bottom: 270);
+      addTearDown(tester.view.resetViewInsets);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('chat_send_button')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(
+        find.byKey(const Key('mute_toggle_button')).hitTestable(),
+        findsOneWidget,
+      );
+      expect(roomController.isManualMuted, isTrue);
+      tester.view.physicalSize = const Size(568, 320);
+      tester.view.viewInsets = const FakeViewPadding(bottom: 180);
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const Key('chat_send_button')).hitTestable(),
+        findsOneWidget,
+      );
+      tester.view.resetViewInsets();
+      await tester.pumpAndSettle();
+
       // 点击离房，回到首页并释放房间定时器
       await tester.tap(find.byKey(const Key('leave_room_button')));
       await tester.pumpAndSettle();
@@ -703,6 +750,7 @@ void main() {
       final updateService = TuoMengUpdateService(
         bridge: bridge,
         isInActiveCall: () => false,
+        publicKeyBase64: base64Encode(List<int>.filled(32, 11)),
         httpClient: MockClient((_) async => http.Response('{}', 404)),
       );
       await roomController.initialize();
@@ -723,23 +771,41 @@ void main() {
       );
       await tester.pumpAndSettle();
 
-      expect(find.text('回声消除（AEC）'), findsOneWidget);
-      expect(find.text('背景降噪（NS）'), findsOneWidget);
-      expect(find.text('自动增益（AGC）'), findsOneWidget);
-      expect(find.text('Windows 后台全局按键（含鼠标侧键）'), findsOneWidget);
-
-      // 关闭自动增益（AGC）并验证持久化状态同步
-      await tester.tap(find.text('自动增益（AGC）'));
+      expect(find.text('回声消除'), findsOneWidget);
+      expect(find.text('背景降噪'), findsOneWidget);
+      await tester.tap(find.text('按键说话'));
+      await tester.pumpAndSettle();
+      expect(find.text('全局说话键'), findsOneWidget);
+      await tester.ensureVisible(find.text('自动调节音量'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('自动调节音量'));
       await tester.pumpAndSettle();
       expect(roomController.settings.audioProcessing.autoGainControl, isFalse);
+      final cues = find.text('频道进出提示音');
+      await tester.ensureVisible(cues);
+      await tester.pumpAndSettle();
+      await tester.tap(cues);
+      await tester.pumpAndSettle();
+      expect(roomController.channelSoundsEnabled, isFalse);
+      await tester.tap(find.text('更新'));
+      await tester.pumpAndSettle();
+      expect(find.text('自动检查更新'), findsOneWidget);
+      expect(find.text('空闲时自动更新'), findsOneWidget);
+      await tester.ensureVisible(find.text('空闲时自动更新'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('空闲时自动更新'));
+      await tester.pumpAndSettle();
+      expect(roomController.settings.autoUpdateWhenIdle, isTrue);
+      await tester.tap(find.text('自动检查更新'));
+      await tester.pumpAndSettle();
+      expect(roomController.settings.autoCheckUpdates, isFalse);
+      expect(roomController.settings.autoUpdateWhenIdle, isFalse);
+      await tester.tap(find.text('设备'));
+      await tester.pumpAndSettle();
 
       // Only explicit device selection or a voice call may start Windows audio.
       final load = find.text('加载设备');
-      await tester.scrollUntilVisible(
-        load,
-        250,
-        scrollable: find.byType(Scrollable).first,
-      );
+      await tester.ensureVisible(load);
       await tester.pumpAndSettle();
       expect(find.textContaining('影响所有通话软件'), findsOneWidget);
       expect(find.text('打开 Windows 通信设置'), findsOneWidget);

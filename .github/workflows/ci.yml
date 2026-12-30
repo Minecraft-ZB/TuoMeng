@@ -145,6 +145,16 @@ jobs:
       - name: Test Windows installer packaging
         run: node --test packaging/updates/windows-installer.test.mjs
 
+      - name: Record the clean Windows runtime inventory for private setup verification
+        shell: pwsh
+        run: |
+          $root = (Resolve-Path "apps/client/build/windows/x64/runner/Release").Path
+          foreach ($file in Get-ChildItem -LiteralPath $root -File -Recurse) {
+            $relative = [IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
+            $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+            Write-Output "TM_RUNTIME_FILE $hash $relative"
+          }
+
       - name: Package Inno Setup EXE & run artifact hygiene scan
         shell: pwsh
         run: |

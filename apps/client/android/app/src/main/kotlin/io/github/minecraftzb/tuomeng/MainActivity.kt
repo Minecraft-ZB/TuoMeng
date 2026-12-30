@@ -5,6 +5,9 @@ import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.media.AudioAttributes
+import android.media.MediaDataSource
+import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -35,6 +38,7 @@ class MainActivity : FlutterActivity() {
     private var eventChannel: EventChannel? = null
     private var pendingMicPermissionResult: MethodChannel.Result? = null
     private var pendingDeepLink: String? = null
+    private var channelCue: MediaPlayer? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,6 +84,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        if (::apkInstaller.isInitialized) apkInstaller.cancelPendingInstall()
+        channelCue?.release()
+        channelCue = null
         methodChannel?.setMethodCallHandler(null)
         methodChannel = null
         eventChannel?.setStreamHandler(null)
@@ -90,6 +97,14 @@ class MainActivity : FlutterActivity() {
         pendingMicPermissionResult?.success(evaluateMicrophonePermissionState())
         pendingMicPermissionResult = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == TuoMengApkInstaller.REQUEST_INSTALL_PERMISSION) {
+            if (::apkInstaller.isInitialized) apkInstaller.onPermissionResult()
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     override fun onRequestPermissionsResult(
@@ -133,6 +148,11 @@ class MainActivity : FlutterActivity() {
 
     private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "playChannelSound" -> {
+                playChannelSound(call.arguments as? ByteArray)
+                result.success(null)
+            }
+
             "checkMicrophonePermission" -> {
                 result.success(evaluateMicrophonePermissionState())
             }
@@ -217,7 +237,7 @@ class MainActivity : FlutterActivity() {
 
             "installApk" -> {
                 val apkPath = call.argument<String>("apkPath")
-                result.success(apkInstaller.installVerifiedApk(apkPath))
+                apkInstaller.installVerifiedApk(apkPath) { result.success(it) }
             }
 
             "openExternalUrl" -> {
@@ -236,6 +256,53 @@ class MainActivity : FlutterActivity() {
             }
 
             else -> result.notImplemented()
+        }
+    }
+
+    // Playback only. Do not request focus, change communication mode or
+    // restart the microphone when another participant joins the room.
+    private fun playChannelSound(wave: ByteArray?) {
+        if (wave == null || wave.isEmpty()) return
+        channelCue?.release()
+        val player = MediaPlayer()
+        channelCue = player
+        fun release() {
+            if (channelCue === player) {
+                channelCue = null
+                player.release()
+            }
+        }
+        try {
+            val usage = if (TuoMengVoiceService.isRunning) {
+                AudioAttributes.USAGE_VOICE_COMMUNICATION
+            } else {
+                AudioAttributes.USAGE_ASSISTANCE_SONIFICATION
+            }
+            player.setAudioAttributes(AudioAttributes.Builder()
+                .setUsage(usage)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build())
+            player.setDataSource(object : MediaDataSource() {
+                override fun getSize(): Long = wave.size.toLong()
+                override fun close() {}
+                override fun readAt(position: Long, buffer: ByteArray, offset: Int, size: Int): Int {
+                    if (position < 0 || position >= wave.size) return -1
+                    val start = position.toInt()
+                    val count = minOf(size, wave.size - start)
+                    wave.copyInto(buffer, offset, start, start + count)
+                    return count
+                }
+            })
+            player.setOnPreparedListener {
+                if (channelCue === player) {
+                    try { it.start() } catch (_: IllegalStateException) { release() }
+                }
+            }
+            player.setOnCompletionListener { release() }
+            player.setOnErrorListener { _, _, _ -> release(); true }
+            player.prepareAsync()
+        } catch (_: Exception) {
+            release()
         }
     }
 

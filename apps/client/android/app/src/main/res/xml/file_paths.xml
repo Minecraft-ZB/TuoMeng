@@ -13,10 +13,4 @@
     <files-path
         name="tuomeng_profile_updates"
         path="profiles/" />
-    <external-files-path
-        name="tuomeng_external_updates"
-        path="updates/" />
-    <external-cache-path
-        name="tuomeng_external_cache_updates"
-        path="updates/" />
 </paths>

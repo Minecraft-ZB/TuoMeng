@@ -7,11 +7,10 @@ import '../../core/room_controller.dart';
 import '../../core/update_service.dart';
 import '../../platform/android_platform.dart';
 import '../../platform/platform_bridge.dart';
+import '../desktop_frame.dart';
+import '../dream_ui.dart';
 import '../settings/settings_page.dart';
 import '../update/update_dialog.dart';
-
-const _mint = Color(0xFF6CE6C1);
-const _subtle = Color(0xFFB0BDD2);
 
 class HomePage extends StatefulWidget {
   const HomePage({
@@ -233,199 +232,392 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  void _settings() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) =>
+            SettingsPage(controller: room, updateService: widget.updateService),
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: Listenable.merge([room, lobby, widget.updateService]),
-      builder: (context, _) {
-        final update = widget.updateService.state;
-        final username = lobby.savedName ?? '';
-        final problem = lobby.error ?? room.errorMessage;
-        final showUpdate =
-            update.hasAvailableUpdate &&
-            update.availableRelease!.buildNumber !=
-                room.settings.dismissedUpdateBuild;
-        final signed = lobby.signedIn;
-        return Scaffold(
-          appBar: AppBar(
-            backgroundColor: Colors.transparent,
-            title: Row(
-              children: [
-                const Icon(Icons.nightlight_round, color: _mint),
-                const SizedBox(width: 9),
-                const Text('托梦', style: TextStyle(fontWeight: FontWeight.w800)),
-                if (room.bridge.profileId != 'default') ...[
-                  const SizedBox(width: 10),
-                  Flexible(
-                    child: Text(
-                      'Profile: ${room.bridge.profileId}',
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, color: _subtle),
-                    ),
-                  ),
-                ],
-              ],
+      builder: (context, _) => Scaffold(
+        backgroundColor: nightBase,
+        body: SafeArea(
+          child: LayoutBuilder(
+            builder: (_, bounds) =>
+                lobby.signedIn ? _dashboard(bounds.maxWidth) : _welcome(bounds),
+          ),
+        ),
+      ),
+    );
+  }
+
+  List<Widget> _notices() {
+    final update = widget.updateService.state;
+    final problem = lobby.error ?? room.errorMessage ?? lobby.warning;
+    return [
+      if (update.hasAvailableUpdate &&
+          update.availableRelease!.buildNumber !=
+              room.settings.dismissedUpdateBuild) ...[
+        _UpdateBanner(
+          versionLabel: 'v${update.availableRelease!.version}',
+          onOpenDialog: () => showDialog<void>(
+            context: context,
+            builder: (_) => UpdateDialog(
+              roomController: room,
+              updateService: widget.updateService,
             ),
-            actions: [
-              if (signed)
-                IconButton(
-                  tooltip: '刷新服务器',
-                  icon: const Icon(Icons.refresh),
-                  onPressed: lobby.busy ? null : lobby.refresh,
+          ),
+        ),
+        const SizedBox(height: 12),
+      ],
+      if (room.micPermission == MicPermissionState.permanentlyDenied)
+        _PermissionAlertBanner(onOpenSettings: room.openSystemAppSettings),
+      if (problem != null)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 14),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              const Padding(
+                padding: EdgeInsets.only(top: 2),
+                child: Icon(
+                  Icons.info_outline_rounded,
+                  size: 17,
+                  color: dreamCoral,
                 ),
-              IconButton(
-                tooltip: '设置与更新',
-                icon: const Icon(Icons.settings_outlined),
-                onPressed: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => SettingsPage(
-                      controller: room,
-                      updateService: widget.updateService,
-                    ),
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  problem,
+                  style: const TextStyle(
+                    color: dreamCoral,
+                    height: 1.5,
+                    fontSize: 13,
                   ),
                 ),
               ),
-              if (signed)
-                PopupMenuButton<String>(
-                  tooltip: '个人资料',
-                  enabled: !lobby.busy,
-                  onSelected: _accountAction,
-                  itemBuilder: (_) => const [
-                    PopupMenuItem(value: 'rename', child: Text('修改昵称')),
-                    PopupMenuItem(value: 'logout', child: Text('退出登录')),
-                  ],
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 12),
-                    child: _avatar(username),
+            ],
+          ),
+        ),
+      if (lobby.busy && !lobby.waiting)
+        const Padding(
+          padding: EdgeInsets.only(bottom: 10),
+          child: LinearProgressIndicator(minHeight: 2, color: dreamMint),
+        ),
+    ];
+  }
+
+  Widget _brand({required bool compact}) {
+    if (context.findAncestorWidgetOfExactType<DesktopFrame>() != null) {
+      return lobby.signedIn
+          ? const Text(
+              '小队大厅',
+              style: TextStyle(
+                fontSize: 18,
+                fontWeight: FontWeight.w700,
+                color: moonlight,
+              ),
+            )
+          : const SizedBox.shrink();
+    }
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        SoundGlyph(size: compact ? 21 : 27),
+        const SizedBox(width: 10),
+        Text(
+          '托梦',
+          style: TextStyle(
+            color: moonlight,
+            fontSize: compact ? 18 : 24,
+            fontWeight: FontWeight.w800,
+            letterSpacing: 1.2,
+          ),
+        ),
+        if (!compact) ...[
+          const SizedBox(width: 12),
+          const Text(
+            'DreamLink',
+            style: TextStyle(
+              fontSize: 16,
+              fontWeight: FontWeight.w500,
+              color: Color(0xFFDBE4FF),
+              letterSpacing: 1.1,
+            ),
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _topActions({bool signed = false}) {
+    final name = lobby.savedName ?? '';
+    return Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (room.bridge.profileId != 'default')
+          Flexible(
+            child: Text(
+              'Profile: ${room.bridge.profileId}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+              style: const TextStyle(fontSize: 12, color: starlight),
+            ),
+          ),
+        if (signed)
+          IconButton(
+            tooltip: '刷新服务器',
+            onPressed: lobby.busy ? null : lobby.refresh,
+            icon: const Icon(Icons.refresh_rounded, size: 21, color: starlight),
+          ),
+        IconButton(
+          tooltip: '设置与更新',
+          onPressed: _settings,
+          icon: const Icon(Icons.settings_outlined, size: 21, color: moonlight),
+        ),
+        if (signed)
+          PopupMenuButton<String>(
+            tooltip: '个人资料',
+            enabled: !lobby.busy,
+            onSelected: _accountAction,
+            itemBuilder: (_) => const [
+              PopupMenuItem(value: 'rename', child: Text('修改昵称')),
+              PopupMenuItem(value: 'logout', child: Text('退出登录')),
+            ],
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+              child: DreamAvatar(name, size: 33),
+            ),
+          ),
+      ],
+    );
+  }
+
+  Widget _welcome(BoxConstraints bounds) {
+    final wide = bounds.maxWidth >= 740;
+    final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
+    final compact = bounds.maxHeight < 505;
+    final panoramaHeight = keyboard || compact
+        ? 60.0
+        : (bounds.maxHeight * .31).clamp(172.0, 276.0);
+    final inset = wide ? 34.0 : 22.0;
+    final artwork = Stack(
+      fit: StackFit.expand,
+      children: [
+        if (wide || (!keyboard && !compact)) const NightScene(),
+        Positioned(
+          left: inset,
+          right: wide ? inset : 12,
+          top: wide ? 30 : 6,
+          child: Row(
+            children: [
+              _brand(compact: !wide),
+              if (!wide)
+                Expanded(
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: _topActions(),
                   ),
                 ),
             ],
           ),
-          body: DecoratedBox(
-            decoration: const BoxDecoration(
-              gradient: RadialGradient(
-                center: Alignment(0, -.85),
-                radius: 1.2,
-                colors: [Color(0xFF102C36), Color(0xFF0B1120)],
-              ),
-            ),
-            child: SafeArea(
-              child: Align(
-                alignment: signed ? Alignment.topCenter : Alignment.center,
-                child: SingleChildScrollView(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 20,
-                    vertical: 24,
-                  ),
-                  child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: signed ? 680 : 406),
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.stretch,
-                      children: [
-                        if (showUpdate) ...[
-                          _UpdateBanner(
-                            versionLabel:
-                                'v${update.availableRelease!.version}',
-                            onOpenDialog: () => showDialog<void>(
-                              context: context,
-                              builder: (_) => UpdateDialog(
-                                roomController: room,
-                                updateService: widget.updateService,
-                              ),
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                        ],
-                        if (room.micPermission ==
-                            MicPermissionState.permanentlyDenied)
-                          _PermissionAlertBanner(
-                            onOpenSettings: room.openSystemAppSettings,
-                          ),
-                        if (problem != null || lobby.warning != null)
-                          Padding(
-                            padding: const EdgeInsets.only(bottom: 16),
-                            child: Text(
-                              problem ?? lobby.warning!,
-                              style: const TextStyle(color: Color(0xFFFDA4AF)),
-                            ),
-                          ),
-                        if (lobby.busy && !lobby.waiting)
-                          const LinearProgressIndicator(minHeight: 2),
-                        if (signed) ..._dashboard(username) else ..._login(),
-                      ],
-                    ),
-                  ),
+        ),
+        if (wide && !compact)
+          Positioned(
+            left: inset,
+            bottom: 37,
+            right: inset,
+            child: const FittedBox(
+              alignment: Alignment.centerLeft,
+              fit: BoxFit.scaleDown,
+              child: Text(
+                '今晚，一起开麦。',
+                style: TextStyle(
+                  fontSize: 31,
+                  letterSpacing: 1.8,
+                  fontWeight: FontWeight.w700,
+                  color: moonlight,
                 ),
               ),
             ),
           ),
-        );
-      },
+      ],
+    );
+    final form = Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 380),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: _login(),
+        ),
+      ),
+    );
+    if (wide) {
+      return Row(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(flex: 49, child: artwork),
+          Expanded(
+            flex: 51,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.end,
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(20, 10, 16, 0),
+                  child: _topActions(),
+                ),
+                Expanded(
+                  child: Center(
+                    child: SingleChildScrollView(
+                      padding: EdgeInsets.fromLTRB(
+                        bounds.maxWidth < 890 ? 30 : 46,
+                        14,
+                        bounds.maxWidth < 890 ? 30 : 46,
+                        compact ? 16 : 54,
+                      ),
+                      child: form,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      );
+    }
+    return SingleChildScrollView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SizedBox(height: panoramaHeight, child: artwork),
+          Padding(
+            padding: EdgeInsets.fromLTRB(inset, compact ? 14 : 22, inset, 30),
+            child: form,
+          ),
+        ],
+      ),
     );
   }
 
-  CircleAvatar _avatar(String text) => CircleAvatar(
-    radius: 17,
-    backgroundColor: _mint,
-    foregroundColor: const Color(0xFF06221E),
-    child: Text(
-      text.isEmpty ? '梦' : text.characters.first,
-      style: const TextStyle(fontWeight: FontWeight.bold),
-    ),
-  );
-
   List<Widget> _login() {
     final saved = lobby.savedName;
+    final waiting = lobby.waiting;
+    final busy = lobby.busy;
+    const heading = TextStyle(
+      fontWeight: FontWeight.w800,
+      fontSize: 29,
+      color: moonlight,
+      letterSpacing: .6,
+    );
+    const label = TextStyle(
+      fontSize: 14,
+      color: Color(0xFFD4DFF1),
+      fontWeight: FontWeight.w600,
+    );
     return [
-      const SizedBox(height: 12),
-      const _Wave(),
-      const SizedBox(height: 16),
-      const Text(
-        'DreamLink',
-        textAlign: TextAlign.center,
-        style: TextStyle(
-          color: _mint,
-          fontSize: 15,
-          letterSpacing: 2,
-          fontWeight: FontWeight.w600,
-        ),
-      ),
-      const SizedBox(height: 8),
-      Text(
-        saved == null ? '登录托梦' : '欢迎回来',
-        textAlign: TextAlign.center,
-        style: const TextStyle(fontSize: 28, fontWeight: FontWeight.w800),
+      Row(
+        children: [
+          Expanded(
+            child: Text(
+              waiting
+                  ? '等待授权'
+                  : saved == null
+                  ? '登录托梦'
+                  : '欢迎回来',
+              style: heading,
+            ),
+          ),
+          if (lobby.beta && saved == null) ...[
+            const Icon(Icons.circle, size: 7, color: dreamMint),
+            const SizedBox(width: 6),
+            const Text('内测版', style: TextStyle(color: dreamMint, fontSize: 12)),
+          ],
+        ],
       ),
       const SizedBox(height: 24),
+      ..._notices(),
       if (lobby.pendingCode != null)
-        const Text('已收到邀请，登录后即可加入。', textAlign: TextAlign.center),
-      if (lobby.waiting) ...[
-        const Text('请在浏览器中完成授权，随后回到托梦。', textAlign: TextAlign.center),
+        const Padding(
+          padding: EdgeInsets.only(bottom: 12),
+          child: Text('已收到邀请，登录后即可加入。', style: TextStyle(color: dreamMint)),
+        ),
+      if (waiting) ...[
+        const LinearProgressIndicator(minHeight: 2, color: dreamMint),
+        const SizedBox(height: 20),
+        const Text('请在浏览器中完成授权，随后回到托梦。', style: TextStyle(color: starlight)),
         TextButton(onPressed: lobby.cancelLogin, child: const Text('取消登录')),
       ] else if (!lobby.ready) ...[
-        if (!lobby.busy && room.initialized)
-          if (lobby.endpoint.isEmpty && !lobby.fixedService)
-            const Text('首次使用，请导入好友分享的完整邀请链接。', textAlign: TextAlign.center)
-          else
-            OutlinedButton.icon(
-              onPressed: lobby.start,
-              icon: const Icon(Icons.refresh),
-              label: const Text('重新连接'),
-            ),
+        if (busy || !room.initialized)
+          const Text('正在连接托梦…', style: TextStyle(color: starlight))
+        else if (lobby.endpoint.isEmpty && !lobby.fixedService)
+          const Text('首次使用，请导入好友分享的完整邀请链接。', style: TextStyle(color: starlight))
+        else
+          OutlinedButton.icon(
+            onPressed: lobby.start,
+            icon: const Icon(Icons.refresh),
+            label: const Text('重新连接'),
+          ),
       ] else if (saved != null) ...[
-        FilledButton.icon(
+        FilledButton(
           key: const Key('resume_login'),
-          onPressed: lobby.busy ? null : lobby.refresh,
-          icon: _avatar(saved),
-          label: Text('以 $saved 的身份进入', overflow: TextOverflow.ellipsis),
-          style: FilledButton.styleFrom(minimumSize: const Size.fromHeight(56)),
+          onPressed: busy ? null : lobby.refresh,
+          style: FilledButton.styleFrom(
+            backgroundColor: const Color(0xFF192E38),
+            foregroundColor: dreamMint,
+            side: const BorderSide(color: Color(0xFF326158)),
+            shape: RoundedRectangleBorder(
+              borderRadius: BorderRadius.circular(17),
+            ),
+            padding: const EdgeInsets.symmetric(horizontal: 17, vertical: 20),
+          ),
+          child: Row(
+            children: [
+              DreamAvatar(saved, size: 50),
+              const SizedBox(width: 14),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      saved,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        fontSize: 18,
+                        color: moonlight,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 4),
+                    const Text(
+                      '点击头像进入',
+                      style: TextStyle(fontSize: 13, color: dreamMint),
+                    ),
+                  ],
+                ),
+              ),
+              const Icon(Icons.arrow_forward_rounded),
+            ],
+          ),
         ),
+        const SizedBox(height: 16),
         TextButton(
-          onPressed: lobby.busy ? null : () => _accountAction('logout'),
-          child: const Text('退出此账号'),
+          onPressed: busy ? null : () => _accountAction('logout'),
+          child: const Text('退出此账号', style: TextStyle(color: starlight)),
         ),
       ] else ...[
         if (lobby.local) ...[
+          const Text('昵称', style: label),
+          const SizedBox(height: 8),
           TextField(
             key: const Key('nickname_field'),
             controller: _nickname,
@@ -435,14 +627,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 : TextInputAction.done,
             onSubmitted: lobby.beta ? null : (_) => _loginWithNickname(),
             decoration: const InputDecoration(
-              labelText: '昵称',
               hintText: '朋友怎么称呼你？',
               counterText: '',
-              prefixIcon: Icon(Icons.person_outline),
+              prefixIcon: Icon(Icons.person_outline_rounded, size: 21),
             ),
           ),
-          const SizedBox(height: 12),
           if (lobby.beta) ...[
+            const SizedBox(height: 18),
+            const Text('内测码', style: label),
+            const SizedBox(height: 8),
             TextField(
               key: const Key('beta_code_field'),
               controller: _betaCode,
@@ -453,33 +646,63 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               textInputAction: TextInputAction.done,
               onSubmitted: (_) => _loginWithNickname(),
               decoration: InputDecoration(
-                labelText: '内测码',
                 hintText: '粘贴服主发来的内测码',
-                prefixIcon: const Icon(Icons.lock_outline),
+                prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
                 suffixIcon: IconButton(
                   tooltip: '粘贴内测码',
-                  icon: const Icon(Icons.content_paste),
-                  onPressed: lobby.busy ? null : _pasteBetaCode,
+                  icon: const Icon(Icons.content_paste_rounded, size: 19),
+                  onPressed: busy ? null : _pasteBetaCode,
                 ),
               ),
             ),
-            const SizedBox(height: 12),
           ],
+          const SizedBox(height: 24),
           FilledButton(
             key: const Key('local_login'),
-            onPressed: lobby.busy ? null : _loginWithNickname,
+            onPressed: busy ? null : _loginWithNickname,
             style: FilledButton.styleFrom(
-              minimumSize: const Size.fromHeight(50),
+              minimumSize: const Size.fromHeight(52),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(13),
+              ),
+              foregroundColor: const Color(0xFF082B2C),
+              backgroundColor: dreamMint,
             ),
-            child: const Text('进入托梦'),
+            child: const Row(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Text(
+                  '进入托梦',
+                  style: TextStyle(fontWeight: FontWeight.w800, fontSize: 16),
+                ),
+                SizedBox(width: 10),
+                Icon(Icons.arrow_forward_rounded, size: 19),
+              ],
+            ),
           ),
-          const SizedBox(height: 12),
-          Text(
-            lobby.beta
-                ? '首次登录需要内测码，30 天内可在本机点头像进入。'
-                : '本地试用 · 昵称仅供显示，登录在这台设备保留 30 天',
-            style: const TextStyle(fontSize: 12, color: _subtle),
-            textAlign: TextAlign.center,
+          const SizedBox(height: 16),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const Icon(
+                Icons.verified_user_outlined,
+                size: 15,
+                color: starlight,
+              ),
+              const SizedBox(width: 7),
+              Flexible(
+                child: Text(
+                  lobby.beta
+                      ? '本机保留登录 30 天，下次点头像即可进入。'
+                      : '本地试用 · 登录在这台设备保留 30 天',
+                  style: const TextStyle(
+                    fontSize: 12,
+                    height: 1.5,
+                    color: starlight,
+                  ),
+                ),
+              ),
+            ],
           ),
         ],
         for (final provider in ['qq', 'wechat'])
@@ -534,201 +757,332 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     ];
   }
 
-  List<Widget> _dashboard(String username) {
+  Widget _dashboard(double width) {
+    final wide = width >= 690;
     final busy = lobby.busy || room.isBusy;
-    return [
-      const SizedBox(height: 14),
-      Text(
-        username,
-        maxLines: 1,
-        overflow: TextOverflow.ellipsis,
-        style: const TextStyle(color: _mint, fontWeight: FontWeight.w600),
-      ),
-      const SizedBox(height: 6),
-      const Text(
-        '我的服务器',
-        style: TextStyle(fontWeight: FontWeight.w800, fontSize: 28),
-      ),
-      const SizedBox(height: 22),
-      Row(
-        children: [
-          Expanded(
-            child: FilledButton.icon(
-              key: const Key('create_room_button'),
-              onPressed: busy ? null : _create,
-              icon: const Icon(Icons.add_circle_outline, size: 18),
-              style: FilledButton.styleFrom(
-                minimumSize: const Size(0, 50),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
+    final name = lobby.savedName ?? '';
+    final inset = wide ? 36.0 : 16.0;
+    final spaces = lobby.spaces;
+    return Align(
+      alignment: Alignment.topCenter,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 1160),
+        child: Column(
+          children: [
+            Padding(
+              padding: EdgeInsets.fromLTRB(inset, 9, inset - 6, 10),
+              child: Row(
+                children: [
+                  _brand(compact: !wide),
+                  Expanded(
+                    child: Align(
+                      alignment: Alignment.centerRight,
+                      child: _topActions(signed: true),
+                    ),
+                  ),
+                ],
               ),
-              label: const Text('创建服务器'),
             ),
-          ),
-          const SizedBox(width: 12),
-          Expanded(
-            child: OutlinedButton.icon(
-              key: const Key('join_room_button'),
-              onPressed: busy ? null : _join,
-              icon: const Icon(Icons.login_rounded, size: 18),
-              style: OutlinedButton.styleFrom(
-                minimumSize: const Size(0, 50),
-                padding: const EdgeInsets.symmetric(horizontal: 6),
-              ),
-              label: const Text('加入服务器'),
-            ),
-          ),
-        ],
-      ),
-      if (lobby.pendingCode != null)
-        ListTile(
-          leading: const Icon(Icons.mail_outline),
-          title: const Text('你有一份待确认的邀请'),
-          trailing: const Icon(Icons.chevron_right),
-          onTap: busy ? null : _join,
-        ),
-      const SizedBox(height: 22),
-      if (lobby.spaces.isEmpty)
-        const Padding(
-          padding: EdgeInsets.symmetric(vertical: 32),
-          child: Column(
-            children: [
-              Icon(Icons.headphones_rounded, size: 48, color: _mint),
-              SizedBox(height: 12),
-              Text(
-                '还没有加入服务器',
-                style: TextStyle(fontWeight: FontWeight.w600, fontSize: 17),
-              ),
-              SizedBox(height: 8),
-              Text('创建一个小队，或粘贴朋友发来的邀请。', style: TextStyle(color: _subtle)),
-            ],
-          ),
-        ),
-      for (final s in lobby.spaces)
-        Card(
-          key: ValueKey(s.id),
-          margin: const EdgeInsets.only(bottom: 14),
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              children: [
-                Row(
+            Expanded(
+              child: SingleChildScrollView(
+                padding: EdgeInsets.fromLTRB(inset, wide ? 14 : 4, inset, 24),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
-                    _avatar(s.name),
-                    const SizedBox(width: 12),
-                    Expanded(
-                      child: Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
+                    ..._notices(),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(20),
+                      child: Stack(
                         children: [
-                          Text(
-                            s.name,
-                            style: const TextStyle(
-                              fontWeight: FontWeight.bold,
-                              fontSize: 17,
-                            ),
-                            maxLines: 2,
-                            overflow: TextOverflow.ellipsis,
+                          const Positioned.fill(
+                            child: NightScene(banner: true),
                           ),
-                          Text(
-                            '${s.members} 位成员${s.owner ? ' · 我创建的' : ''}',
-                            style: const TextStyle(
-                              fontSize: 12,
-                              color: _subtle,
+                          if (!wide)
+                            const Positioned.fill(
+                              child: DecoratedBox(
+                                decoration: BoxDecoration(
+                                  gradient: LinearGradient(
+                                    begin: Alignment.topCenter,
+                                    end: Alignment.bottomCenter,
+                                    colors: [
+                                      Colors.transparent,
+                                      Color(0x960B1120),
+                                    ],
+                                  ),
+                                ),
+                              ),
+                            ),
+                          Padding(
+                            padding: EdgeInsets.all(wide ? 30 : 18),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                FractionallySizedBox(
+                                  widthFactor: wide ? .62 : .86,
+                                  child: Text(
+                                    '你好，$name',
+                                    maxLines: 1,
+                                    overflow: TextOverflow.ellipsis,
+                                    style: TextStyle(
+                                      color: moonlight,
+                                      fontWeight: FontWeight.w800,
+                                      fontSize: wide ? 27 : 22,
+                                    ),
+                                  ),
+                                ),
+                                const SizedBox(height: 8),
+                                Text(
+                                  wide ? '建个小队，或者用朋友的邀请加入。' : '今天和谁一起开麦？',
+                                  style: const TextStyle(
+                                    color: Color(0xFFCFD9F0),
+                                    fontSize: 13,
+                                  ),
+                                ),
+                                const SizedBox(height: 22),
+                                Wrap(
+                                  spacing: 10,
+                                  runSpacing: 10,
+                                  children: [
+                                    FilledButton.icon(
+                                      key: const Key('create_room_button'),
+                                      onPressed: busy ? null : _create,
+                                      icon: const Icon(
+                                        Icons.add_rounded,
+                                        size: 19,
+                                      ),
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor: dreamMint,
+                                        foregroundColor: const Color(
+                                          0xFF093333,
+                                        ),
+                                        minimumSize: const Size(0, 44),
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: wide ? 19 : 11,
+                                        ),
+                                      ),
+                                      label: const Text('创建服务器'),
+                                    ),
+                                    FilledButton.icon(
+                                      key: const Key('join_room_button'),
+                                      onPressed: busy ? null : _join,
+                                      icon: const Icon(
+                                        Icons.login_rounded,
+                                        size: 18,
+                                      ),
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor: const Color(
+                                          0xFF273A59,
+                                        ),
+                                        foregroundColor: moonlight,
+                                        minimumSize: const Size(0, 44),
+                                        padding: EdgeInsets.symmetric(
+                                          horizontal: wide ? 19 : 11,
+                                        ),
+                                      ),
+                                      label: const Text('加入服务器'),
+                                    ),
+                                  ],
+                                ),
+                              ],
                             ),
                           ),
                         ],
                       ),
                     ),
-                    PopupMenuButton<String>(
-                      tooltip: '服务器管理',
-                      enabled: !busy,
-                      onSelected: (v) => _spaceAction(s, v),
-                      itemBuilder: (_) => [
-                        if (s.owner) ...const [
-                          PopupMenuItem(value: 'code', child: Text('复制邀请码')),
-                          PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
-                          PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
-                        ] else
-                          const PopupMenuItem(
-                            value: 'leave',
-                            child: Text('退出服务器'),
+                    if (lobby.pendingCode != null)
+                      ListTile(
+                        leading: const Icon(Icons.mail_outline),
+                        title: const Text('你有一份待确认的邀请'),
+                        trailing: const Icon(Icons.chevron_right),
+                        onTap: busy ? null : _join,
+                      ),
+                    const SizedBox(height: 28),
+                    Row(
+                      children: [
+                        const Text(
+                          '我的服务器',
+                          style: TextStyle(
+                            fontWeight: FontWeight.w700,
+                            fontSize: 20,
+                            color: moonlight,
                           ),
+                        ),
+                        const SizedBox(width: 10),
+                        Text(
+                          '${spaces.length}',
+                          style: const TextStyle(
+                            color: starlight,
+                            fontWeight: FontWeight.w600,
+                            fontSize: 16,
+                          ),
+                        ),
                       ],
                     ),
+                    const SizedBox(height: 16),
+                    if (spaces.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.symmetric(vertical: 32),
+                        child: Column(
+                          children: [
+                            Icon(
+                              Icons.headphones_rounded,
+                              size: 42,
+                              color: dreamLilac,
+                            ),
+                            SizedBox(height: 16),
+                            Text(
+                              '还没有加入服务器',
+                              style: TextStyle(
+                                fontSize: 17,
+                                color: moonlight,
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            SizedBox(height: 6),
+                            Text(
+                              '加入后，小队会一直保留在这里。',
+                              style: TextStyle(color: starlight),
+                            ),
+                          ],
+                        ),
+                      )
+                    else
+                      Material(
+                        color: nightPanel,
+                        shape: RoundedRectangleBorder(
+                          side: const BorderSide(color: nightLine),
+                          borderRadius: BorderRadius.circular(18),
+                        ),
+                        clipBehavior: Clip.antiAlias,
+                        child: Column(
+                          children: [
+                            for (final s in spaces) ...[
+                              if (s != spaces.first)
+                                const Divider(
+                                  height: 1,
+                                  indent: 18,
+                                  endIndent: 18,
+                                  color: nightLine,
+                                ),
+                              _space(s, wide, busy),
+                            ],
+                          ],
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _space(Space s, bool wide, bool busy) {
+    final details = Row(
+      children: [
+        DreamAvatar(s.name, size: wide ? 49 : 42),
+        const SizedBox(width: 14),
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                s.name,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 17,
+                  color: moonlight,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+              const SizedBox(height: 4),
+              Text(
+                '${s.members} 位成员${s.owner ? ' · 我创建的' : ''}',
+                style: const TextStyle(fontSize: 12, color: starlight),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+    final menu = PopupMenuButton<String>(
+      tooltip: '服务器管理',
+      enabled: !busy,
+      onSelected: (v) => _spaceAction(s, v),
+      icon: const Icon(Icons.more_horiz_rounded, color: starlight),
+      itemBuilder: (_) => [
+        if (s.owner) ...[
+          if (s.invite != null) ...const [
+            PopupMenuItem(value: 'code', child: Text('复制邀请码')),
+            PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
+          ],
+          const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
+        ] else
+          const PopupMenuItem(value: 'leave', child: Text('退出服务器')),
+      ],
+    );
+    final invite = OutlinedButton.icon(
+      onPressed: busy ? null : () => _spaceAction(s, 'code'),
+      icon: const Icon(Icons.person_add_alt_rounded, size: 17),
+      label: const Text('邀请好友'),
+      style: OutlinedButton.styleFrom(
+        padding: EdgeInsets.symmetric(horizontal: wide ? 16 : 5),
+        foregroundColor: moonlight,
+        minimumSize: const Size(0, 42),
+      ),
+    );
+    final talk = FilledButton.icon(
+      onPressed: busy ? null : () => lobby.voice(s),
+      icon: const SoundGlyph(size: 16),
+      label: const Text('加入语音'),
+      style: FilledButton.styleFrom(
+        backgroundColor: const Color(0xFF163B40),
+        foregroundColor: dreamMint,
+        minimumSize: const Size(0, 42),
+        padding: EdgeInsets.symmetric(horizontal: wide ? 18 : 5),
+      ),
+    );
+    return Padding(
+      key: ValueKey(s.id),
+      padding: EdgeInsets.fromLTRB(wide ? 22 : 15, 16, wide ? 10 : 15, 16),
+      child: wide
+          ? Row(
+              children: [
+                Expanded(child: details),
+                if (s.owner && s.invite != null) ...[
+                  invite,
+                  const SizedBox(width: 12),
+                ],
+                talk,
+                const SizedBox(width: 4),
+                menu,
+              ],
+            )
+          : Column(
+              children: [
+                Row(
+                  children: [
+                    Expanded(child: details),
+                    menu,
                   ],
                 ),
                 const SizedBox(height: 14),
                 Row(
                   children: [
-                    if (s.owner) ...[
-                      Expanded(
-                        child: OutlinedButton.icon(
-                          onPressed: busy
-                              ? null
-                              : () => _spaceAction(s, 'code'),
-                          icon: const Icon(Icons.person_add_alt, size: 17),
-                          label: const Text('邀请好友'),
-                          style: OutlinedButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 4),
-                          ),
-                        ),
-                      ),
+                    if (s.owner && s.invite != null) ...[
+                      Expanded(child: invite),
                       const SizedBox(width: 10),
                     ],
-                    Expanded(
-                      child: FilledButton.tonalIcon(
-                        onPressed: busy ? null : () => lobby.voice(s),
-                        icon: const Icon(Icons.graphic_eq, size: 18),
-                        label: const Text('加入语音'),
-                        style: FilledButton.styleFrom(
-                          padding: const EdgeInsets.symmetric(horizontal: 4),
-                        ),
-                      ),
-                    ),
+                    Expanded(child: talk),
                   ],
                 ),
               ],
             ),
-          ),
-        ),
-    ];
+    );
   }
-}
-
-class _Wave extends StatelessWidget {
-  const _Wave();
-  @override
-  Widget build(BuildContext context) => Row(
-    mainAxisAlignment: MainAxisAlignment.center,
-    children: [
-      for (final double h in <double>[
-        6,
-        13,
-        23,
-        11,
-        29,
-        44,
-        21,
-        14,
-        35,
-        54,
-        33,
-        18,
-        9,
-        21,
-        12,
-        6,
-      ])
-        Container(
-          width: 4,
-          height: h,
-          margin: const EdgeInsets.symmetric(horizontal: 2),
-          decoration: BoxDecoration(
-            color: Color.lerp(_mint, const Color(0xFF86B6FF), h / 54),
-            borderRadius: BorderRadius.circular(4),
-          ),
-        ),
-    ],
-  );
 }
 
 class _EntryDialog extends StatefulWidget {
@@ -850,7 +1204,7 @@ class _UpdateBanner extends StatelessWidget {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              '发现可升级的新版本 $versionLabel（已通过 Ed25519 验签）',
+              '新版本 $versionLabel 可用',
               style: const TextStyle(fontSize: 13),
             ),
           ),
@@ -882,10 +1236,7 @@ class _PermissionAlertBanner extends StatelessWidget {
           const Icon(Icons.mic_off, color: Color(0xFFFBBF24)),
           const SizedBox(width: 10),
           const Expanded(
-            child: Text(
-              '麦克风权限被系统永久拒绝，无法正常语音通话。',
-              style: TextStyle(fontSize: 13),
-            ),
+            child: Text('请在系统设置中允许托梦使用麦克风。', style: TextStyle(fontSize: 13)),
           ),
           TextButton(onPressed: onOpenSettings, child: const Text('去系统设置')),
         ],

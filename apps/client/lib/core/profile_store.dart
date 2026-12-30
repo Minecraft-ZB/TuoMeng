@@ -24,6 +24,7 @@ class UserProfileSettings {
     this.selectedInputDeviceId,
     this.selectedOutputDeviceId,
     this.preferredOutputRoute = AudioOutputRoute.unknown,
+    this.channelSoundsEnabled = true,
     this.autoCheckUpdates = true,
     this.autoUpdateWhenIdle = false,
     this.dismissedUpdateBuild = 0,
@@ -40,6 +41,7 @@ class UserProfileSettings {
   final String? selectedInputDeviceId;
   final String? selectedOutputDeviceId;
   final AudioOutputRoute preferredOutputRoute;
+  final bool channelSoundsEnabled;
   final bool autoCheckUpdates;
   final bool autoUpdateWhenIdle;
   final int dismissedUpdateBuild;
@@ -61,6 +63,7 @@ class UserProfileSettings {
     String? selectedOutputDeviceId,
     bool clearSelectedOutputDevice = false,
     AudioOutputRoute? preferredOutputRoute,
+    bool? channelSoundsEnabled,
     bool? autoCheckUpdates,
     bool? autoUpdateWhenIdle,
     int? dismissedUpdateBuild,
@@ -81,6 +84,7 @@ class UserProfileSettings {
           ? null
           : (selectedOutputDeviceId ?? this.selectedOutputDeviceId),
       preferredOutputRoute: preferredOutputRoute ?? this.preferredOutputRoute,
+      channelSoundsEnabled: channelSoundsEnabled ?? this.channelSoundsEnabled,
       autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
       autoUpdateWhenIdle: autoUpdateWhenIdle ?? this.autoUpdateWhenIdle,
       dismissedUpdateBuild: dismissedUpdateBuild ?? this.dismissedUpdateBuild,
@@ -99,6 +103,7 @@ class UserProfileSettings {
         'selectedInputDeviceId': selectedInputDeviceId,
         'selectedOutputDeviceId': selectedOutputDeviceId,
         'preferredOutputRoute': preferredOutputRoute.name,
+        'channelSoundsEnabled': channelSoundsEnabled,
         'autoCheckUpdates': autoCheckUpdates,
         'autoUpdateWhenIdle': autoUpdateWhenIdle,
         'dismissedUpdateBuild': dismissedUpdateBuild,
@@ -132,6 +137,7 @@ class UserProfileSettings {
         (e) => e.name == routeRaw,
         orElse: () => AudioOutputRoute.unknown,
       ),
+      channelSoundsEnabled: json['channelSoundsEnabled'] != false,
       autoCheckUpdates: json['autoCheckUpdates'] != false,
       autoUpdateWhenIdle: json['autoUpdateWhenIdle'] == true,
       dismissedUpdateBuild:

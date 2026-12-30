@@ -1,7 +1,7 @@
 package io.github.minecraftzb.tuomeng
 
+import android.app.Activity
 import android.content.ActivityNotFoundException
-import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -21,9 +21,49 @@ import java.io.IOException
  * 3. Android 8+ 先检查 REQUEST_INSTALL_PACKAGES 授权，未授权时引导跳转系统授权设置页；
  * 4. 通过作用域受限的 FileProvider 生成 content:// URI 并拉起 ACTION_VIEW 系统安装器。
  */
-class TuoMengApkInstaller(private val context: Context) {
+class TuoMengApkInstaller(private val context: Activity) {
 
-    fun installVerifiedApk(apkPath: String?): Map<String, Any?> {
+    // 只接续本次用户点击。Activity 销毁时丢弃，普通切回前台不会触发安装。
+    private data class PendingInstall(
+        val file: File,
+        val size: Long,
+        val modified: Long,
+        val reply: (Map<String, Any?>) -> Unit,
+    )
+
+    private var pending: PendingInstall? = null
+
+    fun installVerifiedApk(apkPath: String?, reply: (Map<String, Any?>) -> Unit) {
+        if (pending != null) {
+            return reply(failure("正在等待安装授权，请先返回《托梦》"))
+        }
+        prepareInstall(apkPath, reply)?.let(reply)
+    }
+
+    fun onPermissionResult() {
+        val request = pending ?: return
+        pending = null
+        val file = request.file
+        if (file.length() != request.size || file.lastModified() != request.modified) {
+            return request.reply(failure("等待授权时安装包已变化，请重新更新"))
+        }
+        // 系统设置页的返回值因机型而异，重新读取权限。拒绝时不要再次打开设置。
+        prepareInstall(file.path, null)?.let(request.reply)
+    }
+
+    fun cancelPendingInstall() {
+        val request = pending ?: return
+        pending = null
+        request.reply(failure("更新已暂停，请重新点击更新"))
+    }
+
+    private fun prepareInstall(
+        apkPath: String?,
+        permissionReply: ((Map<String, Any?>) -> Unit)?,
+    ): Map<String, Any?>? {
+        if (TuoMengVoiceService.isRunning) {
+            return failure("正在通话，请离开语音后再更新")
+        }
         val rawPath = apkPath?.trim().orEmpty()
         if (rawPath.isEmpty()) {
             return failure("缺少已校验的 APK 安装包路径")
@@ -45,8 +85,8 @@ class TuoMengApkInstaller(private val context: Context) {
             return failure("更新文件格式无效（仅允许 .apk 安装包）")
         }
 
-        if (!isInsideAppPrivateStorage(canonicalFile)) {
-            return failure("出于安全限制，仅允许安装已验签并保存在应用私有目录中的 APK")
+        if (!isInUpdateDirectory(canonicalFile)) {
+            return failure("仅允许安装保存在应用私有更新目录中的 APK")
         }
 
         val archivePackageName = readApkPackageName(canonicalFile)
@@ -60,26 +100,26 @@ class TuoMengApkInstaller(private val context: Context) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             !context.packageManager.canRequestPackageInstalls()
         ) {
-            openUnknownSourcesSettings()
+            if (permissionReply != null) {
+                pending = PendingInstall(
+                    canonicalFile, canonicalFile.length(), canonicalFile.lastModified(), permissionReply,
+                )
+                if (openUnknownSourcesSettings()) return null
+                pending = null
+                return failure("无法打开系统授权页，请在设置中允许《托梦》安装未知应用后重试")
+            }
             return mapOf(
                 "launched" to false,
                 "needsInstallPermission" to true,
-                "message" to "请先在系统设置中允许《托梦》安装应用更新，开启后返回重试",
+                "message" to "未获得安装权限，已取消更新。可在系统设置中允许《托梦》安装未知应用后重试",
             )
-        }
-
-        val stagedFile = try {
-            ensureFileProviderAccessible(canonicalFile)
-        } catch (e: IOException) {
-            Log.e(TAG, "Failed to stage APK into FileProvider directory", e)
-            return failure("准备系统安装文件失败，请检查存储空间后重试")
         }
 
         val authority = "${context.packageName}.fileprovider"
         val contentUri = try {
-            FileProvider.getUriForFile(context, authority, stagedFile)
+            FileProvider.getUriForFile(context, authority, canonicalFile)
         } catch (e: IllegalArgumentException) {
-            Log.e(TAG, "FileProvider rejected staged APK path", e)
+            Log.e(TAG, "FileProvider rejected APK path", e)
             return failure("生成安全安装 URI 失败，请重试更新")
         }
 
@@ -108,18 +148,19 @@ class TuoMengApkInstaller(private val context: Context) {
         }
     }
 
-    private fun openUnknownSourcesSettings() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+    @Suppress("DEPRECATION") // FlutterActivity uses Activity.onActivityResult.
+    private fun openUnknownSourcesSettings(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
         val intent = Intent(
             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
             Uri.parse("package:${context.packageName}"),
-        ).apply {
-            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        }
-        try {
-            context.startActivity(intent)
+        )
+        return try {
+            context.startActivityForResult(intent, REQUEST_INSTALL_PERMISSION)
+            true
         } catch (e: RuntimeException) {
             Log.w(TAG, "Failed to open unknown app sources settings", e)
+            false
         }
     }
 
@@ -141,53 +182,19 @@ class TuoMengApkInstaller(private val context: Context) {
         }
     }
 
-    private fun isInsideAppPrivateStorage(file: File): Boolean {
-        val allowedRoots = listOfNotNull(
-            context.filesDir,
-            context.cacheDir,
-            context.getExternalFilesDir(null),
-            context.externalCacheDir,
-            context.getDir("flutter", Context.MODE_PRIVATE),
-        )
-        val filePath = file.path
-        return allowedRoots.any { root ->
-            val rootPath = try {
-                root.canonicalPath
-            } catch (_: IOException) {
-                return@any false
-            }
-            filePath == rootPath || filePath.startsWith("$rootPath${File.separator}")
+    private fun isInUpdateDirectory(file: File): Boolean {
+        // AndroidPlatformBridge 使用 files/profiles/<profileId>/updates/。
+        // 直接授权这一份已验签文件，不复制到公共下载目录，也无需存储权限。
+        val directory = file.parentFile ?: return false
+        if (directory.name != "updates") return false
+        val parent = directory.parentFile ?: return false
+        return try {
+            val files = context.filesDir.canonicalFile
+            parent == files || parent == context.cacheDir.canonicalFile ||
+                parent.parentFile == File(files, "profiles")
+        } catch (_: IOException) {
+            false
         }
-    }
-
-    private fun ensureFileProviderAccessible(canonicalFile: File): File {
-        val directExposedDirs = listOfNotNull(
-            File(context.cacheDir, "updates"),
-            File(context.filesDir, "updates"),
-            File(context.filesDir, "profiles"),
-            context.getExternalFilesDir(null)?.let { File(it, "updates") },
-            context.externalCacheDir?.let { File(it, "updates") },
-        )
-
-        val alreadyExposed = directExposedDirs.any { dir ->
-            val dirPath = try {
-                dir.canonicalPath
-            } catch (_: IOException) {
-                return@any false
-            }
-            canonicalFile.path.startsWith("$dirPath${File.separator}")
-        }
-        if (alreadyExposed) {
-            return canonicalFile
-        }
-
-        val stagingDir = File(context.cacheDir, "updates")
-        if (!stagingDir.exists() && !stagingDir.mkdirs()) {
-            throw IOException("Cannot create cache updates staging directory")
-        }
-        val stagedFile = File(stagingDir, "tuomeng_verified_update.apk")
-        canonicalFile.copyTo(stagedFile, overwrite = true)
-        return stagedFile
     }
 
     private fun failure(message: String): Map<String, Any?> {
@@ -199,6 +206,7 @@ class TuoMengApkInstaller(private val context: Context) {
     }
 
     companion object {
+        const val REQUEST_INSTALL_PERMISSION = 41103
         private const val TAG = "TuoMengApkInstaller"
         private const val APK_MIME_TYPE = "application/vnd.android.package-archive"
     }

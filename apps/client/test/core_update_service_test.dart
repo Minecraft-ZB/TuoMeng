@@ -1,12 +1,22 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
 import 'package:cryptography/cryptography.dart';
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:package_info_plus/package_info_plus.dart';
+import 'package:tuomeng/core/api_client.dart';
+import 'package:tuomeng/core/livekit_adapter.dart';
+import 'package:tuomeng/core/lobby_controller.dart';
+import 'package:tuomeng/core/profile_store.dart';
+import 'package:tuomeng/core/room_controller.dart';
 import 'package:tuomeng/core/update_service.dart';
+import 'package:tuomeng/features/home/home_page.dart';
+import 'package:tuomeng/features/update/startup_update.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
 
 class _TestUpdateBridge extends FallbackPlatformBridge {
@@ -14,13 +24,19 @@ class _TestUpdateBridge extends FallbackPlatformBridge {
 
   final String storageDir;
   PlatformUpdateRequest? triggeredRequest;
+  int triggers = 0;
+  bool launchSucceeds = true;
+  PlatformUpdateKind kind = PlatformUpdateKind.windowsInnoInstaller;
 
   @override
-  String get updatePlatformKey => 'windows-x64';
+  String get updatePlatformKey => switch (kind) {
+    PlatformUpdateKind.iosTestFlight => 'ios',
+    PlatformUpdateKind.androidApk => 'android-universal',
+    _ => 'windows-x64',
+  };
 
   @override
-  PlatformUpdateKind get supportedUpdateKind =>
-      PlatformUpdateKind.windowsInnoInstaller;
+  PlatformUpdateKind get supportedUpdateKind => kind;
 
   @override
   Future<String> getProfileStorageDirectory() async => storageDir;
@@ -30,8 +46,9 @@ class _TestUpdateBridge extends FallbackPlatformBridge {
     PlatformUpdateRequest request,
   ) async {
     triggeredRequest = request;
-    return const PlatformUpdateTriggerResult(
-      launched: true,
+    triggers++;
+    return PlatformUpdateTriggerResult(
+      launched: launchSucceeds,
       requiresAppExit: true,
       message: '已启动模拟安装器',
     );
@@ -49,17 +66,93 @@ void main() {
     late Uint8List manifestBytes;
     late String manifestSigBase64;
 
+    const endpoint = 'https://voice.example.com/dreamlink';
+    late _TestUpdateBridge bridge;
+    late List<Uri> requests;
+    late int exits;
+    late bool busy;
+
+    Future<void> signPlatform(
+      Map<String, Object?> entry, {
+      String channel = 'test',
+    }) async {
+      manifestBytes = utf8.encode(
+        jsonEncode({
+          'schemaVersion': 1,
+          'channel': channel,
+          'platforms': {bridge.updatePlatformKey: entry},
+        }),
+      );
+      manifestSigBase64 = base64Encode(
+        (await Ed25519().sign(manifestBytes, keyPair: keyPair)).bytes,
+      );
+    }
+
+    TuoMengUpdateService updates({
+      void Function()? onDownload,
+      Future<void>? beforeManifest,
+      bool offline = false,
+    }) {
+      final service = TuoMengUpdateService(
+        bridge: bridge,
+        isInActiveCall: () => busy,
+        onExitForUpdate: () => exits++,
+        channel: 'test',
+        publicKeyBase64: rawPubKeyBase64,
+        currentBuildNumberOverride: 1,
+        currentVersionOverride: '0.1.0',
+        httpClient: MockClient((request) async {
+          requests.add(request.url);
+          if (offline) throw const SocketException('offline');
+          if (request.url.path.endsWith('/manifest')) {
+            if (beforeManifest != null) await beforeManifest;
+            return http.Response.bytes(
+              manifestBytes,
+              200,
+              headers: {'x-tuomeng-manifest-signature': manifestSigBase64},
+            );
+          }
+          onDownload?.call();
+          return http.Response.bytes(installerBytes, 200);
+        }),
+      );
+      addTearDown(service.dispose);
+      return service;
+    }
+
     setUp(() async {
+      final dir = await Directory.systemTemp.createTemp('tuomeng_update_');
+      bridge = _TestUpdateBridge(dir.path);
+      requests = [];
+      busy = false;
+      exits = 0;
+      addTearDown(() async {
+        await bridge.dispose();
+        await dir.delete(recursive: true);
+      });
       final ed = Ed25519();
       keyPair = await ed.newKeyPair();
       final pubKey = await keyPair.extractPublicKey();
       rawPubKeyBase64 = base64Encode(pubKey.bytes);
       final spkiPrefix = <int>[
-        0x30, 0x2A, 0x30, 0x05, 0x06, 0x03, 0x2B, 0x65, 0x70, 0x03, 0x21, 0x00,
+        0x30,
+        0x2A,
+        0x30,
+        0x05,
+        0x06,
+        0x03,
+        0x2B,
+        0x65,
+        0x70,
+        0x03,
+        0x21,
+        0x00,
       ];
       spkiPubKeyBase64 = base64Encode(<int>[...spkiPrefix, ...pubKey.bytes]);
 
-      installerBytes = Uint8List.fromList(utf8.encode('FAKE-TUOMENG-SETUP-EXE-0.1.1'));
+      installerBytes = Uint8List.fromList(
+        utf8.encode('FAKE-TUOMENG-SETUP-EXE-0.1.1'),
+      );
       installerSha256 = TuoMengUpdateService.computeSha256Hex(installerBytes);
       final fileSig = await ed.sign(installerBytes, keyPair: keyPair);
       installerSigBase64 = base64Encode(fileSig.bytes);
@@ -75,7 +168,8 @@ void main() {
             'minSupportedBuild': 1,
             'mandatory': false,
             'notes': '支持双版本覆盖升级测试',
-            'url': '/api/v1/updates/downloads/test/TuoMeng-0.1.1-windows-x64-setup.exe',
+            'url':
+                '/api/v1/updates/downloads/test/TuoMeng-0.1.1-windows-x64-setup.exe',
             'sha256': installerSha256,
             'sizeBytes': installerBytes.length,
             'fileSignatureEd25519': installerSigBase64,
@@ -88,177 +182,425 @@ void main() {
       manifestSigBase64 = base64Encode(mSig.bytes);
     });
 
-    test('verifies valid raw-32 and SPKI-44 Ed25519 keys, downloads and launches installer', () async {
-      final tempDir = await Directory.systemTemp.createTemp('tuomeng_upd_ok_');
-      addTearDown(() async {
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
+    test(
+      'automatic Windows update retains the service subpath and exits once after launch',
+      () async {
+        final service = updates();
+        final results = await Future.wait([
+          service.checkForUpdates(
+            serverUrl: '$endpoint/',
+            autoInstallIfIdle: true,
+          ),
+          service.checkForUpdates(serverUrl: endpoint, autoInstallIfIdle: true),
+        ]);
+        expect(requests.map((uri) => uri.path), [
+          '/dreamlink/api/v1/updates/manifest',
+          '/dreamlink/api/v1/updates/downloads/test/TuoMeng-0.1.1-windows-x64-setup.exe',
+        ]);
+        expect(results.first.requiresAppExit, isTrue);
+        expect(bridge.triggeredRequest?.silent, isTrue);
+        expect(bridge.triggers, 1);
+        expect(exits, 1);
+      },
+    );
+
+    test(
+      'one click is enough and a failed installer never closes the app',
+      () async {
+        bridge.launchSucceeds = false;
+        final service = updates();
+        await service.checkForUpdates(serverUrl: endpoint);
+        final failed = await service.downloadAndInstallUpdate(
+          serverUrl: endpoint,
+          silent: true,
+        );
+        expect(failed.phase, UpdateCheckPhase.error);
+        expect(failed.requiresAppExit, isFalse);
+        expect(exits, 0);
+        bridge.launchSucceeds = true;
+        await Future.wait([
+          service.downloadAndInstallUpdate(serverUrl: endpoint, silent: true),
+          service.downloadAndInstallUpdate(serverUrl: endpoint, silent: true),
+        ]);
+        expect(bridge.triggers, 2);
+        expect(exits, 1);
+      },
+    );
+
+    test(
+      'connecting during download or verification cancels automatic installation',
+      () async {
+        for (final phase in [
+          UpdateCheckPhase.downloading,
+          UpdateCheckPhase.verifying,
+        ]) {
+          busy = false;
+          final service = updates(
+            onDownload: () {
+              if (phase == UpdateCheckPhase.downloading) busy = true;
+            },
+          );
+          service.addListener(() {
+            if (phase == UpdateCheckPhase.verifying &&
+                service.state.phase == phase) {
+              busy = true;
+            }
+          });
+          final result = await service.checkForUpdates(
+            serverUrl: endpoint,
+            autoInstallIfIdle: true,
+          );
+          expect(result.phase, UpdateCheckPhase.blockedInCall);
+          expect(bridge.triggers, 0);
+          expect(exits, 0);
+          expect(Directory('${bridge.storageDir}/updates').listSync(), isEmpty);
         }
-      });
+      },
+    );
 
-      // 验证兼容 44 字节 SPKI 公钥
-      expect(TuoMengUpdateService.tryParseEd25519PublicKey(spkiPubKeyBase64), isNotNull);
+    test(
+      'Android and iOS never launch native installation or external links automatically',
+      () async {
+        for (final kind in [
+          PlatformUpdateKind.androidApk,
+          PlatformUpdateKind.iosTestFlight,
+        ]) {
+          bridge.kind = kind;
+          await signPlatform({'version': '0.1.1', 'buildNumber': 2});
+          final service = updates();
+          expect(service.supportsAutoInstall, isFalse);
+          final result = await service.checkForUpdates(
+            serverUrl: endpoint,
+            autoInstallIfIdle: true,
+          );
+          expect(result.phase, UpdateCheckPhase.available);
+          expect(bridge.triggers, 0);
+          expect(exits, 0);
+        }
+        expect(requests, hasLength(2));
+      },
+    );
 
-      final bridge = _TestUpdateBridge(tempDir.path);
-      final mockHttp = MockClient((request) async {
-        if (request.url.path == '/api/v1/updates/manifest') {
+    test(
+      'signed wrong-channel and retired ZIP releases are never offered',
+      () async {
+        final service = updates();
+        for (final channel in ['stable', 'test']) {
+          await signPlatform({
+            'version': '0.1.1',
+            'buildNumber': 2,
+            'installerType': channel == 'test' ? 'portable-zip' : 'inno-setup',
+            'url': channel == 'test'
+                ? '/old.zip'
+                : '/TuoMeng-0.1.1-windows-x64-setup.exe',
+          }, channel: channel);
+          final result = await service.checkForUpdates(serverUrl: endpoint);
+          expect(result.phase, UpdateCheckPhase.error);
+          expect(result.hasAvailableUpdate, isFalse);
+        }
+        expect(bridge.triggers, 0);
+      },
+    );
+
+    test(
+      'only the running Windows version installer cache is removed on startup',
+      () async {
+        PackageInfo.setMockInitialValues(
+          appName: '托梦',
+          packageName: 'tuomeng',
+          version: '0.2.3',
+          buildNumber: '6',
+          buildSignature: '',
+        );
+        final folder = await Directory('${bridge.storageDir}/updates').create();
+        const installed = 'TuoMeng-0.2.3-windows-x64-setup.exe';
+        const untouched = [
+          '$installed.part',
+          'TuoMeng-0.2.4-windows-x64-setup.exe',
+          'profile.json',
+        ];
+        for (final name in [installed, ...untouched]) {
+          await File('${folder.path}/$name').writeAsString('test');
+        }
+        final service = TuoMengUpdateService(
+          bridge: bridge,
+          isInActiveCall: () => false,
+        );
+        addTearDown(service.dispose);
+        await service.ensurePackageInfoLoaded();
+        expect(
+          folder.listSync().map((file) => file.uri.pathSegments.last),
+          unorderedEquals(untouched),
+        );
+      },
+    );
+
+    for (final (offline, typing) in [
+      (false, false),
+      (true, false),
+      (false, true),
+    ]) {
+      testWidgets(
+        'login checks once without interrupting offline=$offline typing=$typing',
+        (tester) async {
+          final response = Completer<void>();
+          final service = updates(
+            offline: offline,
+            beforeManifest: response.future,
+          );
+          final room = VoiceRoomController(
+            platformBridge: bridge,
+            profileStore: InMemoryProfileStore(
+              const UserProfileSettings(
+                clientId: 'update-test',
+                serverUrl: endpoint,
+              ),
+            ),
+            apiClient: TuoMengApiClient(),
+            liveKitAdapter: RealLiveKitAdapter(),
+          );
+          addTearDown(room.dispose);
+          await room.initialize();
+          final lobby = LobbyController(room)
+            ..ready = true
+            ..endpoint = endpoint
+            ..local = true
+            ..beta = true;
+          addTearDown(lobby.dispose);
+          Widget app() => MaterialApp(
+            home: StartupUpdateGate(
+              roomController: room,
+              lobby: lobby,
+              updateService: service,
+              child: HomePage(
+                controller: room,
+                lobby: lobby,
+                updateService: service,
+              ),
+            ),
+          );
+          await tester.pumpWidget(app());
+          await tester.pump();
+          final nickname = find.byKey(const Key('nickname_field'));
+          expect(nickname, findsOneWidget);
+          if (typing) await tester.enterText(nickname, '好友');
+          response.complete();
+          await tester.pumpAndSettle();
+          expect(room.settings.autoUpdateWhenIdle, isFalse);
+          expect(
+            find.text('立即更新并重启'),
+            offline || typing ? findsNothing : findsOneWidget,
+          );
+          if (!offline && !typing) {
+            await tester.tap(find.text('以后启动时自动更新'));
+            await tester.pumpAndSettle();
+            expect(room.settings.autoUpdateWhenIdle, isTrue);
+            await tester.tap(find.text('稍后更新'));
+            await tester.pumpAndSettle();
+          }
+          await tester.pumpWidget(app());
+          await tester.pumpAndSettle();
+          expect(requests, hasLength(1));
+          expect(find.byType(AlertDialog), findsNothing);
+          expect(bridge.triggers, 0);
+          await tester.pumpWidget(const SizedBox());
+        },
+      );
+    }
+
+    test(
+      'verifies valid raw-32 and SPKI-44 Ed25519 keys, downloads and launches installer',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'tuomeng_upd_ok_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        // 验证兼容 44 字节 SPKI 公钥
+        expect(
+          TuoMengUpdateService.tryParseEd25519PublicKey(spkiPubKeyBase64),
+          isNotNull,
+        );
+
+        final bridge = _TestUpdateBridge(tempDir.path);
+        final mockHttp = MockClient((request) async {
+          if (request.url.path == '/api/v1/updates/manifest') {
+            return http.Response.bytes(
+              manifestBytes,
+              200,
+              headers: <String, String>{
+                'content-type': 'application/json',
+                'x-tuomeng-manifest-signature': manifestSigBase64,
+              },
+            );
+          }
+          if (request.url.path ==
+              '/api/v1/updates/downloads/test/TuoMeng-0.1.1-windows-x64-setup.exe') {
+            return http.Response.bytes(installerBytes, 200);
+          }
+          return http.Response('not found', 404);
+        });
+
+        final service = TuoMengUpdateService(
+          bridge: bridge,
+          isInActiveCall: () => false,
+          httpClient: mockHttp,
+          publicKeyBase64: rawPubKeyBase64,
+          channel: 'test',
+          currentVersionOverride: '0.1.0',
+          currentBuildNumberOverride: 1,
+        );
+
+        final checked = await service.checkForUpdates(
+          serverUrl: 'http://127.0.0.1:8780',
+        );
+        expect(checked.phase, UpdateCheckPhase.available);
+        expect(checked.availableRelease?.version, '0.1.1');
+        expect(checked.availableRelease?.buildNumber, 2);
+
+        final installed = await service.downloadAndInstallUpdate(
+          serverUrl: 'http://127.0.0.1:8780',
+        );
+        expect(installed.phase, UpdateCheckPhase.readyToInstall);
+        expect(installed.requiresAppExit, isTrue);
+        expect(bridge.triggeredRequest, isNotNull);
+        expect(
+          bridge.triggeredRequest!.verifiedInstallerPath,
+          endsWith('TuoMeng-0.1.1-windows-x64-setup.exe'),
+        );
+      },
+    );
+
+    test(
+      'rejects tampered manifest bytes and wrong public key without crashing',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'tuomeng_upd_tamper_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final tamperedBytes = Uint8List.fromList(<int>[...manifestBytes, 0x20]);
+        final bridge = _TestUpdateBridge(tempDir.path);
+        final mockHttp = MockClient((request) async {
+          return http.Response.bytes(
+            tamperedBytes,
+            200,
+            headers: <String, String>{
+              'x-tuomeng-manifest-signature': manifestSigBase64,
+            },
+          );
+        });
+
+        final service = TuoMengUpdateService(
+          bridge: bridge,
+          isInActiveCall: () => false,
+          httpClient: mockHttp,
+          publicKeyBase64: rawPubKeyBase64,
+          channel: 'test',
+          currentVersionOverride: '0.1.0',
+          currentBuildNumberOverride: 1,
+        );
+
+        final snap = await service.checkForUpdates(
+          serverUrl: 'http://127.0.0.1:8780',
+        );
+        expect(snap.phase, UpdateCheckPhase.error);
+        expect(snap.hasAvailableUpdate, isFalse);
+
+        // 错误公钥也必须拒绝
+        final otherKey = await Ed25519().newKeyPair();
+        final otherPubB64 = base64Encode(
+          (await otherKey.extractPublicKey()).bytes,
+        );
+        final okManifestHttp = MockClient((_) async {
           return http.Response.bytes(
             manifestBytes,
             200,
             headers: <String, String>{
-              'content-type': 'application/json',
               'x-tuomeng-manifest-signature': manifestSigBase64,
             },
           );
-        }
-        if (request.url.path ==
-            '/api/v1/updates/downloads/test/TuoMeng-0.1.1-windows-x64-setup.exe') {
-          return http.Response.bytes(installerBytes, 200);
-        }
-        return http.Response('not found', 404);
-      });
-
-      final service = TuoMengUpdateService(
-        bridge: bridge,
-        isInActiveCall: () => false,
-        httpClient: mockHttp,
-        publicKeyBase64: rawPubKeyBase64,
-        channel: 'test',
-        currentVersionOverride: '0.1.0',
-        currentBuildNumberOverride: 1,
-      );
-
-      final checked = await service.checkForUpdates(
-        serverUrl: 'http://127.0.0.1:8780',
-      );
-      expect(checked.phase, UpdateCheckPhase.available);
-      expect(checked.availableRelease?.version, '0.1.1');
-      expect(checked.availableRelease?.buildNumber, 2);
-
-      final installed = await service.downloadAndInstallUpdate(
-        serverUrl: 'http://127.0.0.1:8780',
-      );
-      expect(installed.phase, UpdateCheckPhase.readyToInstall);
-      expect(installed.requiresAppExit, isTrue);
-      expect(bridge.triggeredRequest, isNotNull);
-      expect(
-        bridge.triggeredRequest!.verifiedInstallerPath,
-        endsWith('TuoMeng-0.1.1-windows-x64-setup.exe'),
-      );
-    });
-
-    test('rejects tampered manifest bytes and wrong public key without crashing', () async {
-      final tempDir = await Directory.systemTemp.createTemp('tuomeng_upd_tamper_');
-      addTearDown(() async {
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
-        }
-      });
-
-      final tamperedBytes = Uint8List.fromList(<int>[...manifestBytes, 0x20]);
-      final bridge = _TestUpdateBridge(tempDir.path);
-      final mockHttp = MockClient((request) async {
-        return http.Response.bytes(
-          tamperedBytes,
-          200,
-          headers: <String, String>{
-            'x-tuomeng-manifest-signature': manifestSigBase64,
-          },
+        });
+        final wrongKeyService = TuoMengUpdateService(
+          bridge: bridge,
+          isInActiveCall: () => false,
+          httpClient: okManifestHttp,
+          publicKeyBase64: otherPubB64,
+          channel: 'test',
+          currentVersionOverride: '0.1.0',
+          currentBuildNumberOverride: 1,
         );
-      });
-
-      final service = TuoMengUpdateService(
-        bridge: bridge,
-        isInActiveCall: () => false,
-        httpClient: mockHttp,
-        publicKeyBase64: rawPubKeyBase64,
-        channel: 'test',
-        currentVersionOverride: '0.1.0',
-        currentBuildNumberOverride: 1,
-      );
-
-      final snap = await service.checkForUpdates(
-        serverUrl: 'http://127.0.0.1:8780',
-      );
-      expect(snap.phase, UpdateCheckPhase.error);
-      expect(snap.hasAvailableUpdate, isFalse);
-
-      // 错误公钥也必须拒绝
-      final otherKey = await Ed25519().newKeyPair();
-      final otherPubB64 = base64Encode((await otherKey.extractPublicKey()).bytes);
-      final okManifestHttp = MockClient((_) async {
-        return http.Response.bytes(
-          manifestBytes,
-          200,
-          headers: <String, String>{
-            'x-tuomeng-manifest-signature': manifestSigBase64,
-          },
+        final wrongSnap = await wrongKeyService.checkForUpdates(
+          serverUrl: 'http://127.0.0.1:8780',
         );
-      });
-      final wrongKeyService = TuoMengUpdateService(
-        bridge: bridge,
-        isInActiveCall: () => false,
-        httpClient: okManifestHttp,
-        publicKeyBase64: otherPubB64,
-        channel: 'test',
-        currentVersionOverride: '0.1.0',
-        currentBuildNumberOverride: 1,
-      );
-      final wrongSnap = await wrongKeyService.checkForUpdates(
-        serverUrl: 'http://127.0.0.1:8780',
-      );
-      expect(wrongSnap.phase, UpdateCheckPhase.error);
-      expect(wrongSnap.hasAvailableUpdate, isFalse);
-    });
+        expect(wrongSnap.phase, UpdateCheckPhase.error);
+        expect(wrongSnap.hasAvailableUpdate, isFalse);
+      },
+    );
 
-    test('deletes tampered installer file immediately and refuses installation', () async {
-      final tempDir = await Directory.systemTemp.createTemp('tuomeng_upd_badfile_');
-      addTearDown(() async {
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
-        }
-      });
+    test(
+      'deletes tampered installer file immediately and refuses installation',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'tuomeng_upd_badfile_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
 
-      final bridge = _TestUpdateBridge(tempDir.path);
-      final mockHttp = MockClient((request) async {
-        if (request.url.path == '/api/v1/updates/manifest') {
-          return http.Response.bytes(
-            manifestBytes,
-            200,
-            headers: <String, String>{
-              'x-tuomeng-manifest-signature': manifestSigBase64,
-            },
-          );
-        }
-        // 返回被篡改的安装包内容
-        return http.Response.bytes(utf8.encode('TAMPERED-BINARY'), 200);
-      });
+        final bridge = _TestUpdateBridge(tempDir.path);
+        final mockHttp = MockClient((request) async {
+          if (request.url.path == '/api/v1/updates/manifest') {
+            return http.Response.bytes(
+              manifestBytes,
+              200,
+              headers: <String, String>{
+                'x-tuomeng-manifest-signature': manifestSigBase64,
+              },
+            );
+          }
+          // 返回被篡改的安装包内容
+          return http.Response.bytes(utf8.encode('TAMPERED-BINARY'), 200);
+        });
 
-      final service = TuoMengUpdateService(
-        bridge: bridge,
-        isInActiveCall: () => false,
-        httpClient: mockHttp,
-        publicKeyBase64: rawPubKeyBase64,
-        channel: 'test',
-        currentVersionOverride: '0.1.0',
-        currentBuildNumberOverride: 1,
-      );
+        final service = TuoMengUpdateService(
+          bridge: bridge,
+          isInActiveCall: () => false,
+          httpClient: mockHttp,
+          publicKeyBase64: rawPubKeyBase64,
+          channel: 'test',
+          currentVersionOverride: '0.1.0',
+          currentBuildNumberOverride: 1,
+        );
 
-      await service.checkForUpdates(serverUrl: 'http://127.0.0.1:8780');
-      final res = await service.downloadAndInstallUpdate(
-        serverUrl: 'http://127.0.0.1:8780',
-      );
-      expect(res.phase, UpdateCheckPhase.error);
-      expect(bridge.triggeredRequest, isNull);
+        await service.checkForUpdates(serverUrl: 'http://127.0.0.1:8780');
+        final res = await service.downloadAndInstallUpdate(
+          serverUrl: 'http://127.0.0.1:8780',
+        );
+        expect(res.phase, UpdateCheckPhase.error);
+        expect(bridge.triggeredRequest, isNull);
 
-      final expectedFile = File(
-        '${tempDir.path}/updates/TuoMeng-0.1.1-windows-x64-setup.exe',
-      );
-      expect(await expectedFile.exists(), isFalse);
-    });
+        final expectedFile = File(
+          '${tempDir.path}/updates/TuoMeng-0.1.1-windows-x64-setup.exe',
+        );
+        expect(await expectedFile.exists(), isFalse);
+      },
+    );
 
     test('NEVER interrupts an active voice call for installation', () async {
-      final tempDir = await Directory.systemTemp.createTemp('tuomeng_upd_incall_');
+      final tempDir = await Directory.systemTemp.createTemp(
+        'tuomeng_upd_incall_',
+      );
       addTearDown(() async {
         if (await tempDir.exists()) {
           await tempDir.delete(recursive: true);
@@ -303,89 +645,96 @@ void main() {
       expect(bridge.triggeredRequest, isNull);
     });
 
-    test('blocks public cleartext http for update manifest and installer download URLs, while allowing LAN http', () async {
-      final tempDir = await Directory.systemTemp.createTemp('tuomeng_upd_tls_');
-      addTearDown(() async {
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
-        }
-      });
+    test(
+      'blocks public cleartext http for update manifest and installer download URLs, while allowing LAN http',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'tuomeng_upd_tls_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
 
-      var networkHits = 0;
-      final ed = Ed25519();
-      final badDownloadManifestObj = <String, Object?>{
-        'schemaVersion': 1,
-        'channel': 'test',
-        'generatedAt': '2026-12-30T08:00:00.000Z',
-        'platforms': <String, Object?>{
-          'windows-x64': <String, Object?>{
-            'version': '0.1.1',
-            'buildNumber': 2,
-            'minSupportedBuild': 1,
-            'mandatory': false,
-            'notes': '测试公网明文下载地址拦截',
-            'url': 'http://downloads.example.com/TuoMeng-0.1.1-windows-x64-setup.exe',
-            'sha256': installerSha256,
-            'sizeBytes': installerBytes.length,
-            'fileSignatureEd25519': installerSigBase64,
-            'installerType': 'inno-setup',
-          },
-        },
-      };
-      final badDownloadManifestBytes =
-          Uint8List.fromList(utf8.encode(jsonEncode(badDownloadManifestObj)));
-      final badDownloadManifestSig = base64Encode(
-        (await ed.sign(badDownloadManifestBytes, keyPair: keyPair)).bytes,
-      );
-
-      final bridge = _TestUpdateBridge(tempDir.path);
-      final mockHttp = MockClient((request) async {
-        networkHits++;
-        if (request.url.path == '/api/v1/updates/manifest') {
-          return http.Response.bytes(
-            badDownloadManifestBytes,
-            200,
-            headers: <String, String>{
-              'content-type': 'application/json',
-              'x-tuomeng-manifest-signature': badDownloadManifestSig,
+        var networkHits = 0;
+        final ed = Ed25519();
+        final badDownloadManifestObj = <String, Object?>{
+          'schemaVersion': 1,
+          'channel': 'test',
+          'generatedAt': '2026-12-30T08:00:00.000Z',
+          'platforms': <String, Object?>{
+            'windows-x64': <String, Object?>{
+              'version': '0.1.1',
+              'buildNumber': 2,
+              'minSupportedBuild': 1,
+              'mandatory': false,
+              'notes': '测试公网明文下载地址拦截',
+              'url':
+                  'http://downloads.example.com/TuoMeng-0.1.1-windows-x64-setup.exe',
+              'sha256': installerSha256,
+              'sizeBytes': installerBytes.length,
+              'fileSignatureEd25519': installerSigBase64,
+              'installerType': 'inno-setup',
             },
-          );
-        }
-        return http.Response('should never download public http', 500);
-      });
+          },
+        };
+        final badDownloadManifestBytes = Uint8List.fromList(
+          utf8.encode(jsonEncode(badDownloadManifestObj)),
+        );
+        final badDownloadManifestSig = base64Encode(
+          (await ed.sign(badDownloadManifestBytes, keyPair: keyPair)).bytes,
+        );
 
-      final service = TuoMengUpdateService(
-        bridge: bridge,
-        isInActiveCall: () => false,
-        httpClient: mockHttp,
-        publicKeyBase64: rawPubKeyBase64,
-        channel: 'test',
-        currentVersionOverride: '0.1.0',
-        currentBuildNumberOverride: 1,
-      );
+        final bridge = _TestUpdateBridge(tempDir.path);
+        final mockHttp = MockClient((request) async {
+          networkHits++;
+          if (request.url.path == '/api/v1/updates/manifest') {
+            return http.Response.bytes(
+              badDownloadManifestBytes,
+              200,
+              headers: <String, String>{
+                'content-type': 'application/json',
+                'x-tuomeng-manifest-signature': badDownloadManifestSig,
+              },
+            );
+          }
+          return http.Response('should never download public http', 500);
+        });
 
-      // 1. 公网明文 http 清单请求直接拦截，不发起网络请求
-      final blockedManifest = await service.checkForUpdates(
-        serverUrl: 'http://voice.example.com:8780',
-      );
-      expect(blockedManifest.phase, UpdateCheckPhase.error);
-      expect(blockedManifest.message, contains('https://'));
-      expect(networkHits, 0);
+        final service = TuoMengUpdateService(
+          bridge: bridge,
+          isInActiveCall: () => false,
+          httpClient: mockHttp,
+          publicKeyBase64: rawPubKeyBase64,
+          channel: 'test',
+          currentVersionOverride: '0.1.0',
+          currentBuildNumberOverride: 1,
+        );
 
-      // 2. 局域网 192.168.x.x 允许 http 检查更新，但清单若指向公网明文 http 下载地址，下载仍被拦截
-      final lanManifest = await service.checkForUpdates(
-        serverUrl: 'http://192.168.1.50:8780',
-      );
-      expect(lanManifest.phase, UpdateCheckPhase.available);
-      expect(networkHits, 1);
+        // 1. 公网明文 http 清单请求直接拦截，不发起网络请求
+        final blockedManifest = await service.checkForUpdates(
+          serverUrl: 'http://voice.example.com:8780',
+        );
+        expect(blockedManifest.phase, UpdateCheckPhase.error);
+        expect(blockedManifest.message, contains('https://'));
+        expect(networkHits, 0);
 
-      final blockedDownload = await service.downloadAndInstallUpdate(
-        serverUrl: 'http://192.168.1.50:8780',
-      );
-      expect(blockedDownload.phase, UpdateCheckPhase.error);
-      expect(blockedDownload.message, contains('https://'));
-      expect(networkHits, 1);
-      expect(bridge.triggeredRequest, isNull);
-    });
+        // 2. 局域网 192.168.x.x 允许 http 检查更新，但清单若指向公网明文 http 下载地址，下载仍被拦截
+        final lanManifest = await service.checkForUpdates(
+          serverUrl: 'http://192.168.1.50:8780',
+        );
+        expect(lanManifest.phase, UpdateCheckPhase.available);
+        expect(networkHits, 1);
+
+        final blockedDownload = await service.downloadAndInstallUpdate(
+          serverUrl: 'http://192.168.1.50:8780',
+        );
+        expect(blockedDownload.phase, UpdateCheckPhase.error);
+        expect(blockedDownload.message, contains('https://'));
+        expect(networkHits, 1);
+        expect(bridge.triggeredRequest, isNull);
+      },
+    );
   });
 }

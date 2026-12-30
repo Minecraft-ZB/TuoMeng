@@ -5,6 +5,7 @@ import 'package:uuid/uuid.dart';
 
 import '../platform/platform_bridge.dart';
 import 'api_client.dart';
+import 'channel_sounds.dart';
 import 'livekit_adapter.dart';
 import 'mic_policy.dart';
 import 'models.dart';
@@ -23,17 +24,20 @@ class VoiceRoomController extends ChangeNotifier {
     required ProfileStore profileStore,
     required TuoMengApiClient apiClient,
     required LiveKitAdapter liveKitAdapter,
+    ChannelSounds? channelSounds,
     Uuid? uuid,
   })  : _bridge = platformBridge,
         _profileStore = profileStore,
         _api = apiClient,
         _liveKit = liveKitAdapter,
+        _channelSounds = channelSounds ?? ChannelSounds(),
         _uuid = uuid ?? const Uuid();
 
   final PlatformBridge _bridge;
   final ProfileStore _profileStore;
   final TuoMengApiClient _api;
   final LiveKitAdapter _liveKit;
+  final ChannelSounds _channelSounds;
   final Uuid _uuid;
 
   final VoiceAudioPolicy _policy = VoiceAudioPolicy();
@@ -104,6 +108,9 @@ class VoiceRoomController extends ChangeNotifier {
 
   bool get isManualMuted => _policy.manualMuted;
   bool get isDeafened => _policy.deafened;
+  bool get channelSoundsEnabled => _settings.channelSoundsEnabled;
+  bool get _canPlayChannelSounds =>
+      !_disposed && channelSoundsEnabled && !_policy.shouldSilenceRemoteAudio;
   bool get isHostMuted => _policy.hostMuted;
   bool get isInterruptedBySystem => _policy.interruptedBySystem;
   VoiceInputMode get inputMode => _policy.inputMode;
@@ -262,6 +269,11 @@ class VoiceRoomController extends ChangeNotifier {
         _liveKitRemotes
           ..clear()
           ..addEntries(list.map((p) => MapEntry(p.identity, p)));
+        if (_session != null && !_reconnectingSession &&
+            _connectionPhase == RoomConnectionPhase.connected) {
+          _channelSounds.roster(_liveKitRemotes.keys,
+              audible: _canPlayChannelSounds);
+        }
         _safeNotify();
       }),
     );
@@ -284,6 +296,7 @@ class VoiceRoomController extends ChangeNotifier {
         final wasReconnecting =
             _connectionPhase == RoomConnectionPhase.reconnecting;
         _connectionPhase = phase;
+        if (phase != RoomConnectionPhase.connected) _channelSounds.suspend();
         if (wasReconnecting && phase == RoomConnectionPhase.connected) {
           unawaited(_handleLiveKitReconnected());
         }
@@ -543,6 +556,11 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> _enterRoomWithSession(RoomSessionData session) async {
     try {
       await _connectSession(session);
+      if (!_disposed && _session?.participantId == session.participantId &&
+          _connectionPhase == RoomConnectionPhase.connected) {
+        _channelSounds.entered(_liveKitRemotes.keys,
+            audible: _canPlayChannelSounds);
+      }
     } catch (_) {
       // Do not strand the UI or the server member if the media handshake failed.
       _session ??= session;
@@ -601,6 +619,8 @@ class VoiceRoomController extends ChangeNotifier {
   /// 主动离开房间并释放媒体连接与后台通话保活。
   Future<void> leaveRoom({String? notice}) async {
     final current = _session;
+    final audible = _canPlayChannelSounds;
+    _channelSounds.suspend();
     _cancelTimers();
     _session = null;
     _spaceCall = false;
@@ -623,6 +643,9 @@ class VoiceRoomController extends ChangeNotifier {
 
     await _liveKit.disconnect();
     await _bridge.stopCallBackgroundSession();
+    if (current != null && _session == null) {
+      _channelSounds.left(audible: audible && _canPlayChannelSounds);
+    }
     await _syncDesktopTray();
 
     if (current != null && _settings.serverUrl.isNotEmpty) {
@@ -666,6 +689,7 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> toggleDeafen() async {
     _pttReleaseTimer?.cancel();
     _policy.toggleDeafened();
+    if (_policy.deafened) _channelSounds.silence();
     await _applyMicPolicyToLiveKit();
     await _applyRemoteVolumesToLiveKit();
     await _syncBackgroundAndTray();
@@ -768,6 +792,13 @@ class VoiceRoomController extends ChangeNotifier {
       }
       _safeNotify();
     }
+  }
+
+  Future<void> setChannelSoundsEnabled(bool enabled) async {
+    _settings = _settings.copyWith(channelSoundsEnabled: enabled);
+    if (!enabled) _channelSounds.silence();
+    _safeNotify();
+    await _profileStore.save(_settings);
   }
 
   /// 更新“自动检查更新 / 空闲自动更新”偏好。
@@ -1045,6 +1076,7 @@ class VoiceRoomController extends ChangeNotifier {
       case CallLifecycleEventType.phoneCallStarted:
         _pttReleaseTimer?.cancel();
         _policy.onSystemInterruptionBegan();
+        _channelSounds.silence();
         if (isInRoom) {
           await _applyMicPolicyToLiveKit();
           await _applyRemoteVolumesToLiveKit();
@@ -1165,6 +1197,7 @@ class VoiceRoomController extends ChangeNotifier {
     }
 
     _reconnectingSession = true;
+    _channelSounds.suspend();
     _connectionPhase = RoomConnectionPhase.reconnecting;
     _statusMessage = '网络波动，正在续期凭证并尝试自动重连...';
     await _syncBackgroundAndTray();
@@ -1226,6 +1259,7 @@ class VoiceRoomController extends ChangeNotifier {
           await _broadcastLocalState();
           _scheduleSessionRenewal(_session!);
           _connectionPhase = RoomConnectionPhase.connected;
+          _channelSounds.roster(_liveKitRemotes.keys, audible: false);
           _statusMessage = '网络已恢复并重新接入语音房';
           await _syncBackgroundAndTray();
           unawaited(refreshRoomState());
@@ -1463,6 +1497,7 @@ class VoiceRoomController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _channelSounds.dispose();
     _cancelTimers();
     for (final sub in _subscriptions) {
       unawaited(sub.cancel());

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import 'app.dart';
@@ -26,13 +28,14 @@ void main(List<String> args) {
   );
   final updateService = TuoMengUpdateService(
     bridge: bridge,
-    isInActiveCall: () => roomController.isInActiveCall,
+    isInActiveCall: () =>
+        roomController.isBusy ||
+        roomController.isInRoom ||
+        roomController.isInActiveCall,
+    onExitForUpdate: () => exit(0),
   );
 
   runApp(
-    TuoMengApp(
-      roomController: roomController,
-      updateService: updateService,
-    ),
+    TuoMengApp(roomController: roomController, updateService: updateService),
   );
 }

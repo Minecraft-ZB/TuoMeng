@@ -5,6 +5,7 @@ import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/update_service.dart';
 import '../../platform/platform_bridge.dart';
+import '../dream_ui.dart';
 import '../settings/settings_page.dart';
 
 /// 托梦实时语音房间主界面（成员列表、说话高亮、单人音量、网络指标、房主管控、临时聊天与底部语控栏）。
@@ -38,9 +39,9 @@ class _RoomPageState extends State<RoomPage> {
     if (!mounted) {
       return;
     }
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('已复制$label：$value')),
-    );
+    ScaffoldMessenger.of(
+      context,
+    ).showSnackBar(SnackBar(content: Text('已复制$label')));
   }
 
   Future<void> _sendChat() async {
@@ -49,12 +50,12 @@ class _RoomPageState extends State<RoomPage> {
       return;
     }
     final sent = await widget.controller.sendChatMessage(text);
-    if (sent) {
+    if (sent && mounted) {
       _chatInputController.clear();
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (_chatScrollController.hasClients) {
           _chatScrollController.animateTo(
-            _chatScrollController.position.maxScrollExtent,
+            _chatScrollController.position.minScrollExtent,
             duration: const Duration(milliseconds: 180),
             curve: Curves.easeOut,
           );
@@ -75,217 +76,294 @@ class _RoomPageState extends State<RoomPage> {
 
   Color _phaseColor(RoomConnectionPhase phase) {
     return switch (phase) {
-      RoomConnectionPhase.connected => const Color(0xFF34D399),
+      RoomConnectionPhase.connected => dreamMint,
       RoomConnectionPhase.reconnecting ||
-      RoomConnectionPhase.connecting =>
-        const Color(0xFFFBBF24),
+      RoomConnectionPhase.connecting => const Color(0xFFFBBF24),
       _ => const Color(0xFFF87171),
     };
   }
 
-  @override
-  Widget build(BuildContext context) {
-    return AnimatedBuilder(
-      animation: Listenable.merge(
-        <Listenable>[widget.controller, widget.updateService],
+  void _openSettings() {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => SettingsPage(
+          controller: widget.controller,
+          updateService: widget.updateService,
+        ),
       ),
-      builder: (context, _) {
-        final ctrl = widget.controller;
-        final session = ctrl.session;
-        if (session == null) {
-          return const SizedBox.shrink();
-        }
-        final metrics = ctrl.networkMetrics;
-        final rttText =
-            metrics.rttMs != null ? '${metrics.rttMs!.round()} ms' : '--';
-        final lossText = metrics.packetLossPercent != null
-            ? '${metrics.packetLossPercent!.toStringAsFixed(1)}%'
-            : '--';
+    );
+  }
 
-        return Scaffold(
-          appBar: AppBar(
-            titleSpacing: 12,
-            title: Column(
+  Widget _header(VoiceRoomController ctrl, double width, bool short) {
+    final session = ctrl.session!;
+    final metrics = ctrl.networkMetrics;
+    final rtt = metrics.rttMs == null ? '--' : '${metrics.rttMs!.round()} ms';
+    final loss = metrics.packetLossPercent == null
+        ? '--'
+        : '${metrics.packetLossPercent!.toStringAsFixed(1)}%';
+    final color = _phaseColor(ctrl.connectionPhase);
+    final compact = width < 620;
+    final invite = ctrl.spaceInviteCode;
+    final code = ctrl.isInviteActive ? session.inviteCode : null;
+    final link = ctrl.isInviteActive ? session.inviteLink : null;
+    final network = '网络延迟 $rtt · 丢包 $loss（仅网络指标，非嘴到耳总延迟）';
+    final phase = _phaseLabel(ctrl.connectionPhase);
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 12 : 24,
+        vertical: short ? 2 : 14,
+      ),
+      child: Row(
+        children: [
+          if (!compact) ...[
+            Container(
+              width: 44,
+              height: 44,
+              alignment: Alignment.center,
+              decoration: BoxDecoration(
+                color: dreamMint.withValues(alpha: .09),
+                borderRadius: BorderRadius.circular(14),
+              ),
+              child: const SoundGlyph(size: 23),
+            ),
+            const SizedBox(width: 14),
+          ],
+          Expanded(
+            child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
-              children: <Widget>[
+              children: [
                 Row(
-                  children: <Widget>[
+                  children: [
+                    if (ctrl.isRoomLocked)
+                      const Padding(
+                        padding: EdgeInsets.only(right: 4),
+                        child: Icon(
+                          Icons.lock_rounded,
+                          size: 16,
+                          color: dreamLilac,
+                        ),
+                      ),
                     Flexible(
                       child: Text(
                         session.roomName,
+                        maxLines: 1,
                         overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 8,
-                        vertical: 2,
-                      ),
-                      decoration: BoxDecoration(
-                        color: _phaseColor(ctrl.connectionPhase)
-                            .withValues(alpha: 0.16),
-                        borderRadius: BorderRadius.circular(999),
-                      ),
-                      child: Text(
-                        _phaseLabel(ctrl.connectionPhase),
                         style: TextStyle(
-                          fontSize: 11,
-                          color: _phaseColor(ctrl.connectionPhase),
-                          fontWeight: FontWeight.w600,
+                          color: moonlight,
+                          fontWeight: FontWeight.w700,
+                          fontSize: compact ? 17 : 20,
                         ),
                       ),
                     ),
-                    if (ctrl.isRoomLocked) ...<Widget>[
+                    const SizedBox(width: 9),
+                    Tooltip(
+                      message: phase,
+                      child: Icon(Icons.circle, size: 7, color: color),
+                    ),
+                    if (!compact) ...[
                       const SizedBox(width: 6),
-                      const Icon(
-                        Icons.lock,
-                        size: 16,
-                        color: Color(0xFFFBBF24),
-                      ),
+                      Text(phase, style: TextStyle(fontSize: 12, color: color)),
                     ],
                   ],
                 ),
-                const SizedBox(height: 2),
-                Tooltip(
-                  message:
-                      '此数值来自 WebRTC 传输统计，仅反映网络链路延迟与丢包，不等同实际“嘴到耳”总延迟。',
-                  child: Text(
-                    '网络延迟 RTT $rttText · 丢包 $lossText（仅网络指标，非嘴到耳总延迟）',
-                    style: const TextStyle(
-                      fontSize: 11,
-                      color: Color(0xFF94A3B8),
+                if (!short) ...[
+                  const SizedBox(height: 3),
+                  Tooltip(
+                    message: network,
+                    child: Text(
+                      compact ? '$phase · $rtt · 丢包 $loss' : network,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: starlight, fontSize: 12),
                     ),
                   ),
-                ),
+                ],
               ],
             ),
-            actions: <Widget>[
-              if (ctrl.spaceInviteCode != null)
-                IconButton(
-                  tooltip: '复制服务器邀请码',
-                  onPressed: () => _copyText('服务器邀请码', ctrl.spaceInviteCode!),
-                  icon: const Icon(Icons.person_add_alt_1_rounded),
-                ),
-              if (session.inviteCode != null && ctrl.isInviteActive)
-                IconButton(
-                  tooltip: '复制邀请码 (${session.inviteCode})',
-                  onPressed: () => _copyText('邀请码', session.inviteCode!),
-                  icon: const Icon(Icons.key),
-                ),
-              if (session.inviteLink != null && ctrl.isInviteActive)
-                IconButton(
-                  tooltip: '复制邀请链接',
-                  onPressed: () => _copyText('邀请链接', session.inviteLink!),
-                  icon: const Icon(Icons.share),
-                ),
-              IconButton(
-                tooltip: '语音与设备设置',
-                onPressed: () {
-                  Navigator.of(context).push(
-                    MaterialPageRoute<void>(
-                      builder: (_) => SettingsPage(
-                        controller: ctrl,
-                        updateService: widget.updateService,
-                      ),
-                    ),
-                  );
-                },
-                icon: const Icon(Icons.settings_outlined),
-              ),
-              Padding(
-                padding: const EdgeInsets.only(right: 8),
-                child: FilledButton.tonalIcon(
-                  key: const Key('leave_room_button'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor:
-                        const Color(0xFFEF4444).withValues(alpha: 0.2),
-                    foregroundColor: const Color(0xFFFCA5A5),
-                  ),
-                  onPressed: () => ctrl.leaveRoom(notice: '已离开语音房'),
-                  icon: const Icon(Icons.call_end, size: 18),
-                  label: const Text('离房'),
-                ),
-              ),
-            ],
           ),
-          body: Column(
-            children: <Widget>[
-              if (ctrl.errorMessage != null || ctrl.statusMessage != null)
-                MaterialBanner(
-                  backgroundColor: ctrl.errorMessage != null
-                      ? const Color(0xFFEF4444).withValues(alpha: 0.14)
-                      : const Color(0xFF0EA5E9).withValues(alpha: 0.14),
-                  content: Text(ctrl.errorMessage ?? ctrl.statusMessage ?? ''),
-                  actions: <Widget>[
-                    TextButton(
-                      onPressed: ctrl.clearMessages,
-                      child: const Text('知道了'),
-                    ),
+          if (invite != null && (!compact || width > 370))
+            IconButton(
+              tooltip: '复制服务器邀请码',
+              onPressed: () => _copyText('服务器邀请码', invite),
+              icon: const Icon(Icons.person_add_alt_1_rounded, size: 21),
+            ),
+          if (ctrl.isHost ||
+              code != null ||
+              link != null ||
+              (invite != null && width <= 370))
+            PopupMenuButton<String>(
+              tooltip: ctrl.isHost ? '房主管控' : '房间邀请',
+              icon: Icon(
+                ctrl.isHost
+                    ? Icons.admin_panel_settings_outlined
+                    : Icons.link_rounded,
+              ),
+              onSelected: (action) async {
+                switch (action) {
+                  case 'lock':
+                    await ctrl.toggleRoomLock();
+                  case 'rotate':
+                    await ctrl.rotateInviteCode();
+                  case 'revoke':
+                    await ctrl.revokeInviteCode();
+                  case 'space':
+                    await _copyText('服务器邀请码', invite!);
+                  case 'code':
+                    await _copyText('邀请码', code!);
+                  case 'link':
+                    await _copyText('邀请链接', link!);
+                }
+              },
+              itemBuilder: (_) => [
+                if (invite != null && width <= 370)
+                  const PopupMenuItem(value: 'space', child: Text('复制服务器邀请码')),
+                if (code != null)
+                  PopupMenuItem(value: 'code', child: Text('复制邀请码 $code')),
+                if (link != null)
+                  const PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
+                if (ctrl.isHost) ...[
+                  PopupMenuItem(
+                    value: 'lock',
+                    child: Text(ctrl.isRoomLocked ? '解锁房间' : '锁定房间'),
+                  ),
+                  if (!ctrl.isSpaceCall) ...[
+                    if (!ctrl.isInviteActive)
+                      const PopupMenuItem(enabled: false, child: Text('邀请已撤销')),
+                    const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
+                    if (ctrl.isInviteActive)
+                      const PopupMenuItem(value: 'revoke', child: Text('撤销邀请')),
                   ],
-                ),
-              if (ctrl.isHost) _HostToolbar(controller: ctrl, onCopy: _copyText),
-              Expanded(
-                child: LayoutBuilder(
-                  builder: (context, constraints) {
-                    if (constraints.maxWidth >= 820) {
-                      return Row(
-                        children: <Widget>[
-                          Expanded(
-                            flex: 3,
-                            child: _MembersPane(controller: ctrl),
-                          ),
-                          const VerticalDivider(width: 1),
-                          Expanded(
-                            flex: 2,
-                            child: _ChatPane(
-                              controller: ctrl,
-                              inputController: _chatInputController,
-                              scrollController: _chatScrollController,
-                              onSend: _sendChat,
-                            ),
-                          ),
-                        ],
-                      );
-                    }
-                    return DefaultTabController(
-                      length: 2,
-                      child: Column(
-                        children: <Widget>[
-                          TabBar(
-                            tabs: <Widget>[
-                              Tab(text: '房间成员 (${ctrl.members.length})'),
-                              Tab(
-                                text:
-                                    '临时聊天 (${ctrl.chatMessages.length})',
+                ],
+              ],
+            ),
+          IconButton(
+            tooltip: '语音与设备设置',
+            onPressed: _openSettings,
+            icon: const Icon(Icons.settings_outlined, size: 21),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final ctrl = widget.controller;
+    return AnimatedBuilder(
+      animation: ctrl,
+      builder: (context, _) {
+        if (ctrl.session == null) return const SizedBox.shrink();
+        final notice = ctrl.errorMessage ?? ctrl.statusMessage;
+        return Scaffold(
+          backgroundColor: nightBase,
+          body: SafeArea(
+            child: LayoutBuilder(
+              builder: (_, box) {
+                final short = box.maxHeight < 365;
+                final wide = box.maxWidth >= 740;
+                final members = _MembersPane(controller: ctrl);
+                final chat = _ChatPane(
+                  controller: ctrl,
+                  inputController: _chatInputController,
+                  scrollController: _chatScrollController,
+                  onSend: _sendChat,
+                );
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    if (box.maxHeight >= 175)
+                      _header(ctrl, box.maxWidth, short)
+                    else
+                      const SizedBox.shrink(),
+                    const Divider(height: 1, color: nightLine),
+                    if (notice != null && !short)
+                      Container(
+                        color: ctrl.errorMessage != null
+                            ? const Color(0xFF362031)
+                            : const Color(0xFF142B3F),
+                        padding: const EdgeInsets.only(left: 16, right: 6),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Text(
+                                notice,
+                                style: const TextStyle(fontSize: 13),
+                                maxLines: 2,
+                                overflow: TextOverflow.ellipsis,
                               ),
-                            ],
-                          ),
-                          Expanded(
-                            child: TabBarView(
-                              children: <Widget>[
-                                _MembersPane(controller: ctrl),
-                                _ChatPane(
-                                  controller: ctrl,
-                                  inputController: _chatInputController,
-                                  scrollController: _chatScrollController,
-                                  onSend: _sendChat,
+                            ),
+                            IconButton(
+                              tooltip: '知道了',
+                              icon: const Icon(Icons.close_rounded, size: 17),
+                              onPressed: ctrl.clearMessages,
+                            ),
+                          ],
+                        ),
+                      ),
+                    Expanded(
+                      key: const ValueKey('voice_room_panels'),
+                      child: wide
+                          ? Row(
+                              children: [
+                                Expanded(child: members),
+                                const VerticalDivider(
+                                  width: 1,
+                                  color: nightLine,
+                                ),
+                                SizedBox(
+                                  width: (box.maxWidth * .34).clamp(
+                                    288.0,
+                                    438.0,
+                                  ),
+                                  child: ColoredBox(
+                                    color: const Color(0xFF10192B),
+                                    child: chat,
+                                  ),
                                 ),
                               ],
+                            )
+                          : DefaultTabController(
+                              length: 2,
+                              child: Column(
+                                children: [
+                                  TabBar(
+                                    labelColor: dreamMint,
+                                    unselectedLabelColor: starlight,
+                                    dividerColor: nightLine,
+                                    indicatorColor: dreamMint,
+                                    labelPadding: const EdgeInsets.symmetric(
+                                      horizontal: 2,
+                                    ),
+                                    tabs: [
+                                      Tab(
+                                        height: short ? 34 : 46,
+                                        text: '房间成员 (${ctrl.members.length})',
+                                      ),
+                                      Tab(
+                                        height: short ? 34 : 46,
+                                        text:
+                                            '临时聊天 (${ctrl.chatMessages.length})',
+                                      ),
+                                    ],
+                                  ),
+                                  Expanded(
+                                    child: TabBarView(
+                                      children: [members, chat],
+                                    ),
+                                  ),
+                                ],
+                              ),
                             ),
-                          ),
-                        ],
+                    ),
+                    if (box.maxHeight >= 235)
+                      _VoiceControlDock(
+                        controller: ctrl,
+                        showHold: box.maxHeight >= 290,
                       ),
-                    );
-                  },
-                ),
-              ),
-              _VoiceControlDock(controller: ctrl),
-            ],
+                  ],
+                );
+              },
+            ),
           ),
         );
       },
@@ -293,116 +371,66 @@ class _RoomPageState extends State<RoomPage> {
   }
 }
 
-class _HostToolbar extends StatelessWidget {
-  const _HostToolbar({
-    required this.controller,
-    required this.onCopy,
-  });
-
-  final VoiceRoomController controller;
-  final Future<void> Function(String label, String value) onCopy;
-
-  @override
-  Widget build(BuildContext context) {
-    final session = controller.session!;
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-      decoration: BoxDecoration(
-        color: Colors.white.withValues(alpha: 0.03),
-        border: Border(
-          bottom: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
-        ),
-      ),
-      child: Wrap(
-        spacing: 8,
-        runSpacing: 6,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        children: <Widget>[
-          const Chip(
-            avatar: Icon(Icons.shield_outlined, size: 15),
-            label: Text('房主管控', style: TextStyle(fontSize: 12)),
-            visualDensity: VisualDensity.compact,
-          ),
-          if (session.inviteCode != null && controller.isInviteActive)
-            ActionChip(
-              avatar: const Icon(Icons.copy, size: 15),
-              label: Text(
-                '邀请码 ${session.inviteCode}',
-                style: const TextStyle(fontSize: 12),
-              ),
-              onPressed: () => onCopy('邀请码', session.inviteCode!),
-            )
-          else if (!controller.isSpaceCall)
-            const Text(
-              '邀请已撤销（点击换码可重新开放）',
-              style: TextStyle(fontSize: 12, color: Color(0xFFFBBF24)),
-            ),
-          if (session.inviteLink != null && controller.isInviteActive)
-            OutlinedButton.icon(
-              onPressed: () => onCopy('邀请链接', session.inviteLink!),
-              icon: const Icon(Icons.link, size: 15),
-              label: const Text('复制邀请链接'),
-            ),
-          OutlinedButton.icon(
-            onPressed: controller.toggleRoomLock,
-            icon: Icon(
-              controller.isRoomLocked ? Icons.lock_open : Icons.lock_outline,
-              size: 15,
-            ),
-            label: Text(controller.isRoomLocked ? '解锁房间' : '锁定房间'),
-          ),
-          if (!controller.isSpaceCall)
-            OutlinedButton.icon(
-              onPressed: controller.rotateInviteCode,
-              icon: const Icon(Icons.autorenew, size: 15),
-              label: const Text('更换邀请码'),
-            ),
-          if (controller.isInviteActive)
-            OutlinedButton.icon(
-              onPressed: controller.revokeInviteCode,
-              icon: const Icon(Icons.block, size: 15),
-              label: const Text('撤销邀请'),
-            ),
-        ],
-      ),
-    );
-  }
-}
-
 class _MembersPane extends StatelessWidget {
   const _MembersPane({required this.controller});
-
   final VoiceRoomController controller;
 
   @override
   Widget build(BuildContext context) {
     final members = controller.members;
-    return ListView.separated(
-      padding: const EdgeInsets.all(14),
-      itemCount: members.length + 1,
-      separatorBuilder: (_, _) => const SizedBox(height: 10),
-      itemBuilder: (context, index) {
-        if (index == members.length) {
-          return const Padding(
-            padding: EdgeInsets.only(top: 4),
-            child: Text(
-              '注：单人独立音量调节受 flutter_webrtc 原生接口跨端限制，当前稳定支持 0%～100% 范围（不支持跨端超 100% 增益）。',
-              style: TextStyle(fontSize: 11, color: Color(0xFF64748B)),
+    return LayoutBuilder(
+      builder: (_, box) {
+        final padding = box.maxWidth >= 500 ? 22.0 : 14.0;
+        final available = box.maxWidth - 2 * padding;
+        final columns = ((available + 14) / 246).floor().clamp(1, 4);
+        final width = (available - 14 * (columns - 1)) / columns;
+        return ListView(
+          padding: EdgeInsets.all(padding),
+          children: [
+            if (MediaQuery.sizeOf(context).width >= 740) ...[
+              Row(
+                children: [
+                  const Text(
+                    '房间成员',
+                    style: TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                      color: moonlight,
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Text(
+                    '${members.length}',
+                    style: const TextStyle(color: starlight),
+                  ),
+                ],
+              ),
+              const SizedBox(height: 15),
+            ],
+            Wrap(
+              spacing: 14,
+              runSpacing: 14,
+              children: [
+                for (final member in members)
+                  SizedBox(
+                    key: ValueKey(member.participantId),
+                    width: width,
+                    child: _MemberCard(
+                      member: member,
+                      grid: columns > 1,
+                      canModerate: controller.isHost && !member.isLocal,
+                      onVolumeChanged: (v) =>
+                          controller.setMemberVolume(member.participantId, v),
+                      onToggleHostMute: () => controller.setMemberHostMuted(
+                        member.participantId,
+                        !member.isHostMuted,
+                      ),
+                      onKick: () => controller.kickMember(member.participantId),
+                    ),
+                  ),
+              ],
             ),
-          );
-        }
-        final member = members[index];
-        return _MemberCard(
-          member: member,
-          canModerate: controller.isHost && !member.isLocal,
-          onVolumeChanged: (v) =>
-              controller.setMemberVolume(member.participantId, v),
-          onToggleHostMute: () => controller.setMemberHostMuted(
-            member.participantId,
-            !member.isHostMuted,
-          ),
-          onKick: () => controller.kickMember(member.participantId),
+          ],
         );
       },
     );
@@ -412,6 +440,7 @@ class _MembersPane extends StatelessWidget {
 class _MemberCard extends StatelessWidget {
   const _MemberCard({
     required this.member,
+    required this.grid,
     required this.canModerate,
     required this.onVolumeChanged,
     required this.onToggleHostMute,
@@ -419,6 +448,7 @@ class _MemberCard extends StatelessWidget {
   });
 
   final RoomMemberView member;
+  final bool grid;
   final bool canModerate;
   final ValueChanged<double> onVolumeChanged;
   final VoidCallback onToggleHostMute;
@@ -426,211 +456,237 @@ class _MemberCard extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final speakingColor =
-        member.isSpeaking ? const Color(0xFF10B981) : Colors.transparent;
-    return AnimatedContainer(
-      duration: const Duration(milliseconds: 160),
-      decoration: BoxDecoration(
-        color: const Color(0xFF1E293B),
-        borderRadius: BorderRadius.circular(14),
-        border: Border.all(
-          color: member.isSpeaking
-              ? const Color(0xFF34D399)
-              : Colors.white.withValues(alpha: 0.08),
-          width: member.isSpeaking ? 2 : 1,
+    final speaking = member.isSpeaking;
+    final avatar = DreamAvatar(
+      member.nickname,
+      size: grid ? 62 : 44,
+      speaking: speaking,
+    );
+    final status = member.isHostMuted
+        ? '已被房主禁麦'
+        : member.isDeafened
+        ? '已闭耳'
+        : member.isMuted
+        ? '已静音'
+        : speaking
+        ? '正在说话'
+        : '麦克风就绪';
+    final meta = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: grid
+          ? CrossAxisAlignment.center
+          : CrossAxisAlignment.start,
+      children: [
+        Row(
+          mainAxisAlignment: grid
+              ? MainAxisAlignment.center
+              : MainAxisAlignment.start,
+          children: [
+            Flexible(
+              child: Text(
+                member.nickname,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 16,
+                  color: moonlight,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+            if (member.isHost)
+              const Padding(
+                padding: EdgeInsets.only(left: 6),
+                child: Tooltip(
+                  message: '房主',
+                  child: Icon(
+                    Icons.workspace_premium_rounded,
+                    size: 18,
+                    color: Color(0xFFFFCF8E),
+                  ),
+                ),
+              ),
+            if (member.isLocal)
+              const Padding(
+                padding: EdgeInsets.only(left: 6),
+                child: Text(
+                  '我',
+                  style: TextStyle(fontSize: 12, color: dreamLilac),
+                ),
+              ),
+          ],
         ),
-      ),
-      padding: const EdgeInsets.all(14),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: <Widget>[
-          Row(
-            children: <Widget>[
-              Container(
-                padding: const EdgeInsets.all(2),
-                decoration: BoxDecoration(
-                  shape: BoxShape.circle,
-                  border: Border.all(color: speakingColor, width: 2.5),
-                ),
-                child: CircleAvatar(
-                  radius: 19,
-                  backgroundColor: member.isSpeaking
-                      ? const Color(0xFF065F46)
-                      : const Color(0xFF334155),
-                  child: Text(
-                    member.nickname.isNotEmpty
-                        ? member.nickname.characters.first
-                        : '?',
-                    style: const TextStyle(fontWeight: FontWeight.w700),
-                  ),
-                ),
+        const SizedBox(height: 6),
+        Wrap(
+          spacing: 5,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          alignment: grid ? WrapAlignment.center : WrapAlignment.start,
+          children: [
+            if (speaking)
+              const SoundGlyph(size: 14)
+            else
+              Icon(
+                member.isMuted || member.isHostMuted
+                    ? Icons.mic_off_rounded
+                    : Icons.mic_none_rounded,
+                size: 15,
+                color: starlight,
               ),
-              const SizedBox(width: 12),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: <Widget>[
-                    Wrap(
-                      spacing: 6,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: <Widget>[
-                        Text(
-                          member.nickname,
-                          style: const TextStyle(
-                            fontSize: 15,
-                            fontWeight: FontWeight.w700,
-                          ),
-                        ),
-                        if (member.isHost)
-                          const _MiniTag(
-                            text: '房主',
-                            color: Color(0xFFF59E0B),
-                          ),
-                        if (member.isLocal)
-                          const _MiniTag(
-                            text: '我',
-                            color: Color(0xFF38BDF8),
-                          ),
-                        if (member.isSpeaking)
-                          const _MiniTag(
-                            text: '正在说话',
-                            color: Color(0xFF10B981),
-                          ),
-                      ],
-                    ),
-                    const SizedBox(height: 4),
-                    Wrap(
-                      spacing: 8,
-                      children: <Widget>[
-                        if (member.isHostMuted)
-                          const Text(
-                            '已被房主禁麦',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFFF87171),
-                            ),
-                          )
-                        else if (member.isDeafened)
-                          const Text(
-                            '已闭耳',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFFF87171),
-                            ),
-                          )
-                        else if (member.isMuted)
-                          const Text(
-                            '已静音',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFF94A3B8),
-                            ),
-                          )
-                        else
-                          const Text(
-                            '麦克风就绪',
-                            style: TextStyle(
-                              fontSize: 12,
-                              color: Color(0xFF34D399),
-                            ),
-                          ),
-                        Text(
-                          member.inputMode == VoiceInputMode.ptt
-                              ? '· 按键说话'
-                              : '· 自由麦',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: Color(0xFF94A3B8),
-                          ),
-                        ),
-                      ],
-                    ),
-                  ],
-                ),
+            Text(
+              status,
+              style: TextStyle(
+                fontSize: 12,
+                color: member.isHostMuted
+                    ? dreamCoral
+                    : speaking
+                    ? dreamMint
+                    : starlight,
               ),
-              if (canModerate)
-                PopupMenuButton<String>(
-                  tooltip: '房主操作',
-                  onSelected: (value) {
-                    if (value == 'mute') {
-                      onToggleHostMute();
-                    } else if (value == 'kick') {
-                      onKick();
-                    }
-                  },
-                  itemBuilder: (_) => <PopupMenuEntry<String>>[
-                    PopupMenuItem<String>(
-                      value: 'mute',
-                      child: Text(
-                        member.isHostMuted ? '解除服务端禁麦' : '服务端禁止发言',
-                      ),
-                    ),
-                    const PopupMenuItem<String>(
-                      value: 'kick',
-                      child: Text(
-                        '踢出房间并拉黑本房',
-                        style: TextStyle(color: Color(0xFFF87171)),
-                      ),
-                    ),
-                  ],
+            ),
+            Text(
+              member.inputMode == VoiceInputMode.ptt ? '· 按键说话' : '· 自由麦',
+              style: const TextStyle(fontSize: 12, color: starlight),
+            ),
+          ],
+        ),
+      ],
+    );
+    final moderation = PopupMenuButton<String>(
+      tooltip: '房主操作',
+      icon: const Icon(Icons.more_horiz_rounded, color: starlight, size: 20),
+      onSelected: (action) async {
+        if (action == 'mute') {
+          onToggleHostMute();
+        } else if (action == 'kick') {
+          final ok = await showDialog<bool>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('移出房间？'),
+              content: Text('移出后，${member.nickname} 将无法再次进入这个房间。'),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('取消'),
                 ),
-            ],
-          ),
-          if (!member.isLocal) ...<Widget>[
-            const SizedBox(height: 8),
-            Row(
-              children: <Widget>[
-                const Icon(Icons.volume_up, size: 16, color: Color(0xFF94A3B8)),
-                const SizedBox(width: 6),
-                Expanded(
-                  child: Slider(
-                    value: member.volume,
-                    min: 0.0,
-                    max: 1.0,
-                    divisions: 20,
-                    label: '${(member.volume * 100).round()}%',
-                    onChanged: onVolumeChanged,
-                  ),
-                ),
-                SizedBox(
-                  width: 42,
-                  child: Text(
-                    '${(member.volume * 100).round()}%',
-                    textAlign: TextAlign.right,
-                    style: const TextStyle(fontSize: 12),
-                  ),
+                FilledButton(
+                  onPressed: () => Navigator.pop(ctx, true),
+                  child: const Text('移出'),
                 ),
               ],
             ),
-          ],
-        ],
-      ),
-    );
-  }
-}
-
-class _MiniTag extends StatelessWidget {
-  const _MiniTag({required this.text, required this.color});
-
-  final String text;
-  final Color color;
-
-  @override
-  Widget build(BuildContext context) {
-    return Container(
-      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 1),
-      decoration: BoxDecoration(
-        color: color.withValues(alpha: 0.16),
-        borderRadius: BorderRadius.circular(6),
-      ),
-      child: Text(
-        text,
-        style: TextStyle(
-          fontSize: 11,
-          color: color,
-          fontWeight: FontWeight.w600,
+          );
+          if (ok == true && context.mounted) onKick();
+        }
+      },
+      itemBuilder: (_) => [
+        PopupMenuItem(
+          value: 'mute',
+          child: Text(member.isHostMuted ? '解除服务端禁麦' : '服务端禁止发言'),
         ),
+        const PopupMenuItem(
+          value: 'kick',
+          child: Text('踢出房间并拉黑本房', style: TextStyle(color: dreamCoral)),
+        ),
+      ],
+    );
+    return AnimatedContainer(
+      duration: const Duration(milliseconds: 170),
+      decoration: BoxDecoration(
+        gradient: LinearGradient(
+          begin: Alignment.topLeft,
+          end: Alignment.bottomRight,
+          colors: speaking
+              ? const [Color(0xFF173A40), Color(0xFF122532)]
+              : const [Color(0xFF19263F), Color(0xFF121C2F)],
+        ),
+        borderRadius: BorderRadius.circular(18),
+        border: Border.all(color: speaking ? dreamMint : nightLine, width: 1.2),
+      ),
+      child: Stack(
+        children: [
+          Padding(
+            padding: EdgeInsets.fromLTRB(
+              16,
+              grid ? 26 : 16,
+              16,
+              grid ? 12 : 14,
+            ),
+            child: Column(
+              children: [
+                if (grid) ...[
+                  avatar,
+                  const SizedBox(height: 15),
+                  meta,
+                ] else
+                  Row(
+                    children: [
+                      avatar,
+                      const SizedBox(width: 15),
+                      Expanded(child: meta),
+                      if (canModerate) moderation,
+                    ],
+                  ),
+                if (!member.isLocal) ...[
+                  const SizedBox(height: 6),
+                  SizedBox(
+                    height: 42,
+                    child: Row(
+                      children: [
+                        const Icon(
+                          Icons.volume_up_outlined,
+                          size: 18,
+                          color: starlight,
+                        ),
+                        Expanded(
+                          child: SliderTheme(
+                            data: SliderTheme.of(context).copyWith(
+                              trackHeight: 3,
+                              activeTrackColor: speaking
+                                  ? dreamMint
+                                  : dreamLilac,
+                              inactiveTrackColor: nightLine,
+                              thumbColor: moonlight,
+                              thumbShape: const RoundSliderThumbShape(
+                                enabledThumbRadius: 6,
+                              ),
+                              overlayShape: const RoundSliderOverlayShape(
+                                overlayRadius: 17,
+                              ),
+                            ),
+                            child: Slider(
+                              value: member.volume,
+                              divisions: 20,
+                              label: '${(member.volume * 100).round()}%',
+                              onChanged: onVolumeChanged,
+                            ),
+                          ),
+                        ),
+                        Text(
+                          '${(member.volume * 100).round()}%',
+                          style: const TextStyle(
+                            fontSize: 12,
+                            color: starlight,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ] else if (grid)
+                  SizedBox(
+                    height: 48,
+                    child: Center(
+                      child: SoundGlyph(
+                        size: 21,
+                        color: member.isMuted ? starlight : dreamMint,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+          ),
+          if (grid && canModerate)
+            Positioned(top: 0, right: 0, child: moderation),
+        ],
       ),
     );
   }
@@ -652,240 +708,407 @@ class _ChatPane extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final messages = controller.chatMessages;
-    return Column(
-      children: <Widget>[
-        Container(
-          width: double.infinity,
-          padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-          color: Colors.white.withValues(alpha: 0.02),
-          child: const Text(
-            '临时房间文字（仅内存保留最近 100 条，服务端与本地均不落盘）',
-            style: TextStyle(fontSize: 11, color: Color(0xFF94A3B8)),
-          ),
-        ),
-        Expanded(
-          child: messages.isEmpty
-              ? const Center(
-                  child: Text(
-                    '发条文字给队友报点或发房间号吧',
-                    style: TextStyle(color: Color(0xFF64748B)),
-                  ),
-                )
-              : ListView.builder(
-                  controller: scrollController,
-                  padding: const EdgeInsets.all(12),
-                  itemCount: messages.length,
-                  itemBuilder: (context, index) {
-                    final msg = messages[index];
-                    return Align(
-                      alignment: msg.isLocal
-                          ? Alignment.centerRight
-                          : Alignment.centerLeft,
-                      child: Container(
-                        margin: const EdgeInsets.only(bottom: 8),
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 8,
-                        ),
-                        constraints: const BoxConstraints(maxWidth: 320),
-                        decoration: BoxDecoration(
-                          color: msg.isLocal
-                              ? const Color(0xFF065F46)
-                              : const Color(0xFF1E293B),
-                          borderRadius: BorderRadius.circular(10),
-                        ),
-                        child: Column(
-                          crossAxisAlignment: CrossAxisAlignment.start,
-                          children: <Widget>[
-                            Text(
-                              msg.senderName,
-                              style: const TextStyle(
-                                fontSize: 11,
-                                color: Color(0xFF94A3B8),
-                              ),
-                            ),
-                            const SizedBox(height: 2),
-                            Text(msg.text),
-                          ],
+    return LayoutBuilder(
+      builder: (_, box) {
+        final full = box.maxHeight > 248;
+        final desktop = MediaQuery.sizeOf(context).width >= 740;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (full)
+              Padding(
+                padding: EdgeInsets.fromLTRB(18, desktop ? 21 : 10, 16, 12),
+                child: Wrap(
+                  spacing: 8,
+                  runSpacing: 4,
+                  crossAxisAlignment: WrapCrossAlignment.center,
+                  children: [
+                    if (desktop)
+                      const Text(
+                        '临时聊天',
+                        style: TextStyle(
+                          color: moonlight,
+                          fontSize: 16,
+                          fontWeight: FontWeight.w700,
                         ),
                       ),
-                    );
-                  },
+                    const Tooltip(
+                      message: '最近 100 条消息只保存在内存中，离房后清空。',
+                      child: Text(
+                        '仅保留最近 100 条，离房清空',
+                        style: TextStyle(color: starlight, fontSize: 12),
+                      ),
+                    ),
+                  ],
                 ),
-        ),
-        Padding(
-          padding: const EdgeInsets.all(10),
-          child: Row(
-            children: <Widget>[
-              Expanded(
-                child: TextField(
-                  key: const Key('chat_input_field'),
-                  controller: inputController,
-                  maxLength: ChatMessage.maxLength,
-                  decoration: const InputDecoration(
-                    hintText: '输入临时文字消息（≤500字）',
-                    counterText: '',
-                    isDense: true,
+              ),
+            Expanded(
+              child: messages.isEmpty
+                  ? (full
+                        ? const Center(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                Icon(
+                                  Icons.forum_outlined,
+                                  size: 34,
+                                  color: dreamLilac,
+                                ),
+                                SizedBox(height: 12),
+                                Text(
+                                  '发条消息给队友吧',
+                                  style: TextStyle(color: starlight),
+                                ),
+                              ],
+                            ),
+                          )
+                        : const SizedBox.shrink())
+                  : ListView.builder(
+                      reverse: true,
+                      controller: scrollController,
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 16,
+                        vertical: 12,
+                      ),
+                      itemCount: messages.length,
+                      itemBuilder: (context, index) {
+                        final msg = messages[messages.length - 1 - index];
+                        final time = TimeOfDay.fromDateTime(
+                          msg.sentAt,
+                        ).format(context);
+                        return Padding(
+                          padding: const EdgeInsets.only(bottom: 14),
+                          child: Column(
+                            crossAxisAlignment: msg.isLocal
+                                ? CrossAxisAlignment.end
+                                : CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                '${msg.senderName}   $time',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  fontSize: 11,
+                                  color: starlight,
+                                ),
+                              ),
+                              const SizedBox(height: 5),
+                              Container(
+                                constraints: BoxConstraints(
+                                  maxWidth: box.maxWidth * .78,
+                                ),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 13,
+                                  vertical: 10,
+                                ),
+                                decoration: BoxDecoration(
+                                  color: msg.isLocal
+                                      ? const Color(0xFF184340)
+                                      : const Color(0xFF23304A),
+                                  borderRadius: BorderRadius.circular(14)
+                                      .copyWith(
+                                        topLeft: Radius.circular(
+                                          msg.isLocal ? 14 : 3,
+                                        ),
+                                        topRight: Radius.circular(
+                                          msg.isLocal ? 3 : 14,
+                                        ),
+                                      ),
+                                ),
+                                child: Text(
+                                  msg.text,
+                                  style: const TextStyle(
+                                    color: moonlight,
+                                    height: 1.5,
+                                  ),
+                                ),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+            ),
+            Padding(
+              padding: EdgeInsets.fromLTRB(
+                13,
+                full ? 10 : 0,
+                13,
+                full ? 15 : 4,
+              ),
+              child: TextField(
+                key: const Key('chat_input_field'),
+                controller: inputController,
+                maxLength: ChatMessage.maxLength,
+                textInputAction: TextInputAction.send,
+                decoration: InputDecoration(
+                  hintText: '发消息给队友',
+                  counterText: '',
+                  isDense: true,
+                  suffixIcon: IconButton(
+                    key: const Key('chat_send_button'),
+                    tooltip: '发送',
+                    onPressed: onSend,
+                    icon: const Icon(
+                      Icons.send_rounded,
+                      size: 20,
+                      color: dreamMint,
+                    ),
                   ),
-                  onSubmitted: (_) => onSend(),
                 ),
+                onSubmitted: (_) => onSend(),
               ),
-              const SizedBox(width: 8),
-              IconButton.filled(
-                key: const Key('chat_send_button'),
-                onPressed: onSend,
-                icon: const Icon(Icons.send, size: 18),
-              ),
-            ],
-          ),
-        ),
-      ],
+            ),
+          ],
+        );
+      },
     );
   }
 }
 
 class _VoiceControlDock extends StatelessWidget {
-  const _VoiceControlDock({required this.controller});
-
+  const _VoiceControlDock({required this.controller, required this.showHold});
   final VoiceRoomController controller;
+  final bool showHold;
 
   @override
   Widget build(BuildContext context) {
-    final isMuted = controller.isManualMuted || controller.isHostMuted;
-    final isDeafened = controller.isDeafened;
-    final isPtt = controller.inputMode == VoiceInputMode.ptt;
-
-    return Container(
-      width: double.infinity,
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 12),
-      decoration: BoxDecoration(
-        color: const Color(0xFF0F172A),
-        border: Border(
-          top: BorderSide(color: Colors.white.withValues(alpha: 0.1)),
+    final muted = controller.isManualMuted || controller.isHostMuted;
+    final deaf = controller.isDeafened;
+    final ptt = controller.inputMode == VoiceInputMode.ptt;
+    final active = controller.isMicActivelyPublishing;
+    final mic = controller.isHostMuted
+        ? '房主禁麦中'
+        : controller.isManualMuted
+        ? '已手动静音'
+        : deaf
+        ? '已闭耳'
+        : controller.isInterruptedBySystem
+        ? '语音中断'
+        : ptt && !active
+        ? '待发言'
+        : '麦克风开启';
+    final live = controller.isPttTransmitting && active;
+    final shortcut = controller.bridge.supportsGlobalPtt
+        ? controller.settings.pttKeyBinding.displayName
+        : null;
+    final held = GestureDetector(
+      onTapDown: (_) => controller.setManualPttHeld(true),
+      onTapUp: (_) => controller.setManualPttHeld(false),
+      onTapCancel: () => controller.setManualPttHeld(false),
+      child: Container(
+        key: const Key('ptt_hold_button'),
+        alignment: Alignment.center,
+        height: 43,
+        padding: const EdgeInsets.symmetric(horizontal: 12),
+        decoration: BoxDecoration(
+          color: live ? dreamMint : const Color(0xFF283755),
+          borderRadius: BorderRadius.circular(13),
+        ),
+        child: Text(
+          live
+              ? '正在发话'
+              : shortcut != null
+              ? '按住 $shortcut 或此处发言'
+              : '按住说话',
+          overflow: TextOverflow.ellipsis,
+          maxLines: 1,
+          style: TextStyle(
+            color: live ? nightBase : moonlight,
+            fontSize: 13,
+            fontWeight: FontWeight.w600,
+          ),
         ),
       ),
-      child: SafeArea(
-        top: false,
-        child: Wrap(
-          spacing: 10,
-          runSpacing: 10,
-          alignment: WrapAlignment.spaceBetween,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: <Widget>[
-            Wrap(
-              spacing: 10,
-              runSpacing: 8,
-              children: <Widget>[
-                FilledButton.icon(
-                  key: const Key('mute_toggle_button'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: isMuted
-                        ? const Color(0xFFDC2626)
-                        : const Color(0xFF059669),
-                    foregroundColor: Colors.white,
-                  ),
-                  onPressed: controller.isHostMuted ? null : controller.toggleMute,
-                  icon: Icon(isMuted ? Icons.mic_off : Icons.mic),
-                  label: Text(
-                    controller.isHostMuted
-                        ? '房主禁麦中'
-                        : (controller.isManualMuted ? '已手动静音' : '麦克风开启'),
-                  ),
-                ),
-                FilledButton.tonalIcon(
-                  key: const Key('deafen_toggle_button'),
-                  style: FilledButton.styleFrom(
-                    backgroundColor: isDeafened
-                        ? const Color(0xFFDC2626).withValues(alpha: 0.25)
-                        : null,
-                    foregroundColor:
-                        isDeafened ? const Color(0xFFFCA5A5) : null,
-                  ),
-                  onPressed: controller.toggleDeafen,
-                  icon: Icon(
-                    isDeafened ? Icons.headset_off : Icons.headphones,
-                  ),
-                  label: Text(isDeafened ? '已闭耳' : '闭耳'),
-                ),
-              ],
-            ),
-            Wrap(
-              spacing: 8,
-              runSpacing: 8,
-              crossAxisAlignment: WrapCrossAlignment.center,
-              children: <Widget>[
-                ChoiceChip(
-                  label: const Text('自由麦'),
-                  selected: !isPtt,
-                  onSelected: (_) =>
-                      controller.setInputMode(VoiceInputMode.vad),
-                ),
-                ChoiceChip(
-                  label: const Text('按键说话'),
-                  selected: isPtt,
-                  onSelected: (_) =>
-                      controller.setInputMode(VoiceInputMode.ptt),
-                ),
-                if (isPtt)
-                  GestureDetector(
-                    onTapDown: (_) => controller.setManualPttHeld(true),
-                    onTapUp: (_) => controller.setManualPttHeld(false),
-                    onTapCancel: () => controller.setManualPttHeld(false),
-                    child: Container(
-                      key: const Key('ptt_hold_button'),
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 14,
-                        vertical: 10,
-                      ),
-                      decoration: BoxDecoration(
-                        color: controller.isPttTransmitting
-                            ? const Color(0xFF10B981)
-                            : const Color(0xFF334155),
-                        borderRadius: BorderRadius.circular(10),
-                      ),
+    );
+    return LayoutBuilder(
+      builder: (_, box) {
+        final wide = box.maxWidth >= 740;
+        final tiny = box.maxWidth < 460;
+        final showRoute = controller.bridge.supportsAudioOutputRouteSwitch;
+        Widget control({
+          required String key,
+          required String text,
+          required String tooltip,
+          required Color bg,
+          required Color fg,
+          required IconData icon,
+          required VoidCallback? action,
+          bool iconOnly = false,
+        }) {
+          return Tooltip(
+            message: tooltip,
+            child: FilledButton(
+              key: Key(key),
+              onPressed: action,
+              style: FilledButton.styleFrom(
+                backgroundColor: bg,
+                foregroundColor: fg,
+                disabledForegroundColor: dreamCoral,
+                minimumSize: const Size(44, 46),
+                padding: EdgeInsets.symmetric(horizontal: iconOnly ? 10 : 14),
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  Icon(icon, size: 20),
+                  if (!iconOnly) ...[
+                    const SizedBox(width: 8),
+                    Flexible(
                       child: Text(
-                        controller.bridge.supportsGlobalPtt
-                            ? (controller.isPttTransmitting
-                                ? '正在发话（${controller.settings.pttKeyBinding.displayName}）'
-                                : '按住 ${controller.settings.pttKeyBinding.displayName} 或按住此处')
-                            : (controller.isPttTransmitting
-                                ? '正在发话...'
-                                : '按住说话'),
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          fontSize: 13,
+                        text,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                    ),
+                  ],
+                ],
+              ),
+            ),
+          );
+        }
+
+        const dim = Color(0xFF25334C);
+        const danger = Color(0xFF502938);
+        final microphone = control(
+          key: 'mute_toggle_button',
+          text: mic,
+          tooltip: controller.isHostMuted
+              ? mic
+              : muted
+              ? '取消静音'
+              : '静音',
+          bg: muted
+              ? danger
+              : active
+              ? dreamMint
+              : dim,
+          fg: muted
+              ? dreamCoral
+              : active
+              ? nightBase
+              : moonlight,
+          icon: active ? Icons.mic_rounded : Icons.mic_off_rounded,
+          action: controller.isHostMuted ? null : controller.toggleMute,
+          iconOnly: box.maxWidth < (showRoute ? 375 : 320),
+        );
+        return Container(
+          decoration: const BoxDecoration(
+            color: nightPanel,
+            border: Border(top: BorderSide(color: nightLine)),
+          ),
+          padding: EdgeInsets.symmetric(
+            horizontal: wide ? 22 : 10,
+            vertical: wide ? 16 : 9,
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Row(
+                children: [
+                  if (wide)
+                    SizedBox(width: 148, child: microphone)
+                  else
+                    Expanded(child: microphone),
+                  const SizedBox(width: 8),
+                  control(
+                    key: 'deafen_toggle_button',
+                    text: deaf ? '已闭耳' : '闭耳',
+                    tooltip: deaf ? '取消闭耳' : '闭耳',
+                    bg: deaf ? danger : dim,
+                    fg: deaf ? dreamCoral : moonlight,
+                    icon: deaf
+                        ? Icons.headset_off_rounded
+                        : Icons.headphones_rounded,
+                    action: controller.toggleDeafen,
+                    iconOnly: tiny,
+                  ),
+                  if (wide) ...[
+                    const SizedBox(width: 20),
+                    for (final mode in [VoiceInputMode.vad, VoiceInputMode.ptt])
+                      TextButton(
+                        onPressed: () => controller.setInputMode(mode),
+                        style: TextButton.styleFrom(
+                          foregroundColor: controller.inputMode == mode
+                              ? dreamMint
+                              : starlight,
+                          backgroundColor: controller.inputMode == mode
+                              ? const Color(0xFF1C3940)
+                              : null,
+                          shape: RoundedRectangleBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                        child: Text(
+                          mode == VoiceInputMode.vad ? '自由麦' : '按键说话',
                         ),
                       ),
+                  ] else
+                    PopupMenuButton<VoiceInputMode>(
+                      tooltip: '切换说话模式',
+                      initialValue: controller.inputMode,
+                      icon: Icon(
+                        ptt ? Icons.touch_app_rounded : Icons.tune_rounded,
+                        color: ptt ? dreamMint : starlight,
+                      ),
+                      onSelected: controller.setInputMode,
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: VoiceInputMode.vad,
+                          child: Text('自由麦'),
+                        ),
+                        PopupMenuItem(
+                          value: VoiceInputMode.ptt,
+                          child: Text('按键说话'),
+                        ),
+                      ],
                     ),
-                  ),
-                if (controller.bridge.supportsAudioOutputRouteSwitch)
-                  PopupMenuButton<AudioOutputRoute>(
-                    tooltip: '切换音频输出路由',
-                    onSelected: controller.selectAudioOutputRoute,
-                    itemBuilder: (_) => const <PopupMenuEntry<AudioOutputRoute>>[
-                      PopupMenuItem<AudioOutputRoute>(
-                        value: AudioOutputRoute.bluetooth,
-                        child: Text('蓝牙耳机'),
-                      ),
-                      PopupMenuItem<AudioOutputRoute>(
-                        value: AudioOutputRoute.speaker,
-                        child: Text('扬声器'),
-                      ),
-                      PopupMenuItem<AudioOutputRoute>(
-                        value: AudioOutputRoute.earpiece,
-                        child: Text('听筒'),
-                      ),
-                    ],
-                    child: const Padding(
-                      padding: EdgeInsets.symmetric(horizontal: 8, vertical: 6),
-                      child: Icon(Icons.speaker_phone),
+                  if (showRoute)
+                    PopupMenuButton<AudioOutputRoute>(
+                      tooltip: '切换音频输出路由',
+                      onSelected: controller.selectAudioOutputRoute,
+                      itemBuilder: (_) => const [
+                        PopupMenuItem(
+                          value: AudioOutputRoute.bluetooth,
+                          child: Text('蓝牙耳机'),
+                        ),
+                        PopupMenuItem(
+                          value: AudioOutputRoute.speaker,
+                          child: Text('扬声器'),
+                        ),
+                        PopupMenuItem(
+                          value: AudioOutputRoute.earpiece,
+                          child: Text('听筒'),
+                        ),
+                      ],
+                      icon: const Icon(Icons.speaker_phone_rounded, size: 20),
                     ),
+                  if (wide && ptt) ...[
+                    const SizedBox(width: 10),
+                    Expanded(flex: 3, child: held),
+                  ] else if (wide)
+                    const Spacer(),
+                  const SizedBox(width: 8),
+                  control(
+                    key: 'leave_room_button',
+                    text: '离房',
+                    tooltip: '离开语音房',
+                    bg: danger,
+                    fg: dreamCoral,
+                    icon: Icons.call_end_rounded,
+                    action: () => controller.leaveRoom(notice: '已离开语音房'),
+                    iconOnly: tiny,
                   ),
+                ],
+              ),
+              if (!wide && ptt && showHold) ...[
+                const SizedBox(height: 8),
+                held,
               ],
-            ),
-          ],
-        ),
-      ),
+            ],
+          ),
+        );
+      },
     );
   }
 }

@@ -147,7 +147,10 @@ class WindowsPlatformBridge extends PlatformBridge
           _profileId == 'default' ? title : '$title [$_profileId]';
       const options = WindowOptions(
         size: Size(1120, 740),
-        minimumSize: Size(880, 600),
+        minimumSize: Size(770, 570),
+        titleBarStyle: TitleBarStyle.hidden,
+        windowButtonVisibility: false,
+        backgroundColor: Color(0xFF0B1120),
         center: true,
         title: '托梦',
       );
@@ -550,7 +553,8 @@ class WindowsPlatformBridge extends PlatformBridge
         message: '缺少已校验的 Windows 安装包路径',
       );
     }
-    if (!installerPath.toLowerCase().endsWith('.exe')) {
+    if (request.kind != PlatformUpdateKind.windowsInnoInstaller ||
+        p.basename(installerPath) != 'TuoMeng-${request.version}-windows-x64-setup.exe') {
       return const PlatformUpdateTriggerResult(
         launched: false,
         requiresAppExit: false,
@@ -558,7 +562,7 @@ class WindowsPlatformBridge extends PlatformBridge
       );
     }
     final file = File(installerPath);
-    if (!await file.exists()) {
+    if (!file.existsSync()) {
       return const PlatformUpdateTriggerResult(
         launched: false,
         requiresAppExit: false,
@@ -574,10 +578,13 @@ class WindowsPlatformBridge extends PlatformBridge
     }
 
     try {
-      final args = <String>[
-        if (request.silent) '/SILENT',
-        '/CLOSEAPPLICATIONS',
-        '/RESTARTAPPLICATIONS',
+      // 首装走向导。应用内更新仅由安装器的专用 [Run] 条目启动一次新版。
+      const args = <String>[
+        '/SILENT',
+        '/NORESTART',
+        '/NOCLOSEAPPLICATIONS',
+        '/NORESTARTAPPLICATIONS',
+        '/TUOMENGUPDATE=1',
       ];
       await Process.start(
         installerPath,
@@ -589,11 +596,11 @@ class WindowsPlatformBridge extends PlatformBridge
         requiresAppExit: true,
         message: '已启动托梦安装程序，应用即将退出以完成覆盖升级',
       );
-    } catch (e) {
-      return PlatformUpdateTriggerResult(
+    } catch (_) {
+      return const PlatformUpdateTriggerResult(
         launched: false,
         requiresAppExit: false,
-        message: '启动安装程序失败：$e',
+        message: '无法启动安装程序，请稍后重试。',
       );
     }
   }
