@@ -1,0 +1,803 @@
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fsp from 'node:fs/promises';
+import type { AddressInfo } from 'node:net';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { AccessToken, TokenVerifier } from 'livekit-server-sdk';
+import { createTuoMengApp, type TuoMengApp } from '../app.js';
+import {
+  ConfigError,
+  DEV_LIVEKIT_API_KEY,
+  DEV_LIVEKIT_API_SECRET,
+  DEV_SESSION_SIGNING_SECRET,
+  loadConfig,
+  type ServerConfig,
+} from '../config.js';
+import { Errors } from '../errors.js';
+import type { IssueLiveKitTokenParams, LiveKitGateway } from '../livekit.js';
+
+interface LiveKitCallRecord {
+  action: 'ensureRoom' | 'deleteRoom' | 'removeParticipant' | 'setParticipantHostMuted';
+  roomId: string;
+  participantId?: string;
+  muted?: boolean;
+  maxParticipants?: number;
+}
+
+class FakeLiveKitGateway implements LiveKitGateway {
+  public ready = true;
+  public failEnsureRoom = false;
+  public readonly calls: LiveKitCallRecord[] = [];
+  private readonly apiKey: string;
+  private readonly apiSecret: string;
+
+  constructor(apiKey: string, apiSecret: string) {
+    this.apiKey = apiKey;
+    this.apiSecret = apiSecret;
+  }
+
+  public async isReady(): Promise<boolean> {
+    return this.ready;
+  }
+
+  public async ensureRoom(roomId: string, maxParticipants: number): Promise<void> {
+    this.calls.push({ action: 'ensureRoom', roomId, maxParticipants });
+    if (this.failEnsureRoom) {
+      throw Errors.livekitUnavailable();
+    }
+  }
+
+  public async deleteRoom(roomId: string): Promise<void> {
+    this.calls.push({ action: 'deleteRoom', roomId });
+  }
+
+  public async removeParticipant(roomId: string, participantId: string): Promise<void> {
+    this.calls.push({ action: 'removeParticipant', roomId, participantId });
+  }
+
+  public async setParticipantHostMuted(
+    roomId: string,
+    participantId: string,
+    muted: boolean,
+  ): Promise<void> {
+    this.calls.push({ action: 'setParticipantHostMuted', roomId, participantId, muted });
+  }
+
+  public async issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string> {
+    const token = new AccessToken(this.apiKey, this.apiSecret, {
+      identity: params.participantId,
+      name: params.nickname,
+      metadata: JSON.stringify({
+        role: params.role,
+        isHostMuted: params.isHostMuted,
+      }),
+      ttl: params.ttlSeconds,
+    });
+    token.addGrant({
+      roomJoin: true,
+      room: params.roomId,
+      roomRecord: false,
+      canPublish: !params.isHostMuted,
+      canSubscribe: true,
+      canPublishData: true,
+      canUpdateOwnMetadata: false,
+    });
+    return token.toJwt();
+  }
+}
+
+interface TestServerHarness {
+  app: TuoMengApp;
+  baseUrl: string;
+  fakeLiveKit: FakeLiveKitGateway;
+  setNow(ms: number): void;
+  close(): Promise<void>;
+}
+
+async function startTestServer(
+  overrides: Partial<ServerConfig> = {},
+): Promise<TestServerHarness> {
+  let currentNow = Date.now();
+  const baseConfig = loadConfig({
+    TUOMENG_ALLOW_DEV_DEFAULTS: 'true',
+    LOG_REQUESTS: 'false',
+  });
+  const config: ServerConfig = {
+    ...baseConfig,
+    host: '127.0.0.1',
+    port: 0,
+    logRequests: false,
+    ...overrides,
+  };
+  const fakeLiveKit = new FakeLiveKitGateway(config.livekitApiKey, config.livekitApiSecret);
+  const app = createTuoMengApp(config, {
+    livekit: fakeLiveKit,
+    nowProvider: () => currentNow,
+  });
+
+  await new Promise<void>((resolve) => {
+    app.server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = app.server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${addr.port}`;
+
+  return {
+    app,
+    baseUrl,
+    fakeLiveKit,
+    setNow(ms: number) {
+      currentNow = ms;
+    },
+    async close() {
+      await new Promise<void>((resolve, reject) => {
+        app.server.close((err) => (err ? reject(err) : resolve()));
+      });
+    },
+  };
+}
+
+async function jsonRequest(
+  baseUrl: string,
+  method: string,
+  route: string,
+  options: {
+    body?: unknown;
+    headers?: Record<string, string>;
+  } = {},
+): Promise<{ status: number; headers: Headers; body: Record<string, any> }> {
+  const headers: Record<string, string> = { ...(options.headers ?? {}) };
+  let payload: string | undefined;
+  if (options.body !== undefined) {
+    headers['Content-Type'] = 'application/json';
+    payload = JSON.stringify(options.body);
+  }
+  const response = await fetch(`${baseUrl}${route}`, {
+    method,
+    headers,
+    body: payload,
+  });
+  const text = await response.text();
+  const body = text ? (JSON.parse(text) as Record<string, any>) : {};
+  return { status: response.status, headers: response.headers, body };
+}
+
+test('production mode refuses empty, short, or dev-default secrets', () => {
+  const devOnlyKey = DEV_LIVEKIT_API_KEY;
+  const devOnlyLivekitSecret = DEV_LIVEKIT_API_SECRET;
+  const devOnlySessionSecret = DEV_SESSION_SIGNING_SECRET;
+
+  assert.throws(() => loadConfig({}), ConfigError);
+  assert.throws(
+    () =>
+      loadConfig({
+        TUOMENG_ALLOW_DEV_DEFAULTS: 'false',
+        LIVEKIT_API_KEY: devOnlyKey,
+        LIVEKIT_API_SECRET: devOnlyLivekitSecret,
+        SESSION_SIGNING_SECRET: devOnlySessionSecret,
+      }),
+    ConfigError,
+  );
+  assert.throws(
+    () =>
+      loadConfig({
+        LIVEKIT_API_KEY: 'prod-key-id',
+        LIVEKIT_API_SECRET: 'too-short',
+        SESSION_SIGNING_SECRET: 'a'.repeat(40),
+      }),
+    ConfigError,
+  );
+
+  const prodConfig = loadConfig({
+    LIVEKIT_API_KEY: 'prod_livekit_key_01',
+    LIVEKIT_API_SECRET: 'k'.repeat(40),
+    SESSION_SIGNING_SECRET: 's'.repeat(40),
+  });
+  assert.equal(prodConfig.devMode, false);
+  assert.equal(prodConfig.maxMembersPerRoom, 20);
+  assert.equal(prodConfig.livekitPublicUrl, 'auto');
+});
+
+test('healthz, private room-list denial, create secret, and auto livekitUrl resolution', async () => {
+  const harness = await startTestServer({
+    roomCreateSecret: 'squad-secret-42',
+    trustProxy: true,
+    livekitPublicUrl: 'auto',
+    livekitPublicPort: 7880,
+  });
+  try {
+    const health = await jsonRequest(harness.baseUrl, 'GET', '/healthz');
+    assert.equal(health.status, 200);
+    assert.equal(health.body.ok, true);
+    assert.equal(health.body.service, 'tuomeng-server');
+    assert.equal(health.body.livekitReady, true);
+    assert.equal(health.body.devMode, true);
+    assert.equal(health.body.metrics.maxMembersPerRoomLimit, 20);
+
+    // Public room list MUST NOT exist
+    const listRooms = await jsonRequest(harness.baseUrl, 'GET', '/api/v1/rooms');
+    assert.equal(listRooms.status, 404);
+
+    // Missing create secret -> 403 CREATE_SECRET_REQUIRED
+    const missingSecret = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '房主甲', clientId: 'client-host-1' },
+    });
+    assert.equal(missingSecret.status, 403);
+    assert.equal(missingSecret.body.error.code, 'CREATE_SECRET_REQUIRED');
+
+    // Valid secret + forwarded HTTPS -> wss:// auto URL
+    const created = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      headers: {
+        'X-Create-Secret': 'squad-secret-42',
+        'X-Forwarded-Proto': 'https',
+        'X-Forwarded-Host': 'voice.example.com',
+      },
+      body: { nickname: '房主甲', clientId: 'client-host-1', roomName: '周五开黑' },
+    });
+    assert.equal(created.status, 201);
+    assert.match(created.body.roomId, /^rm_[a-f0-9]{16}$/);
+    assert.match(created.body.inviteCode, /^TM-[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+    assert.equal(created.body.role, 'host');
+    assert.equal(created.body.livekitUrl, 'wss://voice.example.com:7880');
+    assert.equal(
+      created.body.inviteLink,
+      `tuomeng://join?server=${encodeURIComponent('https://voice.example.com')}&code=${encodeURIComponent(created.body.inviteCode)}`,
+    );
+
+    // Local HTTP request resolves ws://127.0.0.1:7880
+    const createdLocal = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      headers: { 'X-Create-Secret': 'squad-secret-42' },
+      body: { nickname: '房主乙', clientId: 'client-host-2' },
+    });
+    assert.equal(createdLocal.status, 201);
+    assert.equal(createdLocal.body.roomName, '托梦小队');
+    assert.equal(createdLocal.body.livekitUrl, 'ws://127.0.0.1:7880');
+  } finally {
+    await harness.close();
+  }
+});
+
+test('full room lifecycle: join, lock, rotate, revoke, host mute, renew, kick, handover, cleanup & metrics', async () => {
+  const harness = await startTestServer({ maxMembersPerRoom: 3 });
+  const verifier = new TokenVerifier(
+    harness.app.config.livekitApiKey,
+    harness.app.config.livekitApiSecret,
+  );
+
+  try {
+    // 1. Host creates room
+    const hostCreate = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '张三', clientId: 'cid-host', roomName: '开黑一队' },
+    });
+    assert.equal(hostCreate.status, 201);
+    const roomId = hostCreate.body.roomId as string;
+    const initialCode = hostCreate.body.inviteCode as string;
+    const hostToken = hostCreate.body.sessionToken as string;
+    const hostParticipantId = hostCreate.body.participantId as string;
+
+    // 2. Member A joins (non-host must not receive inviteCode/inviteLink)
+    const memberA = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: initialCode.toLowerCase(), nickname: '李四', clientId: 'cid-a' },
+    });
+    assert.equal(memberA.status, 200);
+    assert.equal(memberA.body.role, 'member');
+    assert.equal(memberA.body.inviteCode, undefined);
+    assert.equal(memberA.body.inviteLink, undefined);
+    const memberAToken = memberA.body.sessionToken as string;
+    const memberAId = memberA.body.participantId as string;
+
+    // 3. Non-host cannot execute host controls
+    const nonHostLock = await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/lock`, {
+      headers: { Authorization: `Bearer ${memberAToken}` },
+      body: { locked: true },
+    });
+    assert.equal(nonHostLock.status, 403);
+    assert.equal(nonHostLock.body.error.code, 'FORBIDDEN_HOST_ONLY');
+
+    // 4. Host locks room -> new member blocked, existing host & member reconnect allowed
+    const locked = await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/lock`, {
+      headers: { Authorization: `Bearer ${hostToken}` },
+      body: { locked: true },
+    });
+    assert.equal(locked.status, 200);
+    assert.equal(locked.body.isLocked, true);
+
+    const blockedJoin = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: initialCode, nickname: '王五', clientId: 'cid-b' },
+    });
+    assert.equal(blockedJoin.status, 403);
+    assert.equal(blockedJoin.body.error.code, 'ROOM_LOCKED');
+
+    const hostReconnect = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: initialCode, nickname: '张三重连', clientId: 'cid-host' },
+    });
+    assert.equal(hostReconnect.status, 200);
+    assert.equal(hostReconnect.body.role, 'host');
+    assert.equal(hostReconnect.body.participantId, hostParticipantId);
+    assert.equal(hostReconnect.body.inviteCode, initialCode);
+
+    // Unlock room so member B & C can test rotate/revoke/capacity
+    await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/lock`, {
+      headers: { Authorization: `Bearer ${hostToken}` },
+      body: { locked: false },
+    });
+
+    // 5. Invite rotate invalidates old code immediately
+    const rotated = await jsonRequest(
+      harness.baseUrl,
+      'POST',
+      `/api/v1/rooms/${roomId}/invite/rotate`,
+      { headers: { Authorization: `Bearer ${hostToken}` } },
+    );
+    assert.equal(rotated.status, 200);
+    const rotatedCode = rotated.body.inviteCode as string;
+    assert.notEqual(rotatedCode, initialCode);
+
+    const oldCodeJoin = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: initialCode, nickname: '王五', clientId: 'cid-b' },
+    });
+    assert.equal(oldCodeJoin.status, 404);
+    assert.equal(oldCodeJoin.body.error.code, 'INVITE_INVALID_OR_REVOKED');
+
+    // Member B joins with new code (room now has 3/3 members)
+    const memberB = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: rotatedCode, nickname: '王五', clientId: 'cid-b' },
+    });
+    assert.equal(memberB.status, 200);
+    const memberBToken = memberB.body.sessionToken as string;
+    const memberBId = memberB.body.participantId as string;
+
+    // 4th member rejected with ROOM_FULL
+    const fullJoin = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: rotatedCode, nickname: '赵六', clientId: 'cid-c' },
+    });
+    assert.equal(fullJoin.status, 409);
+    assert.equal(fullJoin.body.error.code, 'ROOM_FULL');
+
+    // 6. Invite revoke blocks new joins, does NOT affect existing members
+    const revoked = await jsonRequest(
+      harness.baseUrl,
+      'POST',
+      `/api/v1/rooms/${roomId}/invite/revoke`,
+      { headers: { Authorization: `Bearer ${hostToken}` } },
+    );
+    assert.equal(revoked.status, 200);
+    assert.equal(revoked.body.inviteActive, false);
+
+    const joinAfterRevoke = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: rotatedCode, nickname: '赵六', clientId: 'cid-c' },
+    });
+    assert.equal(joinAfterRevoke.status, 404);
+    assert.equal(joinAfterRevoke.body.error.code, 'INVITE_INVALID_OR_REVOKED');
+
+    const stateAfterRevoke = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      `/api/v1/rooms/${roomId}/state`,
+      { headers: { Authorization: `Bearer ${memberAToken}` } },
+    );
+    assert.equal(stateAfterRevoke.status, 200);
+    assert.equal(stateAfterRevoke.body.inviteActive, false);
+    assert.equal(stateAfterRevoke.body.inviteCode, null);
+    assert.equal(stateAfterRevoke.body.members.length, 3);
+
+    // 7. Host hard-mutes member A -> LiveKit called & renewed livekitToken enforces canPublish=false
+    const mutedRes = await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/mute`, {
+      headers: { Authorization: `Bearer ${hostToken}` },
+      body: { targetParticipantId: memberAId, muted: true },
+    });
+    assert.equal(mutedRes.status, 200);
+    assert.equal(mutedRes.body.isHostMuted, true);
+    assert.ok(
+      harness.fakeLiveKit.calls.some(
+        (c) =>
+          c.action === 'setParticipantHostMuted' &&
+          c.roomId === roomId &&
+          c.participantId === memberAId &&
+          c.muted === true,
+      ),
+    );
+
+    const renewedMuted = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/sessions/renew', {
+      headers: { Authorization: `Bearer ${memberAToken}` },
+    });
+    assert.equal(renewedMuted.status, 200);
+    assert.equal(renewedMuted.body.isHostMuted, true);
+    const mutedClaims = await verifier.verify(renewedMuted.body.livekitToken as string);
+    assert.equal(mutedClaims.video?.canPublish, false);
+    assert.equal(mutedClaims.video?.canSubscribe, true);
+    assert.equal(mutedClaims.video?.roomRecord, false);
+
+    // Unmute member A -> renewed livekitToken restores canPublish=true
+    const unmutedRes = await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/mute`, {
+      headers: { Authorization: `Bearer ${hostToken}` },
+      body: { targetParticipantId: memberAId, muted: false },
+    });
+    assert.equal(unmutedRes.status, 200);
+    assert.equal(unmutedRes.body.isHostMuted, false);
+    const renewedUnmuted = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/sessions/renew', {
+      headers: { Authorization: `Bearer ${memberAToken}` },
+    });
+    const unmutedClaims = await verifier.verify(renewedUnmuted.body.livekitToken as string);
+    assert.equal(unmutedClaims.video?.canPublish, true);
+
+    // 8. Re-issue invite so we can verify kicked member cannot rejoin
+    const reRotated = await jsonRequest(
+      harness.baseUrl,
+      'POST',
+      `/api/v1/rooms/${roomId}/invite/rotate`,
+      { headers: { Authorization: `Bearer ${hostToken}` } },
+    );
+    const activeCode = reRotated.body.inviteCode as string;
+
+    // Host kicks member B
+    const kicked = await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/kick`, {
+      headers: { Authorization: `Bearer ${hostToken}` },
+      body: { targetParticipantId: memberBId },
+    });
+    assert.equal(kicked.status, 200);
+    assert.ok(
+      harness.fakeLiveKit.calls.some(
+        (c) => c.action === 'removeParticipant' && c.roomId === roomId && c.participantId === memberBId,
+      ),
+    );
+
+    const kickedRenew = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/sessions/renew', {
+      headers: { Authorization: `Bearer ${memberBToken}` },
+    });
+    assert.equal(kickedRenew.status, 403);
+    assert.equal(kickedRenew.body.error.code, 'PARTICIPANT_KICKED');
+
+    const kickedRejoin = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: activeCode, nickname: '王五想回房', clientId: 'cid-b' },
+    });
+    assert.equal(kickedRejoin.status, 403);
+    assert.equal(kickedRejoin.body.error.code, 'PARTICIPANT_KICKED');
+
+    // 9. Host leaves -> earliest remaining member (member A) becomes host automatically
+    const hostLeave = await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/leave`, {
+      headers: { Authorization: `Bearer ${hostToken}` },
+    });
+    assert.equal(hostLeave.status, 200);
+
+    const memberAState = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      `/api/v1/rooms/${roomId}/state`,
+      { headers: { Authorization: `Bearer ${memberAToken}` } },
+    );
+    assert.equal(memberAState.status, 200);
+    assert.equal(memberAState.body.members.length, 1);
+    assert.equal(memberAState.body.members[0].role, 'host');
+    assert.equal(memberAState.body.inviteCode, activeCode);
+
+    // Promoted member A can now lock the room
+    const promotedLock = await jsonRequest(
+      harness.baseUrl,
+      'POST',
+      `/api/v1/rooms/${roomId}/lock`,
+      {
+        headers: { Authorization: `Bearer ${memberAToken}` },
+        body: { locked: true },
+      },
+    );
+    assert.equal(promotedLock.status, 200);
+    assert.equal(promotedLock.body.isLocked, true);
+
+    // 10. Verify anonymous metrics distinguish totalKnownUsers (3) vs concurrentOnline (1) vs peak (3)
+    const metricsBeforeEmpty = harness.app.roomService.getMetricsSnapshot();
+    assert.equal(metricsBeforeEmpty.totalKnownUsers, 3);
+    assert.equal(metricsBeforeEmpty.concurrentOnlineMembers, 1);
+    assert.equal(metricsBeforeEmpty.activeRooms, 1);
+    assert.equal(metricsBeforeEmpty.peakMembersInRoom, 3);
+    assert.equal(metricsBeforeEmpty.maxMembersPerRoomLimit, 3);
+
+    // 11. Last member leaves -> room auto-cleaned up and LiveKit deleteRoom called
+    const lastLeave = await jsonRequest(harness.baseUrl, 'POST', `/api/v1/rooms/${roomId}/leave`, {
+      headers: { Authorization: `Bearer ${memberAToken}` },
+    });
+    assert.equal(lastLeave.status, 200);
+    assert.ok(harness.fakeLiveKit.calls.some((c) => c.action === 'deleteRoom' && c.roomId === roomId));
+
+    const goneState = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      `/api/v1/rooms/${roomId}/state`,
+      { headers: { Authorization: `Bearer ${memberAToken}` } },
+    );
+    assert.equal(goneState.status, 404);
+    assert.equal(goneState.body.error.code, 'ROOM_NOT_FOUND');
+
+    const metricsAfterEmpty = harness.app.roomService.getMetricsSnapshot();
+    assert.equal(metricsAfterEmpty.activeRooms, 0);
+    assert.equal(metricsAfterEmpty.concurrentOnlineMembers, 0);
+    assert.equal(metricsAfterEmpty.totalKnownUsers, 3);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('session token expiry, reconnect grace window, join rate limiting, and LiveKit outage handling', async () => {
+  const harness = await startTestServer({
+    sessionTtlSeconds: 60,
+    sessionRenewGraceSeconds: 30,
+    joinRateLimitWindowMs: 10_000,
+    joinRateLimitMaxAttempts: 3,
+  });
+
+  try {
+    const startMs = 1_750_000_000_000;
+    harness.setNow(startMs);
+
+    // LiveKit outage returns 503 LIVEKIT_UNAVAILABLE and leaves no leaked room
+    harness.fakeLiveKit.failEnsureRoom = true;
+    const failedCreate = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '测试', clientId: 'cid-outage' },
+    });
+    assert.equal(failedCreate.status, 503);
+    assert.equal(failedCreate.body.error.code, 'LIVEKIT_UNAVAILABLE');
+    assert.equal(failedCreate.body.error.retryable, true);
+    assert.equal(harness.app.roomService.getMetricsSnapshot().activeRooms, 0);
+
+    harness.fakeLiveKit.failEnsureRoom = false;
+    const created = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '房主', clientId: 'cid-1' },
+    });
+    assert.equal(created.status, 201);
+    const roomId = created.body.roomId as string;
+    const token = created.body.sessionToken as string;
+
+    // Move clock to +70s (past 60s TTL, within 30s renew grace window)
+    harness.setNow(startMs + 70_000);
+    const expiredState = await jsonRequest(harness.baseUrl, 'GET', `/api/v1/rooms/${roomId}/state`, {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(expiredState.status, 401);
+    assert.equal(expiredState.body.error.code, 'UNAUTHORIZED');
+
+    const graceRenew = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/sessions/renew', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(graceRenew.status, 200);
+
+    // Move clock past grace window (+100s on original token -> rejected)
+    harness.setNow(startMs + 100_000);
+    const pastGraceRenew = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/sessions/renew', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    assert.equal(pastGraceRenew.status, 401);
+    assert.equal(pastGraceRenew.body.error.code, 'UNAUTHORIZED');
+
+    // Join rate limit: 3 bad attempts return 404, 4th returns 429 RATE_LIMITED
+    for (let i = 0; i < 3; i += 1) {
+      const attempt = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+        body: { inviteCode: 'TM-ZZZZ-ZZZZ', nickname: '猜测者', clientId: `cid-brute-${i}` },
+      });
+      assert.equal(attempt.status, 404);
+    }
+    const throttled = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: 'TM-ZZZZ-ZZZZ', nickname: '猜测者', clientId: 'cid-brute-4' },
+    });
+    assert.equal(throttled.status, 429);
+    assert.equal(throttled.body.error.code, 'RATE_LIMITED');
+    assert.equal(throttled.body.error.retryable, true);
+    assert.ok(Number(throttled.headers.get('retry-after')) >= 1);
+
+    // Advance past rate-limit window -> allowed again
+    harness.setNow(startMs + 115_000);
+    const recovered = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms/join', {
+      body: { inviteCode: created.body.inviteCode, nickname: '正常成员', clientId: 'cid-ok' },
+    });
+    assert.equal(recovered.status, 200);
+  } finally {
+    await harness.close();
+  }
+});
+
+test('updates manifest returns exact signed bytes, handles 404, streams downloads, and blocks path traversal', async () => {
+  const tempDir = await fsp.mkdtemp(path.join(os.tmpdir(), 'tuomeng-updates-test-'));
+  const harness = await startTestServer({ updatesDir: tempDir });
+
+  try {
+    // Missing manifest -> 404 JSON envelope
+    const missingManifest = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      '/api/v1/updates/manifest?channel=test',
+    );
+    assert.equal(missingManifest.status, 404);
+    assert.equal(missingManifest.body.error.code, 'UPDATE_NOT_FOUND');
+
+    // Invalid channel -> 400 INVALID_INPUT
+    const badChannel = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      '/api/v1/updates/manifest?channel=../../etc',
+    );
+    assert.equal(badChannel.status, 400);
+    assert.equal(badChannel.body.error.code, 'INVALID_INPUT');
+
+    // Prepare signed manifest + installer fixture in <tempDir>/test/
+    const testChannelDir = path.join(tempDir, 'test');
+    await fsp.mkdir(testChannelDir, { recursive: true });
+    const installerBytes = Buffer.from('TUOMENG-INSTALLER-PAYLOAD-0.1.1');
+    const installerName = 'TuoMeng-0.1.1-windows-x64-setup.exe';
+    await fsp.writeFile(path.join(testChannelDir, installerName), installerBytes);
+    await fsp.writeFile(path.join(tempDir, 'secret-outside.txt'), 'TOP-SECRET-OUTSIDE-CHANNEL');
+
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const fileSha256 = crypto.createHash('sha256').update(installerBytes).digest('hex');
+    const fileSig = crypto.sign(null, installerBytes, privateKey).toString('base64');
+
+    const manifestObj = {
+      schemaVersion: 1,
+      channel: 'test',
+      generatedAt: '2026-12-30T08:00:00.000Z',
+      platforms: {
+        'windows-x64': {
+          version: '0.1.1',
+          buildNumber: 2,
+          minSupportedBuild: 1,
+          mandatory: false,
+          notes: '测试版本更新',
+          url: `/api/v1/updates/downloads/test/${installerName}`,
+          sha256: fileSha256,
+          sizeBytes: installerBytes.length,
+          fileSignatureEd25519: fileSig,
+          installerType: 'inno-setup',
+        },
+      },
+    };
+    const manifestBytes = Buffer.from(JSON.stringify(manifestObj, null, 2), 'utf8');
+    const manifestSig = crypto.sign(null, manifestBytes, privateKey).toString('base64');
+    await fsp.writeFile(path.join(testChannelDir, 'manifest.json'), manifestBytes);
+    await fsp.writeFile(path.join(testChannelDir, 'manifest.sig'), `${manifestSig}\n`, 'utf8');
+
+    // Fetch manifest with platform/arch -> exact raw bytes preserved & Ed25519 signature valid
+    const manifestRes = await fetch(
+      `${harness.baseUrl}/api/v1/updates/manifest?channel=test&platform=windows&arch=x64`,
+    );
+    assert.equal(manifestRes.status, 200);
+    assert.equal(manifestRes.headers.get('x-tuomeng-manifest-signature'), manifestSig);
+    assert.equal(manifestRes.headers.get('x-tuomeng-platform'), 'windows-x64');
+    const receivedBytes = Buffer.from(await manifestRes.arrayBuffer());
+    assert.deepEqual(receivedBytes, manifestBytes);
+    const verified = crypto.verify(
+      null,
+      receivedBytes,
+      publicKey,
+      Buffer.from(manifestSig, 'base64'),
+    );
+    assert.equal(verified, true);
+
+    // Download valid artifact -> streams exact bytes & Content-Length
+    const dlRes = await fetch(
+      `${harness.baseUrl}/api/v1/updates/downloads/test/${installerName}`,
+    );
+    assert.equal(dlRes.status, 200);
+    assert.equal(dlRes.headers.get('content-length'), String(installerBytes.length));
+    const downloadedBytes = Buffer.from(await dlRes.arrayBuffer());
+    assert.deepEqual(downloadedBytes, installerBytes);
+
+    // HEAD request works with Content-Length
+    const headRes = await fetch(
+      `${harness.baseUrl}/api/v1/updates/downloads/test/${installerName}`,
+      { method: 'HEAD' },
+    );
+    assert.equal(headRes.status, 200);
+    assert.equal(headRes.headers.get('content-length'), String(installerBytes.length));
+
+    // Path traversal attempts MUST all fail cleanly
+    const traversalPaths = [
+      '/api/v1/updates/downloads/test/..%2Fsecret-outside.txt',
+      '/api/v1/updates/downloads/test/%2e%2e%2fsecret-outside.txt',
+      '/api/v1/updates/downloads/test/..',
+      '/api/v1/updates/downloads/test/bad..name.exe',
+      '/api/v1/updates/downloads/test/sub%5Cfile.exe',
+      '/api/v1/updates/downloads/invalid/TuoMeng.exe',
+    ];
+    for (const attackPath of traversalPaths) {
+      const res = await fetch(`${harness.baseUrl}${attackPath}`);
+      assert.equal(res.status, 400, `expected 400 for ${attackPath}, got ${res.status}`);
+      const json = (await res.json()) as Record<string, any>;
+      assert.equal(json.error.code, 'INVALID_INPUT');
+    }
+
+    // Missing valid filename -> 404 JSON envelope
+    const missingDl = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      '/api/v1/updates/downloads/test/nonexistent-0.9.9.exe',
+    );
+    assert.equal(missingDl.status, 404);
+    assert.equal(missingDl.body.error.code, 'UPDATE_FILE_NOT_FOUND');
+  } finally {
+    await harness.close();
+    await fsp.rm(tempDir, { recursive: true, force: true });
+  }
+});
+
+test('security edge cases: cross-room token isolation, tampered JWT, explicit livekitUrl, input validation, and healthz livekitReady=false', async () => {
+  const harness = await startTestServer({
+    livekitPublicUrl: 'wss://rtc.example.com',
+  });
+
+  try {
+    // livekitReady reflects gateway health
+    harness.fakeLiveKit.ready = false;
+    const unhealthyLk = await jsonRequest(harness.baseUrl, 'GET', '/healthz');
+    assert.equal(unhealthyLk.status, 200);
+    assert.equal(unhealthyLk.body.ok, true);
+    assert.equal(unhealthyLk.body.livekitReady, false);
+    harness.fakeLiveKit.ready = true;
+
+    // Input validation checks
+    const badNick = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '   ', clientId: 'cid-valid' },
+    });
+    assert.equal(badNick.status, 400);
+    assert.equal(badNick.body.error.code, 'INVALID_INPUT');
+
+    const longNick = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '一二三四五六七八九十一二三四五六七八九十一二三四五', clientId: 'cid-valid' },
+    });
+    assert.equal(longNick.status, 400);
+    assert.equal(longNick.body.error.code, 'INVALID_INPUT');
+
+    const badClientId = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '合法昵称', clientId: 'bad client id!' },
+    });
+    assert.equal(badClientId.status, 400);
+    assert.equal(badClientId.body.error.code, 'INVALID_INPUT');
+
+    // Create two separate rooms -> explicit livekitPublicUrl returned verbatim
+    const roomA = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '房主A', clientId: 'cid-room-a' },
+    });
+    const roomB = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
+      body: { nickname: '房主B', clientId: 'cid-room-b' },
+    });
+    assert.equal(roomA.status, 201);
+    assert.equal(roomB.status, 201);
+    assert.equal(roomA.body.livekitUrl, 'wss://rtc.example.com');
+
+    // Cross-room token isolation: token for roomA cannot access roomB
+    const crossState = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      `/api/v1/rooms/${roomB.body.roomId}/state`,
+      { headers: { Authorization: `Bearer ${roomA.body.sessionToken}` } },
+    );
+    assert.equal(crossState.status, 401);
+    assert.equal(crossState.body.error.code, 'UNAUTHORIZED');
+
+    // Host cannot kick themselves
+    const selfKick = await jsonRequest(
+      harness.baseUrl,
+      'POST',
+      `/api/v1/rooms/${roomA.body.roomId}/kick`,
+      {
+        headers: { Authorization: `Bearer ${roomA.body.sessionToken}` },
+        body: { targetParticipantId: roomA.body.participantId },
+      },
+    );
+    assert.equal(selfKick.status, 400);
+    assert.equal(selfKick.body.error.code, 'INVALID_INPUT');
+
+    // Tampered JWT and alg=none JWT rejected
+    const parts = (roomA.body.sessionToken as string).split('.');
+    const algNoneHeader = Buffer.from(JSON.stringify({ alg: 'none', typ: 'JWT' })).toString('base64url');
+    const forgedNone = `${algNoneHeader}.${parts[1]}.${parts[2]}`;
+    const forgedRes = await jsonRequest(
+      harness.baseUrl,
+      'GET',
+      `/api/v1/rooms/${roomA.body.roomId}/state`,
+      { headers: { Authorization: `Bearer ${forgedNone}` } },
+    );
+    assert.equal(forgedRes.status, 401);
+    assert.equal(forgedRes.body.error.code, 'UNAUTHORIZED');
+  } finally {
+    await harness.close();
+  }
+});

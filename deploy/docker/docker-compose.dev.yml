@@ -1,0 +1,53 @@
+# 本地快速开发编排（仅限本机与局域网调试，严禁用于公网生产！）
+#
+# 启动方式：
+#   powershell -ExecutionPolicy Bypass -File scripts/dev-stack.ps1 start
+# 或直接运行：
+#   docker compose -p tuomeng-dev -f deploy/docker/docker-compose.dev.yml up -d --build
+
+name: tuomeng-dev
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.8.4
+    restart: unless-stopped
+    command:
+      - "--dev"
+      - "--bind"
+      - "0.0.0.0"
+      - "--udp-port"
+      - "7882"
+      - "--node-ip"
+      - "${LIVEKIT_DEV_NODE_IP:-127.0.0.1}"
+    ports:
+      - "7880:7880/tcp"
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    mem_limit: 384m
+
+  tuomeng-server:
+    build:
+      context: ../../apps/server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - livekit
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8780"
+      # 仅限本地开发开启，生产 compose 中固定为 false
+      TUOMENG_ALLOW_DEV_DEFAULTS: "true"
+      LIVEKIT_URL: "http://livekit:7880"
+      LIVEKIT_PUBLIC_URL: "${LIVEKIT_PUBLIC_URL:-auto}"
+      LIVEKIT_PUBLIC_PORT: "${LIVEKIT_PUBLIC_PORT:-7880}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:-devkey}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:-secret}"
+      SESSION_SIGNING_SECRET: "${SESSION_SIGNING_SECRET:-local-dev-tuomeng-session-secret-not-for-prod}"
+      MAX_MEMBERS_PER_ROOM: "${MAX_MEMBERS_PER_ROOM:-20}"
+      TRUST_PROXY: "false"
+      UPDATES_DIR: "/data/updates"
+    ports:
+      - "${PORT:-8780}:8780/tcp"
+    volumes:
+      - "../../updates-data:/data/updates:ro"
+    mem_limit: 256m

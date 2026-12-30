@@ -1,0 +1,61 @@
+name: tuomeng
+
+services:
+  livekit:
+    image: livekit/livekit-server:v1.8.4
+    restart: unless-stopped
+    command: ["--bind", "0.0.0.0"]
+    environment:
+      LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}: ${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: ${LIVEKIT_USE_EXTERNAL_IP:-true}
+        room:
+          empty_timeout: 300
+          departure_timeout: 60
+          max_participants: ${MAX_MEMBERS_PER_ROOM:-20}
+        logging:
+          level: info
+          pion_level: warn
+    ports:
+      - "7880:7880/tcp"
+      - "7881:7881/tcp"
+      - "7882:7882/udp"
+    mem_limit: 512m
+
+  tuomeng-server:
+    build:
+      context: ../../apps/server
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      - livekit
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8780"
+      TUOMENG_ALLOW_DEV_DEFAULTS: "false"
+      LIVEKIT_URL: "http://livekit:7880"
+      LIVEKIT_PUBLIC_URL: "${LIVEKIT_PUBLIC_URL:-auto}"
+      LIVEKIT_PUBLIC_PORT: "${LIVEKIT_PUBLIC_PORT:-7880}"
+      LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:?LIVEKIT_API_KEY is required}"
+      LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:?LIVEKIT_API_SECRET is required}"
+      SESSION_SIGNING_SECRET: "${SESSION_SIGNING_SECRET:?SESSION_SIGNING_SECRET is required}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      ROOM_CREATE_SECRET: "${ROOM_CREATE_SECRET:-}"
+      MAX_MEMBERS_PER_ROOM: "${MAX_MEMBERS_PER_ROOM:-20}"
+      MAX_ACTIVE_ROOMS: "${MAX_ACTIVE_ROOMS:-500}"
+      SESSION_TTL_SECONDS: "${SESSION_TTL_SECONDS:-900}"
+      SESSION_RENEW_GRACE_SECONDS: "${SESSION_RENEW_GRACE_SECONDS:-300}"
+      LIVEKIT_TOKEN_TTL_SECONDS: "${LIVEKIT_TOKEN_TTL_SECONDS:-900}"
+      JOIN_RATE_LIMIT_WINDOW_MS: "${JOIN_RATE_LIMIT_WINDOW_MS:-60000}"
+      JOIN_RATE_LIMIT_MAX_ATTEMPTS: "${JOIN_RATE_LIMIT_MAX_ATTEMPTS:-20}"
+      TRUST_PROXY: "${TRUST_PROXY:-false}"
+      UPDATES_DIR: "/data/updates"
+    ports:
+      - "${PORT:-8780}:8780/tcp"
+    volumes:
+      - "${UPDATES_HOST_DIR:-../../updates-data}:/data/updates:ro"
+    mem_limit: 256m

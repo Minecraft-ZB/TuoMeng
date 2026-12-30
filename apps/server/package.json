@@ -1,0 +1,26 @@
+{
+  "name": "tuomeng-server",
+  "version": "0.1.0",
+  "private": true,
+  "description": "TuoMeng room, invite, short-lived LiveKit credential, host control, and self-hosted update manifest service",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "start": "node dist/index.js",
+    "dev": "npm run build && node dist/index.js",
+    "test": "npm run build && node --test dist/test/server.test.js",
+    "selftest": "npm run build && node dist/selftest.js",
+    "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
+  },
+  "dependencies": {
+    "livekit-server-sdk": "^2.21.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}

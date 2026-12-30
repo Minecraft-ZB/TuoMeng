@@ -1,0 +1,40 @@
+# 《托梦》（TuoMeng）单节点 LiveKit Server 配置模板
+#
+# 说明：
+#   1. 本文件仅为开源通用模板，不包含任何真实密钥或私有服务器地址。
+#   2. 如需自定义挂载，请复制到 .gitignore 忽略目录（如 deploy/local/livekit.yaml）后修改。
+#   3. 面向 2G 内存单节点 VPS：默认采用单 UDP 复用端口 7882，减少容器端口映射开销；
+#      若在 Linux 宿主机使用 host 网络模式，也可按下方注释切换为收敛 UDP 端口段 50000-50100。
+
+port: 7880
+bind_addresses:
+  - "0.0.0.0"
+
+rtc:
+  # WebRTC TCP 兜底端口（建议防火墙放行 7881/tcp）
+  tcp_port: 7881
+  # Docker 桥接与 2G 轻量 VPS 推荐：单 UDP 复用端口（防火墙仅需放行 7882/udp）
+  udp_port: 7882
+  # 如在 Linux 宿主机使用 network_mode: host 或裸机运行，可注释 udp_port 并启用收敛端口段：
+  # port_range_start: 50000
+  # port_range_end: 50100
+  # 公网单节点 VPS 设为 true 以自动通告公网 IP；本机/局域网调试设为 false
+  use_external_ip: true
+  # 若无法自动探测公网 IP，可取消注释并填写你的节点公网 IP（示例使用 RFC 5737 保留地址）
+  # node_ip: 203.0.113.10
+
+room:
+  # 空房自动清理时间（秒）
+  empty_timeout: 300
+  departure_timeout: 60
+  # 单房最大人数（可按需调整，默认 20）
+  max_participants: 20
+
+# 请替换为随机生成的 API Key 与至少 32 字符的 API Secret（可通过 `livekit-server generate-keys` 生成）
+# 严禁在公网使用 devkey / secret！
+keys:
+  replace_with_your_livekit_api_key: replace_with_at_least_32_char_random_livekit_secret
+
+logging:
+  level: info
+  pion_level: warn

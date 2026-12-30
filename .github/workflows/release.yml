@@ -1,0 +1,579 @@
+name: Release (Draft Pre-Release & Signed Update Bundle)
+
+# Triggered ONLY by version tags (v*) or explicit manual dispatch.
+# Always creates a DRAFT release — never auto-publishes directly to friends.
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'SemVer version (e.g. 0.1.1)'
+        required: true
+        type: string
+      build_number:
+        description: 'Monotonic integer build number (e.g. 2)'
+        required: true
+        type: string
+      channel:
+        description: 'Release channel (test keys and friends-beta/stable keys are strictly isolated)'
+        required: true
+        default: 'test'
+        type: choice
+        options:
+          - test
+          - beta
+          - friends-beta
+          - stable
+      notes:
+        description: 'Release notes summary'
+        required: false
+        default: 'Draft release build'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-release:
+    name: Pre-Release Gate & Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      build_number: ${{ steps.meta.outputs.build_number }}
+      channel: ${{ steps.meta.outputs.channel }}
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+      notes: ${{ steps.meta.outputs.notes }}
+      has_client: ${{ steps.meta.outputs.has_client }}
+      update_pubkey: ${{ steps.meta.outputs.update_pubkey }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Mandatory Shift Left hygiene & update verification gate
+        run: |
+          node scripts/hygiene-check.mjs --all
+          node --test packaging/updates/*.test.mjs
+
+      - name: Resolve release parameters & channel-isolated public key
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_BUILD_NUMBER: ${{ inputs.build_number }}
+          INPUT_CHANNEL: ${{ inputs.channel }}
+          INPUT_NOTES: ${{ inputs.notes }}
+          TEST_PUBKEY: ${{ vars.TUOMENG_TEST_UPDATE_PUBKEY }}
+          RELEASE_PUBKEY: ${{ vars.TUOMENG_RELEASE_UPDATE_PUBKEY }}
+        run: |
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            VERSION="$INPUT_VERSION"
+            BUILD_NUMBER="$INPUT_BUILD_NUMBER"
+            CHANNEL="$INPUT_CHANNEL"
+            NOTES="$INPUT_NOTES"
+            TAG_NAME="v${VERSION}"
+          else
+            TAG_NAME="${GITHUB_REF_NAME}"
+            VERSION="${TAG_NAME#v}"
+            if [ -f apps/client/pubspec.yaml ]; then
+              RAW_VER=$(grep -E '^\s*version:' apps/client/pubspec.yaml | head -n1 | awk '{print $2}')
+              BUILD_NUMBER="${RAW_VER#*+}"
+              [ "$BUILD_NUMBER" = "$RAW_VER" ] && BUILD_NUMBER="1"
+            else
+              BUILD_NUMBER="1"
+            fi
+            if [[ "$VERSION" == *"-test"* ]]; then
+              CHANNEL="test"
+            elif [[ "$VERSION" == *"-beta"* || "$VERSION" == *"-rc"* ]]; then
+              CHANNEL="beta"
+            else
+              CHANNEL="stable"
+            fi
+            NOTES="Tagged release ${TAG_NAME}"
+          fi
+
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid SemVer version: $VERSION" >&2
+            exit 1
+          fi
+          if ! [[ "$BUILD_NUMBER" =~ ^[0-9]+$ ]] || [ "$BUILD_NUMBER" -lt 1 ]; then
+            echo "Invalid build_number: $BUILD_NUMBER" >&2
+            exit 1
+          fi
+
+          HAS_CLIENT="false"
+          [ -f apps/client/pubspec.yaml ] && HAS_CLIENT="true"
+
+          # Strictly separate test vs friends-beta/beta/stable update public keys
+          if [ "$CHANNEL" = "test" ]; then
+            PUBKEY="$TEST_PUBKEY"
+          else
+            PUBKEY="$RELEASE_PUBKEY"
+          fi
+
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "build_number=${BUILD_NUMBER}" >> "$GITHUB_OUTPUT"
+          echo "channel=${CHANNEL}" >> "$GITHUB_OUTPUT"
+          echo "tag_name=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          echo "has_client=${HAS_CLIENT}" >> "$GITHUB_OUTPUT"
+          echo "update_pubkey=${PUBKEY}" >> "$GITHUB_OUTPUT"
+          {
+            echo "notes<<EOF_NOTES"
+            printf '%s\n' "$NOTES"
+            echo "EOF_NOTES"
+          } >> "$GITHUB_OUTPUT"
+
+  release-windows:
+    name: Build Windows x64 Installer
+    needs: prepare-release
+    if: needs.prepare-release.outputs.has_client == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Flutter Windows Release
+        working-directory: apps/client
+        shell: pwsh
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare-release.outputs.build_number }}
+          UPDATE_CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+          UPDATE_PUBKEY: ${{ needs.prepare-release.outputs.update_pubkey }}
+        run: |
+          flutter pub get
+          $argsList = @(
+            "build", "windows", "--release",
+            "--build-name=$env:APP_VERSION",
+            "--build-number=$env:BUILD_NUMBER",
+            "--dart-define=TUOMENG_UPDATE_CHANNEL=$env:UPDATE_CHANNEL"
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:UPDATE_PUBKEY)) {
+            $argsList += "--dart-define=TUOMENG_UPDATE_PUBKEY=$env:UPDATE_PUBKEY"
+          }
+          & flutter @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Inno Setup (iscc) is installed
+        shell: pwsh
+        run: |
+          $hasIscc = (Get-Command iscc -ErrorAction SilentlyContinue) -or
+            (Test-Path (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"))
+          if (-not $hasIscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package Windows Setup EXE + Portable ZIP + SHA256SUMS
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File packaging/windows/package-windows.ps1 `
+            -Version "${{ needs.prepare-release.outputs.version }}" `
+            -SourceDir "apps/client/build/windows/x64/runner/Release" `
+            -OutputDir "updates-staging/release-windows" `
+            -RequireInnoSetup
+
+      - name: Upload Windows Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: updates-staging/release-windows/*
+          retention-days: 14
+
+  release-android:
+    name: Build Android Universal APK
+    needs: prepare-release
+    if: needs.prepare-release.outputs.has_client == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Configure channel-isolated Android signing keystore
+        id: sign
+        shell: bash
+        env:
+          CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+          TEST_KS_B64: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 }}
+          TEST_KS_PASS: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
+          TEST_KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
+          TEST_KEY_PASS: ${{ secrets.ANDROID_TEST_KEY_PASSWORD }}
+          REL_KS_B64: ${{ secrets.ANDROID_RELEASE_KEYSTORE_BASE64 }}
+          REL_KS_PASS: ${{ secrets.ANDROID_RELEASE_KEYSTORE_PASSWORD }}
+          REL_KEY_ALIAS: ${{ secrets.ANDROID_RELEASE_KEY_ALIAS }}
+          REL_KEY_PASS: ${{ secrets.ANDROID_RELEASE_KEY_PASSWORD }}
+        run: |
+          if [ "$CHANNEL" = "test" ]; then
+            KS_B64="$TEST_KS_B64"
+            KS_PASS="$TEST_KS_PASS"
+            KEY_ALIAS="$TEST_KEY_ALIAS"
+            KEY_PASS="$TEST_KEY_PASS"
+            SIGN_LABEL="test-keystore"
+          else
+            KS_B64="$REL_KS_B64"
+            KS_PASS="$REL_KS_PASS"
+            KEY_ALIAS="$REL_KEY_ALIAS"
+            KEY_PASS="$REL_KEY_PASS"
+            SIGN_LABEL="release-keystore"
+          fi
+
+          CERT_SHA256=""
+          if [ -n "$KS_B64" ]; then
+            mkdir -p "$RUNNER_TEMP/android-signing"
+            KS_PATH="$RUNNER_TEMP/android-signing/${CHANNEL}.jks"
+            printf '%s' "$KS_B64" | base64 -d > "$KS_PATH"
+            echo "TUOMENG_ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "TUOMENG_ANDROID_STORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
+            echo "TUOMENG_ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "TUOMENG_ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+            echo "TUOMENG_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+            CERT_SHA256=$(keytool -list -v -keystore "$KS_PATH" -storepass "$KS_PASS" -alias "$KEY_ALIAS" 2>/dev/null \
+              | awk -F'SHA256: ' '/SHA256:/ {gsub(/:/, "", $2); print tolower($2); exit}')
+            echo "mode=${SIGN_LABEL}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=fallback-debug-signing" >> "$GITHUB_OUTPUT"
+          fi
+          echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Build Android Release APK
+        working-directory: apps/client
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare-release.outputs.build_number }}
+          UPDATE_CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+          UPDATE_PUBKEY: ${{ needs.prepare-release.outputs.update_pubkey }}
+        run: |
+          flutter pub get
+          EXTRA_DEFINES=(
+            "--build-name=${APP_VERSION}"
+            "--build-number=${BUILD_NUMBER}"
+            "--dart-define=TUOMENG_UPDATE_CHANNEL=${UPDATE_CHANNEL}"
+          )
+          if [ -n "$UPDATE_PUBKEY" ]; then
+            EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${UPDATE_PUBKEY}")
+          fi
+          flutter build apk --release "${EXTRA_DEFINES[@]}"
+
+      - name: Stage APK, SHA256SUMS & hygiene check
+        shell: bash
+        run: |
+          mkdir -p updates-staging/release-android
+          VER="${{ needs.prepare-release.outputs.version }}"
+          APK_NAME="TuoMeng-${VER}-android-universal.apk"
+          cp apps/client/build/app/outputs/flutter-apk/app-release.apk "updates-staging/release-android/${APK_NAME}"
+          (cd updates-staging/release-android && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
+          cat > updates-staging/release-android/android-meta.json <<EOF
+          {
+            "filename": "${APK_NAME}",
+            "signingMode": "${{ steps.sign.outputs.mode }}",
+            "signingCertSha256": "${{ steps.sign.outputs.cert_sha256 }}"
+          }
+          EOF
+          node scripts/hygiene-check.mjs --dir updates-staging/release-android
+
+      - name: Cleanup Android signing files
+        if: always()
+        shell: bash
+        run: |
+          rm -f apps/client/android/key.properties
+          rm -rf "$RUNNER_TEMP/android-signing"
+
+      - name: Upload Android Release Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android-universal
+          path: updates-staging/release-android/*
+          retention-days: 14
+
+  release-ios:
+    name: Build iOS (Unsigned Verification when Apple Secrets Missing)
+    needs: prepare-release
+    if: needs.prepare-release.outputs.has_client == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build iOS unsigned release & simulator debug (does not block Windows/Android)
+        working-directory: apps/client
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare-release.outputs.build_number }}
+          UPDATE_CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+          UPDATE_PUBKEY: ${{ needs.prepare-release.outputs.update_pubkey }}
+          HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' }}
+        run: |
+          flutter pub get
+          EXTRA_DEFINES=(
+            "--build-name=${APP_VERSION}"
+            "--build-number=${BUILD_NUMBER}"
+            "--dart-define=TUOMENG_UPDATE_CHANNEL=${UPDATE_CHANNEL}"
+          )
+          if [ -n "$UPDATE_PUBKEY" ]; then
+            EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${UPDATE_PUBKEY}")
+          fi
+          flutter build ios --release --no-codesign "${EXTRA_DEFINES[@]}"
+          flutter build ios --simulator --debug "${EXTRA_DEFINES[@]}"
+
+      - name: Package iOS unsigned archive & status metadata
+        shell: bash
+        env:
+          HAS_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE_P12_BASE64 != '' }}
+        run: |
+          mkdir -p updates-staging/release-ios
+          VER="${{ needs.prepare-release.outputs.version }}"
+          (cd apps/client/build/ios/iphoneos && zip -qr "../../../../../updates-staging/release-ios/TuoMeng-${VER}-ios-release-unsigned.app.zip" Runner.app)
+          (cd updates-staging/release-ios && shasum -a 256 *.zip > SHA256SUMS.txt)
+          cat > updates-staging/release-ios/ios-status.json <<EOF
+          {
+            "version": "${VER}",
+            "signedIpaProduced": false,
+            "unsignedReleaseVerified": true,
+            "simulatorDebugVerified": true,
+            "appleSecretsConfigured": ${HAS_APPLE_CERT},
+            "gap": "Missing Apple Developer signing certificate / Provisioning Profile / App Store Connect API Key for TestFlight IPA upload."
+          }
+          EOF
+          node scripts/hygiene-check.mjs --dir updates-staging/release-ios
+
+      - name: Upload iOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: updates-staging/release-ios/*
+          retention-days: 14
+
+  assemble-draft-release:
+    name: Verify Hashes, Sign Update Bundle & Create Draft Release
+    needs: [prepare-release, release-windows, release-android, release-ios]
+    if: always() && needs.prepare-release.result == 'success'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Download succeeded platform artifacts independently
+        uses: actions/download-artifact@v4
+        with:
+          path: updates-staging/incoming
+          merge-multiple: false
+
+      - name: Verify artifact hashes, build signed update manifest bundle & hygiene-check
+        id: bundle
+        shell: bash
+        env:
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare-release.outputs.build_number }}
+          CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+          RELEASE_NOTES: ${{ needs.prepare-release.outputs.notes }}
+          WIN_RESULT: ${{ needs.release-windows.result }}
+          ANDROID_RESULT: ${{ needs.release-android.result }}
+          IOS_RESULT: ${{ needs.release-ios.result }}
+          TEST_SIGNING_KEY: ${{ secrets.TUOMENG_TEST_UPDATE_SIGNING_PRIVATE_KEY }}
+          RELEASE_SIGNING_KEY: ${{ secrets.TUOMENG_RELEASE_UPDATE_SIGNING_PRIVATE_KEY }}
+          TESTFLIGHT_URL: ${{ vars.TUOMENG_TESTFLIGHT_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p updates-staging/release-assets updates-staging/update-repo
+
+          WIN_SETUP=""
+          WIN_SHA=""
+          if [ "$WIN_RESULT" = "success" ] && [ -d updates-staging/incoming/release-windows-x64 ]; then
+            (cd updates-staging/incoming/release-windows-x64 && sha256sum -c SHA256SUMS.txt)
+            cp updates-staging/incoming/release-windows-x64/*.exe updates-staging/release-assets/ 2>/dev/null || true
+            cp updates-staging/incoming/release-windows-x64/*.zip updates-staging/release-assets/ 2>/dev/null || true
+            WIN_SETUP=$(ls updates-staging/incoming/release-windows-x64/*-setup.exe 2>/dev/null | head -n1 || true)
+            if [ -n "$WIN_SETUP" ]; then
+              WIN_SHA=$(sha256sum "$WIN_SETUP" | awk '{print $1}')
+            fi
+          fi
+
+          ANDROID_APK=""
+          ANDROID_SHA=""
+          ANDROID_CERT_SHA=""
+          ANDROID_SIGN_MODE="not-built"
+          if [ "$ANDROID_RESULT" = "success" ] && [ -d updates-staging/incoming/release-android-universal ]; then
+            (cd updates-staging/incoming/release-android-universal && sha256sum -c SHA256SUMS.txt)
+            cp updates-staging/incoming/release-android-universal/*.apk updates-staging/release-assets/ 2>/dev/null || true
+            ANDROID_APK=$(ls updates-staging/incoming/release-android-universal/*.apk 2>/dev/null | head -n1 || true)
+            if [ -n "$ANDROID_APK" ]; then
+              ANDROID_SHA=$(sha256sum "$ANDROID_APK" | awk '{print $1}')
+            fi
+            if [ -f updates-staging/incoming/release-android-universal/android-meta.json ]; then
+              ANDROID_CERT_SHA=$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m.signingCertSha256||'');" updates-staging/incoming/release-android-universal/android-meta.json)
+              ANDROID_SIGN_MODE=$(node -e "const m=JSON.parse(require('fs').readFileSync(process.argv[1],'utf8')); console.log(m.signingMode||'unknown');" updates-staging/incoming/release-android-universal/android-meta.json)
+            fi
+          fi
+
+          if [ "$IOS_RESULT" = "success" ] && [ -d updates-staging/incoming/release-ios ]; then
+            (cd updates-staging/incoming/release-ios && sha256sum -c SHA256SUMS.txt)
+            cp updates-staging/incoming/release-ios/*.zip updates-staging/release-assets/ 2>/dev/null || true
+          fi
+
+          # Combined SHA256SUMS for all release binaries
+          if ls updates-staging/release-assets/* >/dev/null 2>&1; then
+            (cd updates-staging/release-assets && sha256sum * > SHA256SUMS.txt)
+          fi
+
+          # Select channel-isolated Ed25519 private signing key
+          if [ "$CHANNEL" = "test" ]; then
+            SIGNING_KEY="$TEST_SIGNING_KEY"
+          else
+            SIGNING_KEY="$RELEASE_SIGNING_KEY"
+          fi
+
+          MANIFEST_STATUS="skipped (signing secret not configured for channel '${CHANNEL}')"
+          if [ -n "$SIGNING_KEY" ] && { [ -n "$WIN_SETUP" ] || [ -n "$ANDROID_APK" ] || [ "$IOS_RESULT" = "success" ]; }; then
+            PUB_ARGS=(
+              "--channel" "$CHANNEL"
+              "--updates-dir" "updates-staging/update-repo"
+              "--version" "$APP_VERSION"
+              "--build-number" "$BUILD_NUMBER"
+              "--notes" "$RELEASE_NOTES"
+            )
+            if [ -n "$WIN_SETUP" ]; then
+              PUB_ARGS+=("--windows-file" "$WIN_SETUP" "--windows-sha256" "$WIN_SHA")
+            fi
+            if [ -n "$ANDROID_APK" ]; then
+              PUB_ARGS+=("--android-file" "$ANDROID_APK" "--android-sha256" "$ANDROID_SHA")
+              if [ -n "$ANDROID_CERT_SHA" ]; then
+                PUB_ARGS+=("--android-cert-sha256" "$ANDROID_CERT_SHA")
+              fi
+            fi
+            if [ "$IOS_RESULT" = "success" ]; then
+              PUB_ARGS+=("--include-ios" "--ios-testflight-url" "${TESTFLIGHT_URL:-}")
+            fi
+
+            TUOMENG_UPDATE_SIGNING_PRIVATE_KEY="$SIGNING_KEY" \
+              node packaging/updates/publish-release.mjs "${PUB_ARGS[@]}"
+
+            # Derive raw 32-byte Base64 public key from private key in memory to self-verify
+            DERIVED_PUBKEY=$(TUOMENG_UPDATE_SIGNING_PRIVATE_KEY="$SIGNING_KEY" node --input-type=module -e "
+              import { loadPrivateKeyFromFileOrEnv, exportRawPublicKeyBase64 } from './packaging/updates/crypto-utils.mjs';
+              const { publicKey } = loadPrivateKeyFromFileOrEnv(null, process.env.TUOMENG_UPDATE_SIGNING_PRIVATE_KEY);
+              console.log(exportRawPublicKeyBase64(publicKey));
+            ")
+            node packaging/updates/verify-manifest.mjs \
+              --channel-dir "updates-staging/update-repo/${CHANNEL}" \
+              --pubkey "$DERIVED_PUBKEY"
+
+            tar -czf "updates-staging/release-assets/TuoMeng-${APP_VERSION}-${CHANNEL}-update-bundle.tar.gz" \
+              -C updates-staging/update-repo "${CHANNEL}"
+            MANIFEST_STATUS="signed & verified (Ed25519 + SHA-256)"
+          fi
+
+          # Final Shift Left hygiene gate on all outgoing release files
+          node scripts/hygiene-check.mjs --dir updates-staging/release-assets
+
+          cat > updates-staging/release-notes.md <<EOF
+          ## 托梦（TuoMeng）Draft 预发布：v${APP_VERSION}+${BUILD_NUMBER}（渠道：\`${CHANNEL}\`）
+
+          > **安全提醒**：本 Release 默认以 **Draft（草稿）预发布** 创建，不会自动推送给好友。请核对以下各平台构建状态与校验和后，再决定是否上传至自托管更新目录或公开 Release。
+
+          ### 变更说明
+          ${RELEASE_NOTES}
+
+          ### 各平台独立构建状态（单端失败不影响其余平台）
+
+          | 平台 | 构建状态 | 备注 / 缺口 |
+          | :--- | :--- | :--- |
+          | Windows x64 (`.exe` + `.zip`) | \`${WIN_RESULT}\` | 非管理员 `{localappdata}\\TuoMeng` 安装，支持 `/SILENT` 覆盖升级 |
+          | Android Universal (`.apk`) | \`${ANDROID_RESULT}\` | 签名模式：\`${ANDROID_SIGN_MODE}\`（测试签名与正式内测签名物理隔离） |
+          | iOS | \`${IOS_RESULT}\` | 仅跑无签名 Release + 模拟器 Debug 验证；TestFlight/真机签名待配置 Apple Developer 证书后补齐 |
+          | 自托管更新清单包 | \`${MANIFEST_STATUS}\` | 校验 \`manifest.sig\` + \`sha256\` + \`fileSignatureEd25519\` |
+          EOF
+
+          cat updates-staging/release-notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload assembled update bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuomeng-draft-release-${{ needs.prepare-release.outputs.channel }}-v${{ needs.prepare-release.outputs.version }}
+          path: updates-staging/release-assets/*
+          retention-days: 30
+
+      - name: Create or update GitHub DRAFT Release (never auto-publish)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG_NAME: ${{ needs.prepare-release.outputs.tag_name }}
+          APP_VERSION: ${{ needs.prepare-release.outputs.version }}
+          BUILD_NUMBER: ${{ needs.prepare-release.outputs.build_number }}
+          CHANNEL: ${{ needs.prepare-release.outputs.channel }}
+        run: |
+          set -euo pipefail
+          TITLE="TuoMeng v${APP_VERSION}+${BUILD_NUMBER} (${CHANNEL} draft)"
+          ASSET_FILES=()
+          if [ -d updates-staging/release-assets ]; then
+            while IFS= read -r -d '' f; do
+              ASSET_FILES+=("$f")
+            done < <(find updates-staging/release-assets -maxdepth 1 -type f -print0)
+          fi
+
+          if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            gh release edit "$TAG_NAME" --draft --title "$TITLE" --notes-file updates-staging/release-notes.md
+            if [ "${#ASSET_FILES[@]}" -gt 0 ]; then
+              gh release upload "$TAG_NAME" "${ASSET_FILES[@]}" --clobber
+            fi
+          else
+            # Always --draft so no release goes live without manual human confirmation
+            GH_ARGS=(release create "$TAG_NAME" --draft --title "$TITLE" --notes-file updates-staging/release-notes.md)
+            if [ "$CHANNEL" != "stable" ]; then
+              GH_ARGS+=(--prerelease)
+            fi
+            if [ "${#ASSET_FILES[@]}" -gt 0 ]; then
+              GH_ARGS+=("${ASSET_FILES[@]}")
+            fi
+            gh "${GH_ARGS[@]}"
+          fi
+
+      - name: Fail only if every client build platform failed
+        if: needs.prepare-release.outputs.has_client == 'true'
+        shell: bash
+        env:
+          WIN_RESULT: ${{ needs.release-windows.result }}
+          ANDROID_RESULT: ${{ needs.release-android.result }}
+          IOS_RESULT: ${{ needs.release-ios.result }}
+        run: |
+          if [ "$WIN_RESULT" != "success" ] && [ "$ANDROID_RESULT" != "success" ] && [ "$IOS_RESULT" != "success" ]; then
+            echo "All platform builds failed." >&2
+            exit 1
+          fi

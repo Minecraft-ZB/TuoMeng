@@ -1,0 +1,310 @@
+name: CI
+
+# Normal pushes and pull requests NEVER publish a public release or push updates to friends.
+on:
+  push:
+    branches:
+      - '**'
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  detect-components:
+    name: Detect Workspace Components
+    runs-on: ubuntu-latest
+    outputs:
+      has_server: ${{ steps.check.outputs.has_server }}
+      has_client: ${{ steps.check.outputs.has_client }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: bash
+        run: |
+          if [ -f apps/server/package.json ]; then
+            echo "has_server=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_server=false" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f apps/client/pubspec.yaml ]; then
+            echo "has_client=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_client=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  hygiene-and-tests:
+    name: Hygiene Check, Update Tests & Server Tests
+    needs: detect-components
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - name: Run Shift Left open-source hygiene check
+        run: node scripts/hygiene-check.mjs --all
+
+      - name: Run hygiene & two-version update regression tests
+        run: node --test packaging/updates/*.test.mjs
+
+      - name: Run local release drill (isolated staging)
+        run: node scripts/release-local-drill.mjs
+
+      - name: Install and test server (when apps/server exists)
+        if: needs.detect-components.outputs.has_server == 'true'
+        working-directory: apps/server
+        run: |
+          npm ci
+          npm test
+
+  flutter-analyze-test:
+    name: Flutter Analyze & Unit/Widget Tests
+    needs: detect-components
+    if: needs.detect-components.outputs.has_client == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Flutter pub get, analyze & test
+        working-directory: apps/client
+        run: |
+          flutter pub get
+          flutter analyze
+          flutter test
+
+  build-windows:
+    name: Build Windows x64 (CI Test Artifact)
+    needs: [detect-components, hygiene-and-tests]
+    if: needs.detect-components.outputs.has_client == 'true'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Read app version from pubspec.yaml
+        id: ver
+        shell: pwsh
+        run: |
+          $line = Select-String -Path "apps/client/pubspec.yaml" -Pattern '^\s*version:\s*([0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?)(?:\+([0-9]+))?' | Select-Object -First 1
+          if (-not $line) { throw "Could not parse version from apps/client/pubspec.yaml" }
+          $appVer = $line.Matches[0].Groups[1].Value
+          $buildNo = if ($line.Matches[0].Groups[2].Success) { $line.Matches[0].Groups[2].Value } else { "1" }
+          "version=$appVer" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "build_number=$buildNo" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Build Flutter Windows Release (test channel only)
+        working-directory: apps/client
+        shell: pwsh
+        env:
+          TUOMENG_TEST_UPDATE_PUBKEY: ${{ vars.TUOMENG_TEST_UPDATE_PUBKEY }}
+        run: |
+          flutter pub get
+          $argsList = @(
+            "build", "windows", "--release",
+            "--dart-define=TUOMENG_UPDATE_CHANNEL=test"
+          )
+          if (-not [string]::IsNullOrWhiteSpace($env:TUOMENG_TEST_UPDATE_PUBKEY)) {
+            $argsList += "--dart-define=TUOMENG_UPDATE_PUBKEY=$($env:TUOMENG_TEST_UPDATE_PUBKEY)"
+          }
+          & flutter @argsList
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure Inno Setup (iscc) is available
+        shell: pwsh
+        run: |
+          $hasIscc = (Get-Command iscc -ErrorAction SilentlyContinue) -or
+            (Test-Path (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"))
+          if (-not $hasIscc) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package portable ZIP, Inno Setup EXE & run artifact hygiene scan
+        shell: pwsh
+        run: |
+          powershell -ExecutionPolicy Bypass -File packaging/windows/package-windows.ps1 `
+            -Version "${{ steps.ver.outputs.version }}" `
+            -SourceDir "apps/client/build/windows/x64/runner/Release" `
+            -OutputDir "updates-staging/windows-ci" `
+            -RequireInnoSetup
+
+      - name: Upload Windows CI Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuomeng-windows-x64-ci-${{ steps.ver.outputs.version }}
+          path: updates-staging/windows-ci/*
+          retention-days: 14
+
+  build-android:
+    name: Build Android APK (CI Test Signing Isolated)
+    needs: [detect-components, hygiene-and-tests]
+    if: needs.detect-components.outputs.has_client == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Read app version from pubspec.yaml
+        id: ver
+        shell: bash
+        run: |
+          RAW_VER=$(grep -E '^\s*version:' apps/client/pubspec.yaml | head -n1 | awk '{print $2}')
+          APP_VER="${RAW_VER%%+*}"
+          echo "version=${APP_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Prepare test-only Android signing config (strictly isolated from friends-beta release keystore)
+        shell: bash
+        env:
+          ANDROID_TEST_KEYSTORE_BASE64: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 }}
+          ANDROID_TEST_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
+          ANDROID_TEST_KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
+          ANDROID_TEST_KEY_PASSWORD: ${{ secrets.ANDROID_TEST_KEY_PASSWORD }}
+        run: |
+          if [ -n "$ANDROID_TEST_KEYSTORE_BASE64" ]; then
+            mkdir -p "$RUNNER_TEMP/android-test-signing"
+            KS_PATH="$RUNNER_TEMP/android-test-signing/test.jks"
+            printf '%s' "$ANDROID_TEST_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            echo "TUOMENG_ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
+            echo "TUOMENG_ANDROID_STORE_PASSWORD=$ANDROID_TEST_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+            echo "TUOMENG_ANDROID_KEY_ALIAS=$ANDROID_TEST_KEY_ALIAS" >> "$GITHUB_ENV"
+            echo "TUOMENG_ANDROID_KEY_PASSWORD=$ANDROID_TEST_KEY_PASSWORD" >> "$GITHUB_ENV"
+            echo "TUOMENG_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
+            echo "Android CI signing mode: test keystore (isolated from release)" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "Android CI signing mode: debug-signing fallback (ANDROID_TEST_KEYSTORE_BASE64 not configured)" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Build Android Release APK
+        working-directory: apps/client
+        shell: bash
+        env:
+          TUOMENG_TEST_UPDATE_PUBKEY: ${{ vars.TUOMENG_TEST_UPDATE_PUBKEY }}
+        run: |
+          flutter pub get
+          EXTRA_DEFINES=("--dart-define=TUOMENG_UPDATE_CHANNEL=test")
+          if [ -n "$TUOMENG_TEST_UPDATE_PUBKEY" ]; then
+            EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${TUOMENG_TEST_UPDATE_PUBKEY}")
+          fi
+          flutter build apk --release "${EXTRA_DEFINES[@]}"
+
+      - name: Stage APK, compute SHA-256 & scan artifact hygiene
+        shell: bash
+        run: |
+          mkdir -p updates-staging/android-ci
+          APK_NAME="TuoMeng-${{ steps.ver.outputs.version }}-android-universal.apk"
+          cp apps/client/build/app/outputs/flutter-apk/app-release.apk "updates-staging/android-ci/${APK_NAME}"
+          (cd updates-staging/android-ci && sha256sum "${APK_NAME}" > SHA256SUMS.txt)
+          node scripts/hygiene-check.mjs --dir updates-staging/android-ci
+
+      - name: Cleanup temporary test signing material
+        if: always()
+        shell: bash
+        run: |
+          rm -f apps/client/android/key.properties
+          rm -rf "$RUNNER_TEMP/android-test-signing"
+
+      - name: Upload Android CI APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuomeng-android-apk-ci-${{ steps.ver.outputs.version }}
+          path: updates-staging/android-ci/*
+          retention-days: 14
+
+  build-ios-unsigned:
+    name: Build iOS (Release No-Codesign + Simulator Debug)
+    needs: [detect-components, hygiene-and-tests]
+    if: needs.detect-components.outputs.has_client == 'true'
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Read app version from pubspec.yaml
+        id: ver
+        shell: bash
+        run: |
+          RAW_VER=$(grep -E '^\s*version:' apps/client/pubspec.yaml | head -n1 | awk '{print $2}')
+          APP_VER="${RAW_VER%%+*}"
+          echo "version=${APP_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build iOS Release (--no-codesign) and Simulator Debug
+        working-directory: apps/client
+        shell: bash
+        env:
+          TUOMENG_TEST_UPDATE_PUBKEY: ${{ vars.TUOMENG_TEST_UPDATE_PUBKEY }}
+        run: |
+          flutter pub get
+          EXTRA_DEFINES=("--dart-define=TUOMENG_UPDATE_CHANNEL=test")
+          if [ -n "$TUOMENG_TEST_UPDATE_PUBKEY" ]; then
+            EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${TUOMENG_TEST_UPDATE_PUBKEY}")
+          fi
+          flutter build ios --release --no-codesign "${EXTRA_DEFINES[@]}"
+          flutter build ios --simulator --debug "${EXTRA_DEFINES[@]}"
+
+      - name: Package iOS unsigned/simulator artifacts & emit honest build summary
+        shell: bash
+        run: |
+          mkdir -p updates-staging/ios-ci
+          VER="${{ steps.ver.outputs.version }}"
+          (cd apps/client/build/ios/iphoneos && zip -qr "../../../../../updates-staging/ios-ci/TuoMeng-${VER}-ios-release-unsigned.app.zip" Runner.app)
+          (cd apps/client/build/ios/iphonesimulator && zip -qr "../../../../../updates-staging/ios-ci/TuoMeng-${VER}-ios-simulator-debug.app.zip" Runner.app)
+          (cd updates-staging/ios-ci && shasum -a 256 *.zip > SHA256SUMS.txt)
+
+          cat > updates-staging/ios-ci/IOS_BUILD_SUMMARY.md <<'EOF'
+          # iOS CI 构建状态摘要（区分模拟器 / 无签名 / TestFlight 缺口）
+
+          - **iOS Simulator Debug (`--simulator --debug`)**：已编译通过（可用于 macOS Xcode Simulator 界面与非硬件逻辑验证，不等同真机麦克风/锁屏后台语音实测）。
+          - **iOS Release 无签名 (`--release --no-codesign`)**：已编译通过（验证了 Flutter + LiveKit/WebRTC + 原生 Pod 链接与 Release 构建，但无苹果签名，不可直接装入未越狱 iPhone）。
+          - **正式签名与 TestFlight 缺口**：尚未配置 Apple Developer 账号、Distribution 证书（`.p12`）、Provisioning Profile 与 App Store Connect API Key，因此当前未产出可分发 `.ipa`，也未完成 iPhone 真机锁屏/来电恢复验收。
+          EOF
+
+          cat updates-staging/ios-ci/IOS_BUILD_SUMMARY.md >> "$GITHUB_STEP_SUMMARY"
+          node scripts/hygiene-check.mjs --dir updates-staging/ios-ci
+
+      - name: Upload iOS Unsigned & Simulator Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: tuomeng-ios-unsigned-ci-${{ steps.ver.outputs.version }}
+          path: updates-staging/ios-ci/*
+          retention-days: 14

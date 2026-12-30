@@ -1,0 +1,206 @@
+import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
+import type { RoomRole } from './security.js';
+import { Errors } from './errors.js';
+
+export interface IssueLiveKitTokenParams {
+  roomId: string;
+  participantId: string;
+  nickname: string;
+  role: RoomRole;
+  isHostMuted: boolean;
+  ttlSeconds: number;
+}
+
+export interface LiveKitGateway {
+  isReady(): Promise<boolean>;
+  ensureRoom(roomId: string, maxParticipants: number): Promise<void>;
+  deleteRoom(roomId: string): Promise<void>;
+  removeParticipant(roomId: string, participantId: string): Promise<void>;
+  setParticipantHostMuted(roomId: string, participantId: string, muted: boolean): Promise<void>;
+  issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string>;
+}
+
+function isNotFoundError(err: unknown): boolean {
+  if (typeof err !== 'object' || err === null) {
+    return false;
+  }
+  const record = err as Record<string, unknown>;
+  if (record.status === 404 || record.statusCode === 404) {
+    return true;
+  }
+  const code = typeof record.code === 'string' ? record.code.toLowerCase() : '';
+  if (code === 'not_found' || code === 'notfound') {
+    return true;
+  }
+  const message = typeof record.message === 'string' ? record.message.toLowerCase() : '';
+  return (
+    message.includes('not found') ||
+    message.includes('does not exist') ||
+    message.includes('participant does not exist') ||
+    message.includes('requested room does not exist')
+  );
+}
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      reject(new Error(`LiveKit request timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref();
+  });
+  try {
+    return await Promise.race([promise, timeoutPromise]);
+  } finally {
+    if (timer) {
+      clearTimeout(timer);
+    }
+  }
+}
+
+export class LiveKitServiceGateway implements LiveKitGateway {
+  private readonly client: RoomServiceClient;
+  private readonly apiKey: string;
+  private readonly apiSecret: string;
+  private readonly healthTimeoutMs: number;
+
+  constructor(
+    internalUrl: string,
+    apiKey: string,
+    apiSecret: string,
+    healthTimeoutMs = 2000,
+  ) {
+    this.apiKey = apiKey;
+    this.apiSecret = apiSecret;
+    this.healthTimeoutMs = healthTimeoutMs;
+    this.client = new RoomServiceClient(internalUrl, apiKey, apiSecret);
+  }
+
+  public async isReady(): Promise<boolean> {
+    try {
+      await withTimeout(this.client.listRooms([]), this.healthTimeoutMs);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  public async ensureRoom(roomId: string, maxParticipants: number): Promise<void> {
+    try {
+      await withTimeout(
+        this.client.createRoom({
+          name: roomId,
+          emptyTimeout: 300,
+          departureTimeout: 60,
+          maxParticipants,
+        }),
+        5000,
+      );
+    } catch {
+      throw Errors.livekitUnavailable();
+    }
+  }
+
+  public async deleteRoom(roomId: string): Promise<void> {
+    try {
+      await withTimeout(this.client.deleteRoom(roomId), 5000);
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        return;
+      }
+      // Best-effort cleanup on leave; do not crash caller
+    }
+  }
+
+  public async removeParticipant(roomId: string, participantId: string): Promise<void> {
+    try {
+      await withTimeout(this.client.removeParticipant(roomId, participantId), 5000);
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        return;
+      }
+      throw Errors.livekitUnavailable();
+    }
+  }
+
+  public async setParticipantHostMuted(
+    roomId: string,
+    participantId: string,
+    muted: boolean,
+  ): Promise<void> {
+    try {
+      await withTimeout(
+        this.client.updateParticipant(roomId, participantId, {
+          permission: {
+            canPublish: !muted,
+            canSubscribe: true,
+            canPublishData: true,
+            canUpdateMetadata: false,
+          },
+        }),
+        5000,
+      );
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        // Participant is not actively connected to LiveKit yet; state + future tokens enforce canPublish.
+        return;
+      }
+      throw Errors.livekitUnavailable();
+    }
+
+    if (!muted) {
+      return;
+    }
+
+    try {
+      const participant = await withTimeout(
+        this.client.getParticipant(roomId, participantId),
+        5000,
+      );
+      const tracks = participant.tracks ?? [];
+      for (const track of tracks) {
+        if (track.sid && !track.muted) {
+          try {
+            await withTimeout(
+              this.client.mutePublishedTrack(roomId, participantId, track.sid, true),
+              5000,
+            );
+          } catch (trackErr) {
+            if (!isNotFoundError(trackErr)) {
+              throw trackErr;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        return;
+      }
+      throw Errors.livekitUnavailable();
+    }
+  }
+
+  public async issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string> {
+    const token = new AccessToken(this.apiKey, this.apiSecret, {
+      identity: params.participantId,
+      name: params.nickname,
+      metadata: JSON.stringify({
+        role: params.role,
+        isHostMuted: params.isHostMuted,
+      }),
+      ttl: params.ttlSeconds,
+    });
+
+    token.addGrant({
+      roomJoin: true,
+      room: params.roomId,
+      roomRecord: false,
+      canPublish: !params.isHostMuted,
+      canSubscribe: true,
+      canPublishData: true,
+      canUpdateOwnMetadata: false,
+    });
+
+    return token.toJwt();
+  }
+}
