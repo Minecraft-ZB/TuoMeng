@@ -133,7 +133,9 @@ if (requireReleaseSigning && releaseSigningCredentials == null) {
 
 android {
     namespace = "io.github.minecraftzb.tuomeng"
-    compileSdk = flutter.compileSdkVersion
+    // 与 permission_handler_android 14.2.1 对齐到 android-37.0（带 minorApiLevel = 0，避免 AGP 9.0.1 找不到 android-37）。
+    compileSdk = 37
+    compileSdkMinor = 0
     ndkVersion = flutter.ndkVersion
 
     compileOptions {

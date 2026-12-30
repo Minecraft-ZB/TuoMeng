@@ -275,8 +275,7 @@ class TuoMengUpdateService extends ChangeNotifier {
   }) async {
     await ensurePackageInfoLoaded();
 
-    final normalizedServer = InviteLinkParser.normalizeServerUrl(serverUrl);
-    if (normalizedServer == null) {
+    if (serverUrl.trim().isEmpty) {
       _state = _state.copyWith(
         phase: UpdateCheckPhase.idle,
         message: '未配置服务器地址，已跳过更新检查',
@@ -284,6 +283,19 @@ class TuoMengUpdateService extends ChangeNotifier {
       _safeNotify();
       return _state;
     }
+
+    final checkedServer = InviteLinkParser.validateServerUrl(serverUrl);
+    if (checkedServer.url == null) {
+      _state = _state.copyWith(
+        phase: UpdateCheckPhase.error,
+        clearAvailableRelease: true,
+        message: checkedServer.error ??
+            TransportSecurityPolicy.publicHttpRejectedMessage,
+      );
+      _safeNotify();
+      return _state;
+    }
+    final normalizedServer = checkedServer.url!;
 
     if (!hasConfiguredPublicKey) {
       _state = _state.copyWith(
@@ -441,12 +453,21 @@ class TuoMengUpdateService extends ChangeNotifier {
       return _state;
     }
 
-    final normalizedServer = InviteLinkParser.normalizeServerUrl(serverUrl);
+    final checkedServer = InviteLinkParser.validateServerUrl(serverUrl);
     final rawUrl = target.url?.trim() ?? '';
     final expectedSha = target.sha256?.trim() ?? '';
     final expectedFileSig = target.fileSignatureEd25519?.trim() ?? '';
-    if (normalizedServer == null ||
-        rawUrl.isEmpty ||
+    if (checkedServer.url == null) {
+      _state = _state.copyWith(
+        phase: UpdateCheckPhase.error,
+        message: checkedServer.error ??
+            TransportSecurityPolicy.publicHttpRejectedMessage,
+      );
+      _safeNotify();
+      return _state;
+    }
+    final normalizedServer = checkedServer.url!;
+    if (rawUrl.isEmpty ||
         expectedSha.isEmpty ||
         expectedFileSig.isEmpty) {
       _state = _state.copyWith(
@@ -457,9 +478,22 @@ class TuoMengUpdateService extends ChangeNotifier {
       return _state;
     }
 
-    final downloadUri = rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
-        ? Uri.parse(rawUrl)
-        : Uri.parse('$normalizedServer${rawUrl.startsWith('/') ? rawUrl : '/$rawUrl'}');
+    final resolvedDownloadUrl =
+        rawUrl.startsWith('http://') || rawUrl.startsWith('https://')
+            ? rawUrl
+            : '$normalizedServer${rawUrl.startsWith('/') ? rawUrl : '/$rawUrl'}';
+    final checkedDownload =
+        TransportSecurityPolicy.validateHttpUri(resolvedDownloadUrl);
+    if (checkedDownload.uri == null) {
+      _state = _state.copyWith(
+        phase: UpdateCheckPhase.error,
+        message: checkedDownload.error ??
+            TransportSecurityPolicy.publicHttpRejectedMessage,
+      );
+      _safeNotify();
+      return _state;
+    }
+    final downloadUri = checkedDownload.uri!;
 
     final filename = downloadUri.pathSegments.isNotEmpty
         ? downloadUri.pathSegments.last

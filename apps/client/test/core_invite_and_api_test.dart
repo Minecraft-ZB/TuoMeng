@@ -229,4 +229,151 @@ void main() {
       ]);
     });
   });
+
+  group('TransportSecurityPolicy (RFC 1918 + loopback cleartext gate)', () {
+    test('allows http/ws for loopback, .local and RFC 1918 private networks', () {
+      const allowedHttp = <String>[
+        'http://localhost:8780',
+        'http://LOCALHOST:8780',
+        'http://127.0.0.1:8780',
+        'http://[::1]:8780',
+        'http://dev-host.local:8780',
+        'http://10.0.0.1:8780',
+        'http://10.0.2.2:8780',
+        'http://10.255.255.254:8780',
+        'http://172.16.0.1:8780',
+        'http://172.24.10.8:8780',
+        'http://172.31.255.254:8780',
+        'http://192.168.0.1:8780',
+        'http://192.168.31.100:8780',
+        'https://voice.example.com',
+        'https://203.0.113.10:8780',
+      ];
+      for (final raw in allowedHttp) {
+        final res = TransportSecurityPolicy.validateHttpUri(raw);
+        expect(res.error, isNull, reason: 'Expected allowed: $raw');
+        expect(res.uri, isNotNull, reason: 'Expected non-null uri: $raw');
+        expect(InviteLinkParser.normalizeServerUrl(raw), isNotNull, reason: raw);
+      }
+
+      const allowedWs = <String>[
+        'ws://localhost:7880',
+        'ws://127.0.0.1:7880',
+        'ws://[::1]:7880',
+        'ws://squad.local:7880',
+        'ws://10.0.0.5:7880',
+        'ws://172.16.1.2:7880',
+        'ws://192.168.1.50:7880',
+        'wss://rtc.example.com:7880',
+        'wss://203.0.113.10:7880',
+      ];
+      for (final raw in allowedWs) {
+        final res = TransportSecurityPolicy.validateWebSocketUri(raw);
+        expect(res.error, isNull, reason: 'Expected allowed ws: $raw');
+        expect(res.uri, isNotNull);
+      }
+    });
+
+    test('blocks cleartext http/ws for public domains, public IPs and RFC 1918 boundary-outside IPs', () {
+      String ipv4(int a, int b, int c, int d) => '$a.$b.$c.$d';
+
+      final rejectedHttp = <String>[
+        'http://voice.example.com:8780',
+        'http://192.0.2.10:8780',
+        'http://198.51.100.20:8780',
+        'http://203.0.113.10:8780',
+        'http://${ipv4(172, 15, 255, 255)}:8780',
+        'http://${ipv4(172, 32, 0, 1)}:8780',
+        'http://${ipv4(192, 167, 1, 1)}:8780',
+        'http://${ipv4(192, 169, 1, 1)}:8780',
+        'http://${ipv4(11, 0, 0, 1)}:8780',
+        'http://100.64.0.1:8780',
+        'http://.local:8780',
+        'http://010.0.0.1:8780',
+      ];
+      for (final raw in rejectedHttp) {
+        final res = TransportSecurityPolicy.validateHttpUri(raw);
+        expect(res.uri, isNull, reason: 'Expected blocked: $raw');
+        expect(res.error, contains('https://'), reason: 'Expected clear Chinese HTTPS error for $raw');
+        expect(InviteLinkParser.normalizeServerUrl(raw), isNull, reason: raw);
+      }
+
+      final rejectedWs = <String>[
+        'ws://rtc.example.com:7880',
+        'ws://203.0.113.10:7880',
+        'ws://${ipv4(172, 15, 0, 1)}:7880',
+        'ws://${ipv4(172, 32, 0, 1)}:7880',
+        'ws://${ipv4(192, 167, 0, 1)}:7880',
+      ];
+      for (final raw in rejectedWs) {
+        final res = TransportSecurityPolicy.validateWebSocketUri(raw);
+        expect(res.uri, isNull, reason: 'Expected blocked ws: $raw');
+        expect(res.error, contains('wss://'), reason: 'Expected clear Chinese WSS error for $raw');
+      }
+    });
+
+    test('InviteLinkParser rejects public http server in invite link but accepts LAN http and public https', () {
+      final lanLink = InviteLinkParser.parse(
+        'tuomeng://join?server=http%3A%2F%2F192.168.1.25%3A8780&code=TM-LAN1-2345',
+      );
+      expect(lanLink, isNotNull);
+      expect(lanLink!.serverUrl, 'http://192.168.1.25:8780');
+
+      final insecurePublicLink = InviteLinkParser.parse(
+        'tuomeng://join?server=http%3A%2F%2Fvoice.example.com%3A8780&code=TM-PUB1-2345',
+      );
+      expect(insecurePublicLink, isNotNull);
+      expect(insecurePublicLink!.serverUrl, isNull);
+    });
+
+    test('TuoMengApiClient blocks public http before sending network traffic and allows LAN http', () async {
+      var requestCount = 0;
+      final mockHttp = MockClient((request) async {
+        requestCount++;
+        return http.Response.bytes(
+          utf8.encode(
+            jsonEncode(<String, Object?>{
+              'ok': true,
+              'service': 'tuomeng-server',
+              'version': '0.1.0',
+              'livekitReady': true,
+              'devMode': true,
+            }),
+          ),
+          200,
+          headers: const <String, String>{
+            'content-type': 'application/json; charset=utf-8',
+          },
+        );
+      });
+
+      final client = TuoMengApiClient(httpClient: mockHttp);
+
+      await expectLater(
+        () => client.checkHealth('http://voice.example.com:8780'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.code, 'code', ApiErrorCode.invalidInput)
+              .having((e) => e.displayMessage, 'message', contains('https://')),
+        ),
+      );
+      await expectLater(
+        () => client.checkHealth('http://203.0.113.10:8780'),
+        throwsA(
+          isA<ApiException>()
+              .having((e) => e.code, 'code', ApiErrorCode.invalidInput)
+              .having((e) => e.displayMessage, 'message', contains('https://')),
+        ),
+      );
+      expect(requestCount, 0);
+
+      // 局域网 192.168.x.x 允许 http 联调
+      final lanHealth = await client.checkHealth('http://192.168.1.50:8780');
+      expect(lanHealth.ok, isTrue);
+      // 公网 https 允许访问
+      final httpsHealth = await client.checkHealth('https://voice.example.com');
+      expect(httpsHealth.ok, isTrue);
+      expect(requestCount, 2);
+    });
+  });
 }

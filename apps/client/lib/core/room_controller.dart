@@ -359,12 +359,14 @@ class VoiceRoomController extends ChangeNotifier {
 
   /// 检测服务端 `/healthz`。
   Future<ServerHealth?> testServerConnection(String rawServerUrl) async {
-    final normalized = InviteLinkParser.normalizeServerUrl(rawServerUrl);
-    if (normalized == null) {
-      _errorMessage = '服务器地址无效，请输入如 http://127.0.0.1:8780 或 https://voice.example.com';
+    final checked = InviteLinkParser.validateServerUrl(rawServerUrl);
+    if (checked.url == null) {
+      _errorMessage = checked.error ??
+          '服务器地址无效，请输入如 http://127.0.0.1:8780 或 https://voice.example.com';
       _safeNotify();
       return null;
     }
+    final normalized = checked.url!;
     _busy = true;
     _errorMessage = null;
     _statusMessage = null;
@@ -412,13 +414,14 @@ class VoiceRoomController extends ChangeNotifier {
     String? roomName,
     String? createSecret,
   }) async {
-    final normalizedServer = InviteLinkParser.normalizeServerUrl(serverUrl);
+    final checkedServer = InviteLinkParser.validateServerUrl(serverUrl);
     final trimmedNick = nickname.trim();
-    if (normalizedServer == null) {
-      _errorMessage = '请先填写合法的服务器地址（http:// 或 https://）';
+    if (checkedServer.url == null) {
+      _errorMessage = checkedServer.error ?? '请先填写合法的服务器地址（http:// 或 https://）';
       _safeNotify();
       return false;
     }
+    final normalizedServer = checkedServer.url!;
     if (trimmedNick.isEmpty || trimmedNick.length > 24) {
       _errorMessage = '昵称长度需在 1～24 个字符之间';
       _safeNotify();
@@ -470,14 +473,15 @@ class VoiceRoomController extends ChangeNotifier {
     required String inviteCode,
     required String nickname,
   }) async {
-    final normalizedServer = InviteLinkParser.normalizeServerUrl(serverUrl);
+    final checkedServer = InviteLinkParser.validateServerUrl(serverUrl);
     final trimmedNick = nickname.trim();
     final trimmedCode = inviteCode.trim();
-    if (normalizedServer == null) {
-      _errorMessage = '请先填写合法的服务器地址（http:// 或 https://）';
+    if (checkedServer.url == null) {
+      _errorMessage = checkedServer.error ?? '请先填写合法的服务器地址（http:// 或 https://）';
       _safeNotify();
       return false;
     }
+    final normalizedServer = checkedServer.url!;
     if (trimmedCode.isEmpty) {
       _errorMessage = '请输入或粘贴邀请码';
       _safeNotify();
@@ -525,6 +529,16 @@ class VoiceRoomController extends ChangeNotifier {
   }
 
   Future<void> _enterRoomWithSession(RoomSessionData session) async {
+    final wsChecked =
+        TransportSecurityPolicy.validateWebSocketUri(session.livekitUrl);
+    if (wsChecked.uri == null) {
+      throw ApiException(
+        code: ApiErrorCode.invalidInput,
+        message: wsChecked.error ??
+            TransportSecurityPolicy.publicWsRejectedMessage,
+      );
+    }
+
     _session = session;
     _serverSnapshot = null;
     _chatMessages.clear();
@@ -1155,6 +1169,16 @@ class VoiceRoomController extends ChangeNotifier {
           );
           // 关键铁律：重连后严格保留用户手动静音状态！
           _policy.onReconnected(serverHostMuted: renewed.isHostMuted);
+
+          final wsChecked =
+              TransportSecurityPolicy.validateWebSocketUri(renewed.livekitUrl);
+          if (wsChecked.uri == null) {
+            throw ApiException(
+              code: ApiErrorCode.invalidInput,
+              message: wsChecked.error ??
+                  TransportSecurityPolicy.publicWsRejectedMessage,
+            );
+          }
 
           await _liveKit.connect(
             url: renewed.livekitUrl,

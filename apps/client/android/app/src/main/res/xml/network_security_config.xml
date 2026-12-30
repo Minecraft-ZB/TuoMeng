@@ -1,12 +1,19 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  默认禁止全局明文 HTTP 流量，仅允许本机回环与 Android 模拟器宿主机地址用于本地开发调试。
+  Android Network Security Config 说明：
+  1. Android 原生 network_security_config.xml 不支持按 CIDR 网段配置 RFC 1918 私网段
+     （10.0.0.0/8、172.16.0.0/12、192.168.0.0/16）；若在此处一刀切禁用明文，
+     同 Wi-Fi 手机在局域网联调本机开发服（如 http://192.168.x.x:8780）会被系统直接拦截。
+  2. 公网传输安全门禁由三端统一的应用层（Dart ApiClient / UpdateService / InviteLinkParser）
+     强制执行：仅允许 localhost、127.0.0.1、::1、.local 及 RFC 1918 私网段使用 http:// / ws://，
+     所有公网服务器地址一律强制要求 https:// / wss://。
+  3. 此处开启 base-config cleartextTrafficPermitted="true" 仅为兼容同 Wi-Fi 局域网联调与
+     本地自托管测试，不削弱公网强制 HTTPS 约束。
 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false" />
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">localhost</domain>
-        <domain includeSubdomains="false">127.0.0.1</domain>
-        <domain includeSubdomains="false">10.0.2.2</domain>
-    </domain-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
 </network-security-config>

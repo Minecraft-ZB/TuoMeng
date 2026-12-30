@@ -26,14 +26,25 @@ class TuoMengApiClient {
   }
 
   Uri _buildUri(String serverUrl, String path) {
-    final normalized = InviteLinkParser.normalizeServerUrl(serverUrl);
-    if (normalized == null) {
-      throw const ApiException(
+    final checked = InviteLinkParser.validateServerUrl(serverUrl);
+    if (checked.url == null) {
+      throw ApiException(
         code: ApiErrorCode.invalidInput,
-        message: '服务器地址格式无效，请填写以 http:// 或 https:// 开头的地址',
+        message: checked.error ?? '服务器地址格式无效，请填写以 http:// 或 https:// 开头的地址',
       );
     }
-    return Uri.parse('$normalized$path');
+    final uri = Uri.parse('${checked.url}$path');
+    final transportChecked = TransportSecurityPolicy.validateHttpUri(
+      uri.toString(),
+    );
+    if (transportChecked.uri == null) {
+      throw ApiException(
+        code: ApiErrorCode.invalidInput,
+        message: transportChecked.error ??
+            TransportSecurityPolicy.publicHttpRejectedMessage,
+      );
+    }
+    return transportChecked.uri!;
   }
 
   Future<Map<String, dynamic>> _requestJson(

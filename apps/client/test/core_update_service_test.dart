@@ -302,5 +302,90 @@ void main() {
       expect(blocked.phase, UpdateCheckPhase.blockedInCall);
       expect(bridge.triggeredRequest, isNull);
     });
+
+    test('blocks public cleartext http for update manifest and installer download URLs, while allowing LAN http', () async {
+      final tempDir = await Directory.systemTemp.createTemp('tuomeng_upd_tls_');
+      addTearDown(() async {
+        if (await tempDir.exists()) {
+          await tempDir.delete(recursive: true);
+        }
+      });
+
+      var networkHits = 0;
+      final ed = Ed25519();
+      final badDownloadManifestObj = <String, Object?>{
+        'schemaVersion': 1,
+        'channel': 'test',
+        'generatedAt': '2026-12-30T08:00:00.000Z',
+        'platforms': <String, Object?>{
+          'windows-x64': <String, Object?>{
+            'version': '0.1.1',
+            'buildNumber': 2,
+            'minSupportedBuild': 1,
+            'mandatory': false,
+            'notes': '测试公网明文下载地址拦截',
+            'url': 'http://downloads.example.com/TuoMeng-0.1.1-windows-x64-setup.exe',
+            'sha256': installerSha256,
+            'sizeBytes': installerBytes.length,
+            'fileSignatureEd25519': installerSigBase64,
+            'installerType': 'inno-setup',
+          },
+        },
+      };
+      final badDownloadManifestBytes =
+          Uint8List.fromList(utf8.encode(jsonEncode(badDownloadManifestObj)));
+      final badDownloadManifestSig = base64Encode(
+        (await ed.sign(badDownloadManifestBytes, keyPair: keyPair)).bytes,
+      );
+
+      final bridge = _TestUpdateBridge(tempDir.path);
+      final mockHttp = MockClient((request) async {
+        networkHits++;
+        if (request.url.path == '/api/v1/updates/manifest') {
+          return http.Response.bytes(
+            badDownloadManifestBytes,
+            200,
+            headers: <String, String>{
+              'content-type': 'application/json',
+              'x-tuomeng-manifest-signature': badDownloadManifestSig,
+            },
+          );
+        }
+        return http.Response('should never download public http', 500);
+      });
+
+      final service = TuoMengUpdateService(
+        bridge: bridge,
+        isInActiveCall: () => false,
+        httpClient: mockHttp,
+        publicKeyBase64: rawPubKeyBase64,
+        channel: 'test',
+        currentVersionOverride: '0.1.0',
+        currentBuildNumberOverride: 1,
+      );
+
+      // 1. 公网明文 http 清单请求直接拦截，不发起网络请求
+      final blockedManifest = await service.checkForUpdates(
+        serverUrl: 'http://voice.example.com:8780',
+      );
+      expect(blockedManifest.phase, UpdateCheckPhase.error);
+      expect(blockedManifest.message, contains('https://'));
+      expect(networkHits, 0);
+
+      // 2. 局域网 192.168.x.x 允许 http 检查更新，但清单若指向公网明文 http 下载地址，下载仍被拦截
+      final lanManifest = await service.checkForUpdates(
+        serverUrl: 'http://192.168.1.50:8780',
+      );
+      expect(lanManifest.phase, UpdateCheckPhase.available);
+      expect(networkHits, 1);
+
+      final blockedDownload = await service.downloadAndInstallUpdate(
+        serverUrl: 'http://192.168.1.50:8780',
+      );
+      expect(blockedDownload.phase, UpdateCheckPhase.error);
+      expect(blockedDownload.message, contains('https://'));
+      expect(networkHits, 1);
+      expect(bridge.triggeredRequest, isNull);
+    });
   });
 }

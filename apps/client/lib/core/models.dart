@@ -93,33 +93,152 @@ class InviteLinkPayload {
   final String inviteCode;
 }
 
+/// 三端统一传输安全门禁（Shift Left 防错）：
+///
+/// 仅允许 `localhost`、`127.0.0.1`、`::1`、`.local` 及 RFC 1918 局域网私网段
+/// （`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`）使用明文 `http://` / `ws://` 进行本机或同 Wi-Fi 联调；
+/// 所有公网域名与公网 IP 强制要求 `https://` / `wss://` 加密连接。
+abstract final class TransportSecurityPolicy {
+  static const String publicHttpRejectedMessage =
+      '公网服务器地址必须使用 https:// 加密连接（仅 localhost、127.0.0.1、::1、.local 及局域网私网段 10.x / 172.16-31.x / 192.168.x 允许 http:// 联调）';
+
+  static const String publicWsRejectedMessage =
+      '公网语音媒体地址必须使用 wss:// 加密连接（仅 localhost、127.0.0.1、::1、.local 及局域网私网段 10.x / 172.16-31.x / 192.168.x 允许 ws:// 联调）';
+
+  static final RegExp _ipv4SegmentPattern = RegExp(r'^(0|[1-9][0-9]{0,2})$');
+
+  /// 判断目标主机名/IP 是否属于允许明文联调的回环、`.local` 或 RFC 1918 私网主机。
+  static bool isCleartextAllowedHost(String rawHost) {
+    var host = rawHost.trim().toLowerCase();
+    if (host.isEmpty) {
+      return false;
+    }
+    if (host.startsWith('[') && host.endsWith(']')) {
+      host = host.substring(1, host.length - 1);
+    }
+    if (host == 'localhost' || host == '::1' || host == '0:0:0:0:0:0:0:1') {
+      return true;
+    }
+    if (host.endsWith('.local') &&
+        host.length > '.local'.length &&
+        !host.startsWith('.')) {
+      return true;
+    }
+
+    final octets = _tryParseStrictIpv4(host);
+    if (octets == null) {
+      return false;
+    }
+    final o1 = octets[0];
+    final o2 = octets[1];
+
+    // 127.0.0.1（以及 RFC 1122 127.0.0.0/8 回环段）
+    if (o1 == 127) {
+      return true;
+    }
+    // RFC 1918: 10.0.0.0/8
+    if (o1 == 10) {
+      return true;
+    }
+    // RFC 1918: 172.16.0.0/12 (172.16.0.0 - 172.31.255.255)
+    if (o1 == 172 && o2 >= 16 && o2 <= 31) {
+      return true;
+    }
+    // RFC 1918: 192.168.0.0/16
+    if (o1 == 192 && o2 == 168) {
+      return true;
+    }
+    return false;
+  }
+
+  static List<int>? _tryParseStrictIpv4(String host) {
+    final parts = host.split('.');
+    if (parts.length != 4) {
+      return null;
+    }
+    final values = <int>[];
+    for (final part in parts) {
+      if (!_ipv4SegmentPattern.hasMatch(part)) {
+        return null;
+      }
+      final n = int.tryParse(part);
+      if (n == null || n < 0 || n > 255) {
+        return null;
+      }
+      values.add(n);
+    }
+    return values;
+  }
+
+  /// 校验 HTTP/HTTPS 地址（供 API 请求、服务器配置与更新下载共用）。
+  static ({Uri? uri, String? error}) validateHttpUri(String? rawUrl) {
+    final trimmed = (rawUrl ?? '').trim();
+    if (trimmed.isEmpty) {
+      return (uri: null, error: '请填写服务器地址（http:// 或 https://）');
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return (
+        uri: null,
+        error: '服务器地址格式无效，请填写如 http://127.0.0.1:8780 或 https://voice.example.com',
+      );
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'http' && scheme != 'https') {
+      return (uri: null, error: '服务器地址仅支持 http:// 或 https:// 协议');
+    }
+    if (scheme == 'http' && !isCleartextAllowedHost(uri.host)) {
+      return (uri: null, error: publicHttpRejectedMessage);
+    }
+    return (uri: uri, error: null);
+  }
+
+  /// 校验 LiveKit WebSocket 地址（公网强制 `wss://`，本机/局域网允许 `ws://`）。
+  static ({Uri? uri, String? error}) validateWebSocketUri(String? rawUrl) {
+    final trimmed = (rawUrl ?? '').trim();
+    if (trimmed.isEmpty) {
+      return (uri: null, error: '缺少语音媒体连接地址');
+    }
+    final uri = Uri.tryParse(trimmed);
+    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
+      return (uri: null, error: '语音媒体地址格式无效');
+    }
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme != 'ws' && scheme != 'wss') {
+      return (uri: null, error: '语音媒体地址仅支持 ws:// 或 wss:// 协议');
+    }
+    if (scheme == 'ws' && !isCleartextAllowedHost(uri.host)) {
+      return (uri: null, error: publicWsRejectedMessage);
+    }
+    return (uri: uri, error: null);
+  }
+}
+
 /// 邀请链接与服务器地址规范化解析器（严格遵循 `docs/protocol-v1.md` 第 2 节）。
 abstract final class InviteLinkParser {
   static final RegExp _inviteCodePattern =
       RegExp(r'^[A-Za-z0-9][A-Za-z0-9_-]{3,31}$');
 
-  /// 规范化服务器基础地址（仅允许 http / https，去除尾部斜杠）。
-  static String? normalizeServerUrl(String? raw) {
-    final trimmed = (raw ?? '').trim();
-    if (trimmed.isEmpty) {
-      return null;
+  /// 校验并规范化服务器基础地址（包含三端统一公网 HTTPS 门禁，返回明确中文提示）。
+  static ({String? url, String? error}) validateServerUrl(String? raw) {
+    final checked = TransportSecurityPolicy.validateHttpUri(raw);
+    if (checked.uri == null) {
+      return (url: null, error: checked.error);
     }
-    final uri = Uri.tryParse(trimmed);
-    if (uri == null || !uri.hasScheme || uri.host.isEmpty) {
-      return null;
-    }
-    final scheme = uri.scheme.toLowerCase();
-    if (scheme != 'http' && scheme != 'https') {
-      return null;
-    }
+    final uri = checked.uri!;
     final normalizedPath = uri.path.replaceAll(RegExp(r'/+$'), '');
     final rebuilt = Uri(
-      scheme: scheme,
+      scheme: uri.scheme.toLowerCase(),
       host: uri.host,
       port: uri.hasPort ? uri.port : null,
       path: normalizedPath,
     );
-    return rebuilt.toString();
+    return (url: rebuilt.toString(), error: null);
+  }
+
+  /// 规范化服务器基础地址（仅允许合法且通过 [TransportSecurityPolicy] 的 http / https 地址）。
+  static String? normalizeServerUrl(String? raw) {
+    return validateServerUrl(raw).url;
   }
 
   /// 解析以下格式：
