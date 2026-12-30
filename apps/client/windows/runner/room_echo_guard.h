@@ -124,9 +124,9 @@ class RoomEchoGuard {
     float foreign = 0;
     for (int j = 0; j < kBands; ++j) {
       const float local = b[j] / total_b;
-      const float far = (a[j] + 0.32f * (a[std::max(0, j - 1)] +
+      const float speaker_band = (a[j] + 0.32f * (a[std::max(0, j - 1)] +
                              a[std::min(kBands - 1, j + 1)])) / total_a;
-      foreign += std::max(0.0f, local - 4.0f * far);
+      foreign += std::max(0.0f, local - 4.0f * speaker_band);
     }
     if (similarity < 0.52f || (path.score < 0.34f && corr < 0.33f)) return {};
     if (path.score > 0.42f && similarity > 0.72f && (!Periodic(y_.data()) || corr > 0.55f)) {

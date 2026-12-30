@@ -71,7 +71,7 @@ jobs:
           "$RUNNER_TEMP/test-mic"
       - name: Test speaker timing, Bluetooth tails and simultaneous speech
         run: |
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-playback-timing.cpp -o "$RUNNER_TEMP/test-timing"
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror -Dfar= -Dnear= packaging/windows/test-playback-timing.cpp -o "$RUNNER_TEMP/test-timing"
           "$RUNNER_TEMP/test-timing"
           c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-echo-canceller.cpp -o "$RUNNER_TEMP/test-echo"
           "$RUNNER_TEMP/test-echo"
