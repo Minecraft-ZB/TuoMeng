@@ -166,6 +166,7 @@ class _TuoMengAppState extends State<TuoMengApp> {
             if (widget.roomController.isInRoom) {
               return RoomPage(
                 controller: widget.roomController,
+                lobby: lobby,
                 updateService: widget.updateService,
               );
             }

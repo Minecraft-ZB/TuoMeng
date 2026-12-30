@@ -152,46 +152,52 @@ class _WidgetDesktopBridge extends FallbackPlatformBridge {
 }
 
 void main() {
-  test('fresh Windows install never probes loopback; retry keeps the invited service', () async {
-    final bridge = _WidgetDesktopBridge();
-    final requests = <Uri>[];
-    final client = MockClient((request) async {
-      requests.add(request.url);
-      if (requests.length == 1) throw const SocketException('offline');
-      return http.Response(
-        '{"service":"tuomeng-server","local":true,"beta":true,"providers":[]}',
-        200,
+  test(
+    'fresh Windows install never probes loopback; retry keeps the invited service',
+    () async {
+      final bridge = _WidgetDesktopBridge();
+      final requests = <Uri>[];
+      final client = MockClient((request) async {
+        requests.add(request.url);
+        if (requests.length == 1) throw const SocketException('offline');
+        return http.Response(
+          '{"service":"tuomeng-server","local":true,"beta":true,"providers":[]}',
+          200,
+        );
+      });
+      final room = VoiceRoomController(
+        platformBridge: bridge,
+        profileStore: InMemoryProfileStore(),
+        apiClient: TuoMengApiClient(httpClient: client),
+        liveKitAdapter: _WidgetFakeLiveKit(),
       );
-    });
-    final room = VoiceRoomController(
-      platformBridge: bridge,
-      profileStore: InMemoryProfileStore(),
-      apiClient: TuoMengApiClient(httpClient: client),
-      liveKitAdapter: _WidgetFakeLiveKit(),
-    );
-    final lobby = LobbyController(room, vault: _Vault(), packaged: '');
-    addTearDown(() async {
-      lobby.dispose();
-      room.dispose();
-      client.close();
-      await bridge.dispose();
-    });
-    await room.initialize();
-    await lobby.start();
-    expect(lobby.endpoint, isEmpty);
-    expect(lobby.error, isNull);
-    expect(requests, isEmpty);
-    const base = 'https://voice.example.com/service';
-    await lobby.selectService(base, code: 'TS-TEST-0001');
-    expect(lobby.ready, isFalse);
-    expect(lobby.error, contains('重试'));
-    expect(room.settings.serverUrl, isEmpty);
-    await lobby.retryConnection();
-    expect(requests, [Uri.parse('$base/api/v1/auth/options'), requests.first]);
-    expect(lobby.ready && lobby.beta, isTrue);
-    expect(lobby.pendingCode, 'TS-TEST-0001');
-    expect(room.settings.serverUrl, base);
-  });
+      final lobby = LobbyController(room, vault: _Vault(), packaged: '');
+      addTearDown(() async {
+        lobby.dispose();
+        room.dispose();
+        client.close();
+        await bridge.dispose();
+      });
+      await room.initialize();
+      await lobby.start();
+      expect(lobby.endpoint, isEmpty);
+      expect(lobby.error, isNull);
+      expect(requests, isEmpty);
+      const base = 'https://voice.example.com/service';
+      await lobby.selectService(base, code: 'TS-TEST-0001');
+      expect(lobby.ready, isFalse);
+      expect(lobby.error, contains('重试'));
+      expect(room.settings.serverUrl, isEmpty);
+      await lobby.retryConnection();
+      expect(requests, [
+        Uri.parse('$base/api/v1/auth/options'),
+        requests.first,
+      ]);
+      expect(lobby.ready && lobby.beta, isTrue);
+      expect(lobby.pendingCode, 'TS-TEST-0001');
+      expect(room.settings.serverUrl, base);
+    },
+  );
 
   test(
     'Windows uses the bundled HTTPS file ahead of saved preferences',
@@ -438,7 +444,11 @@ void main() {
     expect(lobby.acceptsHost(shared.serverUrl), isTrue);
     expect(lobby.endpoint, isEmpty);
     expect(
-      resolveService('http://127.0.0.1:8780', platform: 'windows', packaged: ''),
+      resolveService(
+        'http://127.0.0.1:8780',
+        platform: 'windows',
+        packaged: '',
+      ),
       'http://127.0.0.1:8780',
     );
   });
@@ -611,6 +621,42 @@ void main() {
               ? jsonResp({'user': user, 'spaces': []}, 200)
               : jsonResp(space, 201);
         }
+        if (request.url.path == '/api/v1/spaces/space-a') {
+          return jsonResp({
+            ...space,
+            'selfId': 'user-A',
+            'channels': [
+              {
+                'id': 'default',
+                'name': '大厅',
+                'isDefault': true,
+                'voiceCount': 1,
+              },
+            ],
+            'members': [
+              {
+                ...user,
+                'role': 'owner',
+                'participantId': 'p_alice',
+                'channelId': 'default',
+              },
+            ],
+          }, 200);
+        }
+        if (request.url.path ==
+            '/api/v1/spaces/space-a/channels/default/messages') {
+          expect(request.headers['authorization'], 'Bearer demo');
+          if (request.method == 'GET') {
+            return jsonResp({'messages': [], 'hasMore': false}, 200);
+          }
+          return jsonResp({
+            'id': 1,
+            'userId': 'user-A',
+            'nickname': '艾丽丝',
+            'text': jsonDecode(request.body)['text'],
+            'createdAt': '2026-12-30T14:00:00Z',
+          }, 201);
+        }
         if (request.url.path == '/api/v1/spaces/space-a/voice') {
           return jsonResp(<String, Object?>{
             'roomId': 'rm_ui',
@@ -735,7 +781,8 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('已手动静音'), findsOneWidget);
 
-      // 发送临时聊天消息
+      // 常驻频道使用经过账号认证的历史消息接口。
+      expect(find.textContaining('长期保存'), findsOneWidget);
       await tester.enterText(find.byKey(const Key('chat_input_field')), '中路集合');
       await tester.tap(find.byKey(const Key('chat_send_button')));
       await tester.pumpAndSettle();
@@ -744,7 +791,7 @@ void main() {
       // Shrinking to a phone layout must preserve the call and manual mute.
       tester.view.physicalSize = const Size(320, 568);
       await tester.pumpAndSettle();
-      await tester.tap(find.textContaining('临时聊天 ('));
+      await tester.tap(find.text('频道聊天'));
       await tester.pumpAndSettle();
       await tester.showKeyboard(find.byKey(const Key('chat_input_field')));
       tester.view.viewInsets = const FakeViewPadding(bottom: 270);

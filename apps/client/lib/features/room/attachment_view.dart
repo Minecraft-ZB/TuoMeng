@@ -1,0 +1,403 @@
+import 'dart:convert';
+import 'dart:io';
+import 'dart:math' as math;
+import 'dart:typed_data';
+import 'dart:ui' as ui;
+
+import 'package:file_selector/file_selector.dart';
+import 'package:flutter/material.dart';
+import 'package:path/path.dart' as path;
+
+import '../../core/models.dart';
+import '../../core/space_client.dart';
+import '../dream_ui.dart';
+
+bool get _canSave => Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+
+// Neither the sender's path nor invisible direction overrides should reach
+// the system's Save As dialog. Only the user-selected path is written.
+String _fileName(String name) {
+  final base = path.windows
+      .basename(name)
+      .replaceAll(
+        RegExp(r'[<>:"/\\|?*\x00-\x1f\u202a-\u202e\u2066-\u2069]'),
+        '_',
+      )
+      .trim()
+      .replaceFirst(RegExp(r'[. ]+$'), '');
+  if (base.isEmpty) return '附件';
+  if (RegExp(
+    r'^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)',
+    caseSensitive: false,
+  ).hasMatch(base)) {
+    return '_$base';
+  }
+  return base;
+}
+
+class SharedFileTile extends StatefulWidget {
+  const SharedFileTile({
+    super.key,
+    required this.client,
+    required this.channel,
+    required this.file,
+  });
+
+  final SpaceClient client;
+  final String channel;
+  final SharedFile file;
+
+  @override
+  State<SharedFileTile> createState() => _SharedFileTileState();
+}
+
+class _SharedFileTileState extends State<SharedFileTile> {
+  bool _busy = false, _saved = false;
+  String? _error;
+
+  bool _sameFile(SharedFileTile other) =>
+      mounted &&
+      identical(other.client, widget.client) &&
+      other.channel == widget.channel &&
+      other.file.id == widget.file.id;
+
+  @override
+  void didUpdateWidget(SharedFileTile oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!_sameFile(oldWidget)) {
+      _busy = _saved = false;
+      _error = null;
+    }
+  }
+
+  Future<void> _open({required bool preview}) async {
+    if (_busy) return;
+    final source = widget;
+    final name = _fileName(source.file.name);
+    setState(() {
+      _busy = true;
+      _saved = false;
+      _error = null;
+    });
+    try {
+      if (preview) {
+        final data = await source.client.download(source.channel, source.file);
+        if (!mounted || !_sameFile(source)) return;
+        final save = await showDialog<bool>(
+          context: context,
+          builder: (_) => _Preview(file: source.file, data: data),
+        );
+        if (save != true || !_sameFile(source)) return;
+      }
+      final target = await getSaveLocation(suggestedName: name);
+      if (target == null || !_sameFile(source)) return;
+      // A preview is not an authorization to download again. Membership
+      // may have changed while the preview or system dialog was open.
+      final bytes = await source.client.download(source.channel, source.file);
+      if (!_sameFile(source)) return;
+      await File(target.path).writeAsBytes(bytes, flush: true);
+      if (_sameFile(source)) _saved = true;
+    } catch (e) {
+      if (_sameFile(source)) {
+        _error = switch (e) {
+          ApiException(statusCode: 401 || 403 || 404) => '当前无法访问此附件。',
+          FileSystemException() => '无法写入，请换个位置保存。',
+          FormatException() => '文件不完整，请重试。',
+          _ => spaceError(e),
+        };
+      }
+    } finally {
+      if (_sameFile(source)) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final file = widget.file;
+    final name = _fileName(file.name);
+    final ext = path.extension(name).replaceFirst('.', '').toUpperCase();
+    final kind = file.image
+        ? '图片'
+        : file.text
+        ? '文本'
+        : ext.isEmpty
+        ? '文件'
+        : '$ext 文件';
+    final icon = file.image
+        ? Icons.image_outlined
+        : file.text
+        ? Icons.description_outlined
+        : Icons.insert_drive_file_outlined;
+    final action = TextButton.styleFrom(
+      foregroundColor: dreamMint,
+      padding: const EdgeInsets.symmetric(horizontal: 6),
+      minimumSize: const Size(0, 34),
+      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+      textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+    );
+    return Container(
+      margin: const EdgeInsets.symmetric(vertical: 4),
+      padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
+      decoration: BoxDecoration(
+        color: nightBase,
+        border: Border.all(color: nightLine),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(icon, color: dreamLilac, size: 24),
+              const SizedBox(width: 9),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Tooltip(
+                      message: name,
+                      child: Text(
+                        name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: moonlight,
+                          fontSize: 14,
+                        ),
+                      ),
+                    ),
+                    Text(
+                      '$kind · ${file.size}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: starlight, fontSize: 12),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 4),
+          Wrap(
+            spacing: 4,
+            children: [
+              if (file.image || file.text)
+                TextButton.icon(
+                  style: action,
+                  onPressed: _busy ? null : () => _open(preview: true),
+                  icon: const Icon(Icons.visibility_outlined, size: 16),
+                  label: const Text('预览'),
+                ),
+              if (_canSave)
+                TextButton.icon(
+                  style: action,
+                  onPressed: _busy ? null : () => _open(preview: false),
+                  icon: const Icon(Icons.download_rounded, size: 16),
+                  label: const Text('另存为'),
+                )
+              else if (!file.image && !file.text)
+                const Text(
+                  '请在电脑端另存',
+                  style: TextStyle(color: starlight, fontSize: 12),
+                ),
+            ],
+          ),
+          if (_busy && ModalRoute.isCurrentOf(context) == true)
+            const LinearProgressIndicator(
+              minHeight: 2,
+              color: dreamMint,
+              backgroundColor: nightLine,
+            ),
+          if (_saved)
+            const Text(
+              '文件已保存',
+              style: TextStyle(color: dreamMint, fontSize: 12),
+            ),
+          if (_error != null)
+            Text(
+              _error!,
+              style: const TextStyle(color: dreamCoral, fontSize: 12),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+class _Preview extends StatefulWidget {
+  const _Preview({required this.file, required this.data});
+  final SharedFile file;
+  final Uint8List data;
+
+  @override
+  State<_Preview> createState() => _PreviewState();
+}
+
+class _PreviewState extends State<_Preview> {
+  ui.Image? _image;
+  String? _text, _error;
+  bool _truncated = false, _animated = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.file.image) {
+      _decodeImage();
+    } else {
+      try {
+        final value = utf8.decode(widget.data);
+        if (value.contains('\x00')) throw const FormatException();
+        // Bound the size of a single selectable paragraph, including logs
+        // and minified JSON. Saving always uses the complete original.
+        const limit = 32000;
+        _truncated = value.length > limit;
+        if (_truncated) {
+          // Never split a UTF-16 surrogate pair at the preview boundary.
+          final last = value.codeUnitAt(limit - 1);
+          final end = last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
+          _text = value.substring(0, end);
+        } else {
+          _text = value;
+        }
+      } on FormatException {
+        _error = '无法按 UTF-8 文本预览此文件。';
+      }
+    }
+  }
+
+  Future<void> _decodeImage() async {
+    ui.ImmutableBuffer? buffer;
+    ui.ImageDescriptor? descriptor;
+    ui.Codec? codec;
+    try {
+      buffer = await ui.ImmutableBuffer.fromUint8List(widget.data);
+      descriptor = await ui.ImageDescriptor.encoded(buffer);
+      if (!mounted) return;
+      final w = descriptor.width, h = descriptor.height;
+      if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || w * h > 16777216) {
+        setState(() => _error = '图片尺寸过大，无法在这里预览。');
+        return;
+      }
+      // Do not put private attachments in Flutter's global image cache.
+      // Decode just one frame, capped at 2048 pixels on the longer edge.
+      final scale = math.min(1.0, 2048 / math.max(w, h));
+      codec = await descriptor.instantiateCodec(
+        targetWidth: math.max(1, (w * scale).round()),
+        targetHeight: math.max(1, (h * scale).round()),
+      );
+      if (!mounted) return;
+      final animated = codec.frameCount > 1;
+      final frame = await codec.getNextFrame();
+      if (!mounted) {
+        frame.image.dispose();
+        return;
+      }
+      setState(() {
+        _animated = animated;
+        _image = frame.image;
+      });
+    } catch (_) {
+      if (mounted) setState(() => _error = '无法读取这张图片。');
+    } finally {
+      codec?.dispose();
+      descriptor?.dispose();
+      buffer?.dispose();
+    }
+  }
+
+  @override
+  void dispose() {
+    _image?.dispose();
+    super.dispose();
+  }
+
+  Widget _content() {
+    if (_error != null) {
+      return Center(
+        child: Text(_error!, style: const TextStyle(color: dreamCoral)),
+      );
+    }
+    if (_text != null) {
+      return SingleChildScrollView(
+        padding: const EdgeInsets.all(16),
+        child: SelectableText(
+          _text!,
+          style: const TextStyle(color: moonlight, height: 1.55),
+        ),
+      );
+    }
+    if (_image == null) {
+      return const Center(child: CircularProgressIndicator(color: dreamMint));
+    }
+    return InteractiveViewer(
+      maxScale: 8,
+      child: RawImage(image: _image, fit: BoxFit.contain),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hint = _truncated
+        ? '仅显示开头部分'
+        : _image != null
+        ? (_animated ? '仅预览首帧 · 滚轮或双指缩放' : '滚轮或双指缩放')
+        : widget.file.size;
+    return Dialog(
+      backgroundColor: nightPanel,
+      insetPadding: const EdgeInsets.all(18),
+      clipBehavior: Clip.antiAlias,
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 900, maxHeight: 680),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Padding(
+              padding: const EdgeInsets.only(left: 16, right: 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      _fileName(widget.file.name),
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: moonlight,
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                  ),
+                  const CloseButton(color: starlight),
+                ],
+              ),
+            ),
+            Expanded(
+              child: ColoredBox(color: nightBase, child: _content()),
+            ),
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 4, 10, 4),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      hint,
+                      style: const TextStyle(color: starlight, fontSize: 12),
+                    ),
+                  ),
+                  if (_canSave)
+                    TextButton.icon(
+                      onPressed: () => Navigator.pop(context, true),
+                      style: TextButton.styleFrom(foregroundColor: dreamMint),
+                      icon: const Icon(Icons.download_rounded, size: 18),
+                      label: const Text('另存原件'),
+                    ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}

@@ -45,6 +45,30 @@ class _Room extends VoiceRoomController {
   bool get isInRoom => session != null;
   @override
   bool get isSpaceCall => isInRoom;
+  double peerVolume = 1;
+  @override
+  List<RoomMemberView> get members => [
+    for (final local in [true, false])
+      RoomMemberView(
+        participantId: local ? 'player' : 'peer',
+        nickname: local ? '自己' : '队友',
+        role: 'member',
+        isLocal: local,
+        isSpeaking: false,
+        isMuted: false,
+        isHostMuted: false,
+        isDeafened: false,
+        inputMode: VoiceInputMode.vad,
+        volume: local ? 1 : peerVolume,
+      ),
+  ];
+  @override
+  Future<void> setMemberVolume(String participantId, double volume) async {
+    expect(participantId, 'peer');
+    peerVolume = volume;
+    notifyListeners();
+  }
+
   @override
   RoomConnectionPhase connectionPhase = RoomConnectionPhase.connected;
   @override
@@ -169,6 +193,45 @@ Future<_Room> _open(
 }
 
 void main() {
+  testWidgets(
+    'room sliders directly adjust mic and individual listening volume',
+    (tester) async {
+      await tester.binding.setSurfaceSize(const Size(1120, 730));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      final room = await _open(tester, inVoice: true);
+      final mic = find.byKey(const Key('room_volume_player'));
+      final peer = find.byKey(const Key('room_volume_peer'));
+      expect(mic.hitTestable(), findsOneWidget);
+      expect(peer.hitTestable(), findsOneWidget);
+      await tester.drag(mic, const Offset(800, 0));
+      await tester.pumpAndSettle();
+      expect(room.settings.microphoneGainPercent, 200);
+      expect(room.peerVolume, 1);
+      await tester.drag(peer, const Offset(-800, 0));
+      await tester.pumpAndSettle();
+      expect(room.peerVolume, 0);
+      expect(room.settings.microphoneGainPercent, 200);
+      await tester.tap(find.byKey(const Key('volume_reset_peer')));
+      await tester.tap(find.byKey(const Key('volume_reset_player')));
+      await tester.pumpAndSettle();
+      expect(room.peerVolume, 1);
+      expect(room.settings.microphoneGainPercent, 100);
+      await tester.binding.setSurfaceSize(const Size(320, 568));
+      await tester.pumpAndSettle();
+      expect(mic.hitTestable(), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('mobile room keeps per-member volume without unsupported gain', (
+    tester,
+  ) async {
+    final room = await _open(tester, inVoice: true, platform: 'android');
+    expect(find.byKey(const Key('room_volume_player')), findsNothing);
+    expect(find.byKey(const Key('room_volume_peer')), findsOneWidget);
+    expect(room.peerVolume, 1);
+  });
+
   testWidgets(
     'gain can reach 0 and 200 before loading devices and resets to 100',
     (tester) async {

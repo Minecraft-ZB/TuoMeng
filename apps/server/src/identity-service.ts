@@ -61,6 +61,16 @@ export class IdentityService {
         expires_at INTEGER NOT NULL
       ) STRICT;
       CREATE INDEX IF NOT EXISTS identity_expiry ON identity_sessions(expires_at);
+      -- Devices outlive access sessions. Expiration cleanup must not delete them.
+      CREATE TABLE IF NOT EXISTS identity_devices (
+        device_hash TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL REFERENCES identity_users(id) ON DELETE CASCADE,
+        session_hash TEXT NOT NULL UNIQUE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS identity_recovery (
+        user_id TEXT PRIMARY KEY REFERENCES identity_users(id) ON DELETE CASCADE,
+        code_hash TEXT NOT NULL UNIQUE
+      ) STRICT;
     `);
   }
 
@@ -145,8 +155,6 @@ export class IdentityService {
   }
 
   private issue(nickname: string, subjectHash: string | null): LoginResult {
-    const now = this.now();
-    const token = randomBytes(32).toString('base64url');
     // NULL is distinct, so local users get a fresh ID. Preserve the chosen nickname on re-login.
     const row = this.db.prepare(`
       INSERT INTO identity_users(id, nickname, subject_hash) VALUES (?, ?, ?)
@@ -154,11 +162,82 @@ export class IdentityService {
       RETURNING id, nickname
     `).get('u_' + randomBytes(16).toString('hex'), nickname, subjectHash);
     if (!row || typeof row.id !== 'string' || typeof row.nickname !== 'string') throw Errors.internalError();
+    return this.session({ id: row.id, nickname: row.nickname });
+  }
+
+  private session(user: UserIdentity): LoginResult {
+    const now = this.now();
+    const token = randomBytes(32).toString('base64url');
     this.db.prepare('DELETE FROM identity_sessions WHERE expires_at <= ?').run(now);
     this.db.prepare(
       'INSERT INTO identity_sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)',
-    ).run(digest(token), row.id, now + SESSION_TTL_MS);
-    return { user: { id: row.id, nickname: row.nickname }, token };
+    ).run(digest(token), user.id, now + SESSION_TTL_MS);
+    return { user, token };
+  }
+
+  private localActor(token: string): UserIdentity {
+    const user = this.authenticate(token);
+    if (!this.db.prepare('SELECT 1 FROM identity_users WHERE id = ? AND subject_hash IS NULL').get(user.id)) {
+      throw Errors.invalidInput('第三方账号请使用原来的登录方式。');
+    }
+    return user;
+  }
+
+  // Enroll the existing session, including valid pre-upgrade local accounts.
+  // A retry replaces the single key for this session, never another device.
+  remember(token: string): { deviceKey: string } {
+    const user = this.localActor(token);
+    const deviceKey = 'dk_' + randomBytes(32).toString('base64url');
+    this.db.prepare(`
+      INSERT INTO identity_devices(device_hash, user_id, session_hash) VALUES (?, ?, ?)
+      ON CONFLICT(session_hash) DO UPDATE SET device_hash = excluded.device_hash
+    `).run(digest(deviceKey), user.id, digest(token));
+    return { deviceKey };
+  }
+
+  renew(deviceKey: string): LoginResult {
+    if (!/^dk_[A-Za-z0-9_-]{43}$/.test(deviceKey)) throw loginExpired();
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const hash = digest(deviceKey);
+      const row = this.db.prepare(`
+        SELECT u.id, u.nickname, d.session_hash FROM identity_devices d
+        JOIN identity_users u ON u.id = d.user_id
+        WHERE d.device_hash = ? AND u.subject_hash IS NULL
+      `).get(hash);
+      if (!row) throw loginExpired();
+      this.db.prepare('DELETE FROM identity_sessions WHERE token_hash = ?').run(String(row.session_hash));
+      const login = this.session({ id: String(row.id), nickname: String(row.nickname) });
+      this.db.prepare('UPDATE identity_devices SET session_hash = ? WHERE device_hash = ?')
+        .run(digest(login.token), hash);
+      this.db.exec('COMMIT');
+      return login;
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
+  }
+
+  rotateRecovery(token: string): { recoveryCode: string } {
+    const user = this.localActor(token);
+    const code = randomBytes(16).toString('hex').toUpperCase();
+    this.db.prepare(`
+      INSERT INTO identity_recovery(user_id, code_hash) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET code_hash = excluded.code_hash
+    `).run(user.id, digest('recovery:' + code));
+    return { recoveryCode: 'DLR-' + code.match(/.{4}/g)!.join('-') };
+  }
+
+  recover(value: unknown): LoginResult {
+    const code = typeof value === 'string' && value.length <= 100
+      ? value.replace(/[\s-]/g, '').toUpperCase() : '';
+    const row = /^DLR[A-F0-9]{32}$/.test(code) && this.db.prepare(`
+      SELECT u.id, u.nickname FROM identity_recovery r
+      JOIN identity_users u ON u.id = r.user_id
+      WHERE r.code_hash = ? AND u.subject_hash IS NULL
+    `).get(digest('recovery:' + code.slice(3)));
+    if (!row) throw Errors.unauthorized('恢复码无效或已更换，请检查后再试。');
+    return this.session({ id: String(row.id), nickname: String(row.nickname) });
   }
 
   authenticate(token: string): UserIdentity {
@@ -173,6 +252,18 @@ export class IdentityService {
   }
 
   logout(token: string): void {
-    this.db.prepare('DELETE FROM identity_sessions WHERE token_hash = ?').run(digest(token));
+    const hash = digest(token);
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const device = this.db.prepare(
+        'DELETE FROM identity_devices WHERE device_hash = ? OR session_hash = ? RETURNING session_hash',
+      ).get(hash, hash);
+      this.db.prepare('DELETE FROM identity_sessions WHERE token_hash = ?')
+        .run(device ? String(device.session_hash) : hash);
+      this.db.exec('COMMIT');
+    } catch (error) {
+      this.db.exec('ROLLBACK');
+      throw error;
+    }
   }
 }

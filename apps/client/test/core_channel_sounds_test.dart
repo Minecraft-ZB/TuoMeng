@@ -15,7 +15,58 @@ import 'package:tuomeng/platform/platform_bridge.dart';
 class _Media extends RealLiveKitAdapter {
   bool fail = false;
   final phases = StreamController<RoomConnectionPhase>.broadcast();
-  final peers = StreamController<List<LiveKitRemoteParticipantSnapshot>>.broadcast();
+  final peers =
+      StreamController<List<LiveKitRemoteParticipantSnapshot>>.broadcast();
+  final messages = StreamController<LiveKitDataMessage>.broadcast();
+  final sent = <MemberStateSyncPayload>[];
+  final mixes = <Map<String, double>>[];
+  Completer<void>? applyingMix;
+
+  @override
+  Stream<LiveKitDataMessage> get dataMessagesStream => messages.stream;
+
+  @override
+  Future<void> publishData({
+    required String topic,
+    required List<int> payload,
+    bool reliable = true,
+  }) async {
+    if (topic == MemberStateSyncPayload.topic) {
+      sent.add(MemberStateSyncPayload.tryDecodeBytes(payload)!);
+    }
+  }
+
+  @override
+  Future<void> applyRemoteVolumes({
+    required Map<String, double> participantVolumes,
+    required bool deafened,
+  }) async {
+    mixes.add(Map.of(participantVolumes));
+    await applyingMix?.future;
+  }
+
+  void state({
+    required bool muted,
+    String sender = 'a',
+    String claimed = 'a',
+    bool manual = true,
+    bool deaf = false,
+    VoiceInputMode mode = VoiceInputMode.vad,
+  }) {
+    messages.add(
+      LiveKitDataMessage(
+        topic: MemberStateSyncPayload.topic,
+        senderIdentity: sender,
+        data: MemberStateSyncPayload(
+          senderId: claimed,
+          muted: muted,
+          deafened: deaf,
+          inputMode: mode,
+          micChangedByUser: manual,
+        ).encodeBytes(),
+      ),
+    );
+  }
 
   @override
   Stream<RoomConnectionPhase> get connectionPhaseStream => phases.stream;
@@ -54,23 +105,24 @@ class _Media extends RealLiveKitAdapter {
   Future<void> dispose() async {
     await phases.close();
     await peers.close();
+    await messages.close();
     await super.dispose();
   }
 }
 
 Future<RoomSessionData> _admit() async => RoomSessionData(
-      roomId: 'room',
-      roomName: 'voice',
-      participantId: 'self',
-      nickname: '小队员',
-      role: 'member',
-      isLocked: false,
-      isHostMuted: false,
-      sessionToken: 'mock',
-      sessionExpiresAt: DateTime.now().add(const Duration(minutes: 10)),
-      livekitUrl: 'wss://voice.example.com',
-      livekitToken: 'mock',
-    );
+  roomId: 'room',
+  roomName: 'voice',
+  participantId: 'self',
+  nickname: '小队员',
+  role: 'member',
+  isLocked: false,
+  isHostMuted: false,
+  sessionToken: 'mock',
+  sessionExpiresAt: DateTime.now().add(const Duration(minutes: 10)),
+  livekitUrl: 'wss://voice.example.com',
+  livekitToken: 'mock',
+);
 
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
@@ -97,7 +149,7 @@ void main() {
     await controller.bridge.dispose();
   });
 
-  test('both packaged channel cues contain different PCM audio', () async {
+  test('all packaged channel cues contain different PCM audio', () async {
     final samples = <Uint8List>[];
     for (final cue in ChannelCue.values) {
       final wave = await rootBundle.load('assets/sounds/${cue.name}.wav');
@@ -106,12 +158,16 @@ void main() {
       expect(ascii.decode(bytes.sublist(8, 12)), 'WAVE');
       expect(wave.getUint16(20, Endian.little), 1);
       expect(bytes.skip(44).any((value) => value != 0), isTrue);
+      for (final other in samples) {
+        expect(bytes, isNot(orderedEquals(other)));
+      }
       samples.add(bytes);
     }
-    expect(samples.first, isNot(orderedEquals(samples.last)));
   });
 
-  testWidgets('only an established call plays local entry and exit once', (tester) async {
+  testWidgets('only an established call plays local entry and exit once', (
+    tester,
+  ) async {
     await controller.initialize();
     expect(cues, isEmpty);
     media.fail = true;
@@ -126,65 +182,191 @@ void main() {
     expect(cues, [ChannelCue.join, ChannelCue.leave]);
   });
 
-  testWidgets('group changes coalesce, brief reconnects and repeated rosters stay silent', (tester) async {
-    await controller.initialize();
-    await controller.enterSpaceVoice(_admit);
-    await tester.pump(const Duration(seconds: 1));
-    media.roster(['a', 'b']);
-    media.roster(['a', 'b', 'c']);
-    media.roster(['c', 'b', 'a']);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(cues, [ChannelCue.join, ChannelCue.join]);
-    media.roster(['a', 'b']);
-    await tester.pump();
-    await tester.pump(const Duration(milliseconds: 250));
-    media.roster(['a', 'b', 'c']);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(cues.length, 2);
-    media.phases.add(RoomConnectionPhase.reconnecting);
-    await tester.pump();
-    media.roster([]);
-    await tester.pump();
-    media.phases.add(RoomConnectionPhase.connected);
-    await tester.pump();
-    media.roster(['a', 'b']);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(cues.length, 2);
-    media.roster(['a']);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    expect(cues.last, ChannelCue.leave);
-    expect(cues.length, 3);
-    await controller.toggleDeafen();
-    media.roster(['a', 'c']);
-    await tester.pump();
-    await tester.pump(const Duration(seconds: 1));
-    await controller.leaveRoom();
-    expect(cues.length, 3);
-  });
+  testWidgets(
+    'group changes coalesce, brief reconnects and repeated rosters stay silent',
+    (tester) async {
+      await controller.initialize();
+      await controller.enterSpaceVoice(_admit);
+      await tester.pump(const Duration(seconds: 1));
+      media.roster(['a', 'b']);
+      media.roster(['a', 'b', 'c']);
+      media.roster(['c', 'b', 'a']);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(cues, [ChannelCue.join, ChannelCue.join]);
+      media.roster(['a', 'b']);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 250));
+      media.roster(['a', 'b', 'c']);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(cues.length, 2);
+      media.phases.add(RoomConnectionPhase.reconnecting);
+      await tester.pump();
+      media.roster([]);
+      await tester.pump();
+      media.phases.add(RoomConnectionPhase.connected);
+      await tester.pump();
+      media.roster(['a', 'b']);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(cues.length, 2);
+      media.roster(['a']);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(cues.last, ChannelCue.leave);
+      expect(cues.length, 3);
+      await controller.toggleDeafen();
+      media.roster(['a', 'c']);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      await controller.leaveRoom();
+      expect(cues.length, 4);
+      expect(cues.last, ChannelCue.deafenOn);
+    },
+  );
 
-  testWidgets('old profiles default on; switching off is durable and cancels pending cues', (tester) async {
-    expect(UserProfileSettings.fromJson({}, fallbackClientId: 'old').channelSoundsEnabled, isTrue);
-    await controller.initialize();
-    await controller.enterSpaceVoice(_admit);
-    await tester.pump(const Duration(seconds: 1));
-    media.roster(['a', 'b']);
-    await tester.pump();
-    await controller.setChannelSoundsEnabled(false);
-    await tester.pump(const Duration(seconds: 1));
-    await controller.leaveRoom();
-    await controller.enterSpaceVoice(_admit);
-    await controller.leaveRoom();
-    expect(cues, [ChannelCue.join]);
-    final saved = (await store.load()).copyWith(nickname: 'new').toJson();
-    expect(UserProfileSettings.fromJson(saved, fallbackClientId: 'old').channelSoundsEnabled, isFalse);
-  });
+  testWidgets(
+    'manual mic and headphone cues are distinct, PTT and disabled cues stay silent',
+    (tester) async {
+      await controller.initialize();
+      await controller.enterSpaceVoice(_admit);
+      await tester.pump();
+      expect(media.sent.last.micChangedByUser, isFalse);
+      await controller.toggleMute();
+      expect(media.sent.last.micChangedByUser, isTrue);
+      await controller.setManualMuted(true);
+      await controller.toggleMute();
+      await controller.toggleDeafen();
+      expect(media.sent.last.micChangedByUser, isFalse);
+      await controller.toggleDeafen();
+      await controller.setInputMode(VoiceInputMode.ptt);
+      await controller.setManualPttHeld(true);
+      await controller.setManualPttHeld(false);
+      await controller.toggleMute();
+      expect(media.sent.last.micChangedByUser, isFalse);
+      await controller.setInputMode(VoiceInputMode.vad);
+      await controller.setChannelSoundsEnabled(false);
+      await controller.toggleMute();
+      expect(media.sent.last.micChangedByUser, isTrue);
+      await controller.toggleDeafen();
+      await controller.toggleDeafen();
+      await controller.leaveRoom();
+      expect(cues, [
+        ChannelCue.join,
+        ChannelCue.micOff,
+        ChannelCue.micOn,
+        ChannelCue.deafenOn,
+        ChannelCue.deafenOff,
+      ]);
+    },
+  );
+
+  testWidgets(
+    'peer cues validate sender and ignore snapshots, duplicate events, PTT, deafen and reconnect',
+    (tester) async {
+      await controller.initialize();
+      await controller.enterSpaceVoice(_admit);
+      await tester.pump(const Duration(seconds: 1));
+      media.state(muted: false, manual: false);
+      media.state(muted: true, sender: 'a', claimed: 'other');
+      media.state(muted: true, sender: 'other');
+      media.state(muted: true, sender: 'other', claimed: 'other');
+      await tester.pump();
+      expect(controller.members.last.isMuted, isFalse);
+      media.state(muted: true);
+      media.state(muted: true);
+      media.state(muted: false);
+      media.state(muted: true, mode: VoiceInputMode.ptt);
+      media.state(muted: false, mode: VoiceInputMode.ptt);
+      media.state(muted: true, deaf: true);
+      media.state(muted: false, manual: false);
+      await tester.pump();
+      expect(cues, [
+        ChannelCue.join,
+        ChannelCue.peerMicOff,
+        ChannelCue.peerMicOn,
+      ]);
+      await controller.toggleDeafen();
+      media.state(muted: true);
+      await tester.pump();
+      await controller.toggleDeafen();
+      media.phases.add(RoomConnectionPhase.reconnecting);
+      await tester.pump();
+      media.state(muted: false);
+      await tester.pump();
+      media.phases.add(RoomConnectionPhase.connected);
+      await tester.pump();
+      media.roster(['a']);
+      media.state(muted: true, manual: false);
+      await tester.pump(const Duration(seconds: 1));
+      expect(cues.skip(3), [ChannelCue.deafenOn, ChannelCue.deafenOff]);
+      await controller.leaveRoom();
+    },
+  );
+
+  testWidgets(
+    'member volume updates before native completion and preserves the other mix',
+    (tester) async {
+      await controller.initialize();
+      await controller.enterSpaceVoice(_admit);
+      media.roster(['a', 'b']);
+      await tester.pump();
+      await controller.setMemberVolume('b', .75);
+      media.applyingMix = Completer<void>();
+      double? notified;
+      controller.addListener(() {
+        if (controller.isInRoom) {
+          notified = controller.members
+              .firstWhere((m) => m.participantId == 'a')
+              .volume;
+        }
+      });
+      final pending = controller.setMemberVolume('a', .32);
+      expect(notified, .32);
+      expect(media.mixes.last, {'a': .32, 'b': .75});
+      media.applyingMix!.complete();
+      await pending;
+      await controller.leaveRoom();
+    },
+  );
+
+  testWidgets(
+    'old profiles default on; switching off is durable and cancels pending cues',
+    (tester) async {
+      expect(
+        UserProfileSettings.fromJson(
+          {},
+          fallbackClientId: 'old',
+        ).channelSoundsEnabled,
+        isTrue,
+      );
+      await controller.initialize();
+      await controller.enterSpaceVoice(_admit);
+      await tester.pump(const Duration(seconds: 1));
+      media.roster(['a', 'b']);
+      await tester.pump();
+      await controller.setChannelSoundsEnabled(false);
+      await tester.pump(const Duration(seconds: 1));
+      await controller.leaveRoom();
+      await controller.enterSpaceVoice(_admit);
+      await controller.leaveRoom();
+      expect(cues, [ChannelCue.join]);
+      final saved = (await store.load()).copyWith(nickname: 'new').toJson();
+      expect(
+        UserProfileSettings.fromJson(
+          saved,
+          fallbackClientId: 'old',
+        ).channelSoundsEnabled,
+        isFalse,
+      );
+    },
+  );
 
   test('cue failures do not escape into the call lifecycle', () async {
-    final sounds = ChannelSounds(play: (_) async => throw StateError('output missing'));
+    final sounds = ChannelSounds(
+      play: (_) async => throw StateError('output missing'),
+    );
     sounds.entered([], audible: true);
     sounds.left(audible: true);
     await Future<void>.delayed(Duration.zero);

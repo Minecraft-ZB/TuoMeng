@@ -82,7 +82,7 @@ class FakeLiveKitGateway implements LiveKitGateway {
       roomRecord: false,
       canPublish: !params.isHostMuted,
       canSubscribe: true,
-      canPublishData: true,
+      canPublishData: !params.textMuted,
       canUpdateOwnMetadata: false,
     });
     return token.toJwt();
@@ -169,6 +169,39 @@ function bearer(token: string): Record<string, string> {
   return { Authorization: 'Bearer ' + token };
 }
 
+test('HTTP legacy owner retains their space through renewal and recovery on another device', async t => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+  const post = (path: string, token?: string, body: object = {}) =>
+    jsonRequest(server.baseUrl, 'POST', '/api/v1/' + path, { body, headers: token ? bearer(token) : {} });
+  const list = (token: string) => jsonRequest(server.baseUrl, 'GET', '/api/v1/spaces', { headers: bearer(token) });
+  const login = await post('auth/local', undefined, { nickname: '原房主' });
+  const owner = login.body.token;
+  const created = await post('spaces', owner, { name: '小队' });
+  assert.equal(created.status, 201);
+  const enrollment = await post('auth/device', owner);
+  assert.equal(enrollment.headers.get('cache-control'), 'no-store');
+  const device = enrollment.body.deviceKey;
+  const { recoveryCode } = (await post('auth/recovery', owner)).body;
+  server.setNow(Date.now() + 31 * 86400000);
+  assert.equal((await list(owner)).status, 401);
+  assert.equal((await list(device)).status, 401);
+  const renewed = await post('auth/renew', device);
+  assert.equal(renewed.status, 200);
+  const other = await post('auth/recover', undefined, { recoveryCode });
+  assert.equal(other.status, 200);
+  for (const token of [renewed.body.token, other.body.token]) {
+    const current = await list(token);
+    assert.equal(current.body.spaces[0].role, 'owner');
+    assert.equal(current.body.spaces[0].id, created.body.id);
+    assert.equal(current.body.user.id, login.body.user.id);
+  }
+  assert.equal((await post('auth/logout', device)).status, 200);
+  assert.equal((await list(renewed.body.token)).status, 401);
+  assert.equal((await post('auth/renew', device)).status, 401);
+  assert.equal((await list(other.body.token)).status, 200);
+});
+
 test('HTTP local lobby: nickname, private spaces, shared voice call, leave and sign out', async t => {
   const createSecret = crypto.randomUUID();
   const server = await startTestServer({ roomCreateSecret: createSecret, publicBaseUrl: 'https://voice.example.org' });
@@ -177,7 +210,7 @@ test('HTTP local lobby: nickname, private spaces, shared voice call, leave and s
   const options = await jsonRequest(baseUrl, 'GET', '/api/v1/auth/options');
   assert.equal(options.status, 200);
   assert.deepEqual(options.body, {
-    service: 'tuomeng-server', providers: [], local: true, createSecretRequired: true,
+    service: 'tuomeng-server', providers: [], local: true, deviceLogin: true, createSecretRequired: true,
     inviteBaseUrl: 'https://voice.example.org',
   });
   const local = async (nickname: string) => {
@@ -232,6 +265,128 @@ test('HTTP local lobby: nickname, private spaces, shared voice call, leave and s
   assert.deepEqual(afterLeave.body, { user: rename.body.user, spaces: [] });
   assert.equal((await jsonRequest(baseUrl, 'POST', '/api/v1/auth/logout', { headers: member })).status, 200);
   assert.equal((await jsonRequest(baseUrl, 'GET', '/api/v1/spaces', { headers: member })).status, 401);
+});
+
+test('HTTP persistent chat: isolated history, download, channel deletion and blocked accounts', async t => {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'tuomeng-history-'));
+  const identityDb = path.join(directory, 'identity.sqlite');
+  let server = await startTestServer({ identityDb });
+  t.after(async () => {
+    await server.close();
+    await fsp.unlink(identityDb);
+    await fsp.rmdir(directory);
+  });
+  const post = (route: string, body: unknown, headers: Record<string, string> = {}) =>
+    jsonRequest(server.baseUrl, 'POST', '/api/v1/' + route, { headers, body });
+  const get = (route: string, headers: Record<string, string>) =>
+    jsonRequest(server.baseUrl, 'GET', '/api/v1/' + route, { headers });
+  const login = async (nickname: string) => {
+    const result = await post('auth/local', { nickname });
+    return { headers: bearer(result.body.token), id: result.body.user.id };
+  };
+  const owner = await login('创建者');
+  const mod = await login('管理员');
+  const member = await login('小伙伴');
+  const outside = await login('访客');
+  const { id, inviteCode } = (await post('spaces', { name: '小队' }, owner.headers)).body;
+  const base = 'spaces/' + id;
+  for (const person of [mod, member]) {
+    assert.equal((await post('spaces/join', { inviteCode }, person.headers)).status, 200);
+  }
+  const initial = await get(base, member.headers);
+  assert.equal(initial.body.selfId, member.id);
+  assert.equal(initial.body.inviteCode, undefined);
+  assert.deepEqual(initial.body.channels, [{ id: 'default', name: '大厅', isDefault: true, voiceCount: 0 }]);
+  assert.equal((await get(base, outside.headers)).status, 404);
+  const promote = await post(base + '/members', { action: 'admin', userId: mod.id, enabled: true }, owner.headers);
+  assert.equal(promote.status, 200);
+  const creation = await post(base + '/channels', { action: 'create', name: '夜读' }, mod.headers);
+  assert.equal(creation.body.role, 'admin');
+  const channelId = creation.body.channels[1].id;
+  const scope = base + '/channels/' + channelId;
+  const history = scope + '/messages';
+  const lobby = base + '/channels/default/messages';
+  for (let i = 1; i <= 5; i++) {
+    const result = await post(history, { text: '消息 ' + i }, member.headers);
+    assert.equal(result.status, 201);
+    assert.equal(result.body.userId, member.id);
+    assert.equal(result.body.nickname, '小伙伴');
+    assert.equal(result.body.id, i);
+  }
+  assert.equal((await post(history, { text: '空'.repeat(2001) }, member.headers)).status, 400);
+  assert.equal((await post(history, { text: '  ' }, member.headers)).status, 400);
+  assert.deepEqual((await get(lobby, member.headers)).body.messages, []);
+  assert.equal((await get(history, outside.headers)).status, 404);
+  const page = async (params: string) => {
+    const { body } = await get(history + '?' + params, owner.headers);
+    return [body.messages.map((m: { id: number }) => m.id), body.hasMore];
+  };
+  assert.deepEqual(await page('limit=2'), [[4, 5], true]);
+  assert.deepEqual(await page('before=4&limit=2'), [[2, 3], true]);
+  assert.deepEqual(await page('before=2&limit=2'), [[1], false]);
+  assert.deepEqual(await page('after=1&limit=2'), [[2, 3], true]);
+  assert.deepEqual(await page('after=3&limit=2'), [[4, 5], false]);
+  for (const params of ['before=3&after=1', 'before=-1', 'limit=101', 'limit=0', 'after=1&after=2']) {
+    assert.equal((await get(history + '?' + params, owner.headers)).status, 400);
+  }
+
+  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  const upload = (name: string, data: Buffer, headers = member.headers) =>
+    fetch(server.baseUrl + '/api/v1/' + scope + '/files', {
+      method: 'POST', headers: { ...headers, 'X-File-Name': encodeURIComponent(name), 'Content-Type': 'image/png' },
+      body: new Uint8Array(data),
+    });
+  for (const rejected of ['../abc', '..\\file.txt', 'C:folder.zip', 'nul.txt', 'a\r\nxyz', '..']) {
+    assert.equal((await upload(rejected, png)).status, 400);
+  }
+  assert.equal((await upload('空.txt', Buffer.alloc(0))).status, 400);
+  assert.equal((await upload('图.png', png, outside.headers)).status, 404);
+  const opaque = await upload('图.png', Buffer.from('<html>test</html>'));
+  assert.equal((await opaque.json() as any).attachment.mimeType, 'application/octet-stream');
+  const uploaded = await upload('夏夜 (1).png', png);
+  assert.equal(uploaded.status, 201);
+  const image = await uploaded.json() as any;
+  assert.equal(image.attachment.mimeType, 'image/png');
+  assert.equal(image.attachment.name, '夏夜 (1).png');
+  assert.equal(image.attachment.sizeBytes, png.length);
+  const file = scope + '/files/' + image.attachment.id;
+  assert.equal((await get(file, {})).status, 401);
+  assert.equal((await get(file, outside.headers)).status, 404);
+  assert.equal((await get(base + '/channels/default/files/' + image.attachment.id, owner.headers)).status, 404);
+
+  await server.close();
+  server = await startTestServer({ identityDb });
+  assert.deepEqual((await get(history + '?limit=1', member.headers)).body.messages, [image]);
+  const response = await fetch(server.baseUrl + '/api/v1/' + file, { headers: owner.headers });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get('content-type'), 'image/png');
+  assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
+  assert.match(response.headers.get('content-disposition')!, /^attachment;/);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
+
+  const toggle = (action: string, enabled: boolean) =>
+    post(base + '/members', { action, userId: member.id, enabled }, mod.headers);
+  assert.equal((await toggle('textMute', true)).status, 200);
+  assert.equal((await post(history, { text: '无法发送' }, member.headers)).status, 403);
+  assert.equal((await upload('图.png', png)).status, 403);
+  assert.equal((await get(history, member.headers)).status, 200);
+  assert.equal((await toggle('block', true)).status, 200);
+  assert.deepEqual((await get('spaces', member.headers)).body.spaces, []);
+  for (const route of [base, file, history, lobby]) {
+    const result = await get(route, member.headers);
+    assert.equal(result.status, 403);
+    assert.equal(result.body.error.code, 'PARTICIPANT_KICKED');
+  }
+  assert.equal((await post('spaces/join', { inviteCode }, member.headers)).status, 403);
+  assert.equal((await post(base + '/voice', {}, member.headers)).status, 403);
+  assert.equal((await toggle('block', false)).status, 200);
+  assert.equal((await get(history, member.headers)).status, 200);
+  const remove = { action: 'delete', channelId, confirmHistory: true };
+  assert.equal((await post(base + '/channels', remove, mod.headers)).status, 403);
+  assert.equal((await post(base + '/channels', { ...remove, confirmHistory: false }, owner.headers)).status, 400);
+  assert.equal((await post(base + '/channels', remove, owner.headers)).status, 200);
+  assert.equal((await get(file, member.headers)).status, 404);
+  assert.equal((await get(history, member.headers)).status, 404);
 });
 
 test('HTTP production lobby with no configured provider does not enable local sign-in', async t => {

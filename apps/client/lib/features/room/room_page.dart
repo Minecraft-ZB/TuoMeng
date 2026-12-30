@@ -6,17 +6,22 @@ import '../../core/room_controller.dart';
 import '../../core/update_service.dart';
 import '../../platform/platform_bridge.dart';
 import '../dream_ui.dart';
+import '../../core/lobby_controller.dart';
+import 'space_panel.dart';
+import 'channel_chat.dart';
 import '../settings/settings_page.dart';
 
 /// 托梦实时语音房间主界面（成员列表、说话高亮、单人音量、网络指标、房主管控、临时聊天与底部语控栏）。
 class RoomPage extends StatefulWidget {
   const RoomPage({
     super.key,
+    this.lobby,
     required this.controller,
     required this.updateService,
   });
 
   final VoiceRoomController controller;
+  final LobbyController? lobby;
   final TuoMengUpdateService updateService;
 
   @override
@@ -393,12 +398,20 @@ class _RoomPageState extends State<RoomPage> {
                 final short = box.maxHeight < 365;
                 final wide = box.maxWidth >= 740;
                 final members = _MembersPane(controller: ctrl);
-                final chat = _ChatPane(
-                  controller: ctrl,
-                  inputController: _chatInputController,
-                  scrollController: _chatScrollController,
-                  onSend: _sendChat,
-                );
+                final lobby = widget.lobby;
+                final space = ctrl.isSpaceCall ? lobby?.activeSpace : null;
+                final chat = space != null && lobby != null
+                    ? ChannelChat(
+                        key: ValueKey((space.id, lobby.activeChannel)),
+                        client: space,
+                        channel: lobby.activeChannel,
+                      )
+                    : _ChatPane(
+                        controller: ctrl,
+                        inputController: _chatInputController,
+                        scrollController: _chatScrollController,
+                        onSend: _sendChat,
+                      );
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -407,6 +420,16 @@ class _RoomPageState extends State<RoomPage> {
                     else
                       const SizedBox.shrink(),
                     const Divider(height: 1, color: nightLine),
+                    if (space != null && lobby != null)
+                      Offstage(
+                        offstage: box.maxHeight < 340,
+                        child: SpaceStrip(
+                          key: ValueKey((space.id, lobby.activeChannel)),
+                          lobby: lobby,
+                          client: space,
+                          compact: short,
+                        ),
+                      ),
                     if (notice != null && !short)
                       Container(
                         color: ctrl.errorMessage != null
@@ -472,8 +495,9 @@ class _RoomPageState extends State<RoomPage> {
                                       ),
                                       Tab(
                                         height: short ? 34 : 46,
-                                        text:
-                                            '临时聊天 (${ctrl.chatMessages.length})',
+                                        text: space == null
+                                            ? '临时聊天 (${ctrl.chatMessages.length})'
+                                            : '频道聊天',
                                       ),
                                     ],
                                   ),
@@ -550,8 +574,11 @@ class _MembersPane extends StatelessWidget {
                       member: member,
                       grid: columns > 1,
                       canModerate: controller.isHost && !member.isLocal,
-                      onVolumeChanged: (v) =>
-                          controller.setMemberVolume(member.participantId, v),
+                      volumeControl:
+                          member.isLocal &&
+                              controller.bridge.platformName != 'windows'
+                          ? null
+                          : _RoomVolume(controller: controller, member: member),
                       onToggleHostMute: () => controller.setMemberHostMuted(
                         member.participantId,
                         !member.isHostMuted,
@@ -573,7 +600,7 @@ class _MemberCard extends StatelessWidget {
     required this.member,
     required this.grid,
     required this.canModerate,
-    required this.onVolumeChanged,
+    required this.volumeControl,
     required this.onToggleHostMute,
     required this.onKick,
   });
@@ -581,7 +608,7 @@ class _MemberCard extends StatelessWidget {
   final RoomMemberView member;
   final bool grid;
   final bool canModerate;
-  final ValueChanged<double> onVolumeChanged;
+  final Widget? volumeControl;
   final VoidCallback onToggleHostMute;
   final VoidCallback onKick;
 
@@ -757,51 +784,9 @@ class _MemberCard extends StatelessWidget {
                       if (canModerate) moderation,
                     ],
                   ),
-                if (!member.isLocal) ...[
-                  const SizedBox(height: 6),
-                  SizedBox(
-                    height: 42,
-                    child: Row(
-                      children: [
-                        const Icon(
-                          Icons.volume_up_outlined,
-                          size: 18,
-                          color: starlight,
-                        ),
-                        Expanded(
-                          child: SliderTheme(
-                            data: SliderTheme.of(context).copyWith(
-                              trackHeight: 3,
-                              activeTrackColor: speaking
-                                  ? dreamMint
-                                  : dreamLilac,
-                              inactiveTrackColor: nightLine,
-                              thumbColor: moonlight,
-                              thumbShape: const RoundSliderThumbShape(
-                                enabledThumbRadius: 6,
-                              ),
-                              overlayShape: const RoundSliderOverlayShape(
-                                overlayRadius: 17,
-                              ),
-                            ),
-                            child: Slider(
-                              value: member.volume,
-                              divisions: 20,
-                              label: '${(member.volume * 100).round()}%',
-                              onChanged: onVolumeChanged,
-                            ),
-                          ),
-                        ),
-                        Text(
-                          '${(member.volume * 100).round()}%',
-                          style: const TextStyle(
-                            fontSize: 12,
-                            color: starlight,
-                          ),
-                        ),
-                      ],
-                    ),
-                  ),
+                if (volumeControl != null) ...[
+                  const SizedBox(height: 12),
+                  volumeControl!,
                 ] else if (grid)
                   SizedBox(
                     height: 48,
@@ -817,6 +802,123 @@ class _MemberCard extends StatelessWidget {
           ),
           if (grid && canModerate)
             Positioned(top: 0, right: 0, child: moderation),
+        ],
+      ),
+    );
+  }
+}
+
+class _RoomVolume extends StatelessWidget {
+  const _RoomVolume({required this.controller, required this.member});
+  final VoiceRoomController controller;
+  final RoomMemberView member;
+
+  @override
+  Widget build(BuildContext context) {
+    final local = member.isLocal;
+    final percent = local
+        ? controller.settings.microphoneGainPercent
+        : (member.volume * 100).round();
+    final color = percent == 0
+        ? dreamCoral
+        : local
+        ? dreamMint
+        : dreamLilac;
+    final label = local ? '我的麦克风' : '收听音量';
+    final hint = local
+        ? '调整队友听到的声音，超过 100% 可能失真'
+        : '只调整你听到的${member.nickname}的声音';
+    final error = local ? controller.microphoneGainError : null;
+    void change(double value) {
+      if (local) {
+        controller.setMicrophoneGainPercent(value.round());
+      } else {
+        controller.setMemberVolume(member.participantId, value.round() / 100);
+      }
+    }
+
+    return Container(
+      decoration: BoxDecoration(
+        color: const Color(0x66091427),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 3),
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Padding(
+            padding: const EdgeInsets.only(left: 9, right: 2, top: 3),
+            child: Row(
+              children: [
+                Icon(
+                  local
+                      ? Icons.mic_none_rounded
+                      : percent == 0
+                      ? Icons.volume_off_rounded
+                      : Icons.volume_up_rounded,
+                  size: 17,
+                  color: color,
+                ),
+                const SizedBox(width: 6),
+                Expanded(
+                  child: Tooltip(
+                    message: hint,
+                    child: Text(
+                      label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 12, color: moonlight),
+                    ),
+                  ),
+                ),
+                Tooltip(
+                  message: '还原到 100%',
+                  child: TextButton(
+                    key: ValueKey('volume_reset_${member.participantId}'),
+                    style: TextButton.styleFrom(
+                      minimumSize: const Size(48, 32),
+                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                      padding: const EdgeInsets.symmetric(horizontal: 6),
+                      foregroundColor: color,
+                    ),
+                    onPressed: () => change(100),
+                    child: Text('$percent%'),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          SizedBox(
+            height: 36,
+            child: SliderTheme(
+              data: SliderTheme.of(context).copyWith(
+                trackHeight: 4,
+                activeTrackColor: color,
+                inactiveTrackColor: const Color(0xFF374766),
+                thumbColor: moonlight,
+                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
+                overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
+              ),
+              child: Semantics(
+                label: local ? label : '${member.nickname}的$label',
+                child: Slider(
+                  key: ValueKey('room_volume_${member.participantId}'),
+                  value: percent.toDouble(),
+                  max: local ? 200 : 100,
+                  semanticFormatterCallback: (v) => '${v.round()}%',
+                  onChanged: change,
+                ),
+              ),
+            ),
+          ),
+          if (error != null)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(10, 0, 10, 9),
+              child: Text(
+                error,
+                style: const TextStyle(fontSize: 12, color: dreamCoral),
+              ),
+            ),
         ],
       ),
     );
@@ -1016,6 +1118,9 @@ class _VoiceControlDock extends StatelessWidget {
         ? '已闭耳'
         : controller.isInterruptedBySystem
         ? '语音中断'
+        : controller.bridge.platformName == 'windows' &&
+              controller.settings.microphoneGainPercent == 0
+        ? '麦克风音量为 0'
         : ptt && !active
         ? '待发言'
         : '麦克风开启';

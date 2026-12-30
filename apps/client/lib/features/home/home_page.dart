@@ -9,6 +9,7 @@ import '../../platform/android_platform.dart';
 import '../../platform/platform_bridge.dart';
 import '../desktop_frame.dart';
 import '../dream_ui.dart';
+import '../room/space_panel.dart';
 import '../settings/settings_page.dart';
 import '../update/update_dialog.dart';
 
@@ -154,6 +155,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     String? hint,
     bool secret = false,
     bool paste = false,
+    bool private = false,
     required Future<void> Function(String value, String password) submit,
   }) async {
     final values = await showDialog<(String, String)>(
@@ -166,6 +168,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         hint: hint,
         secret: secret,
         paste: paste,
+        private: private,
       ),
     );
     if (values != null && mounted) await submit(values.$1, values.$2);
@@ -215,6 +218,44 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _accountAction(String value) async {
     switch (value) {
+      case 'recovery':
+        if (!await _confirm(
+              '生成新的账号恢复码？',
+              '换电脑或重装后，用它可以找回原来的服务器和房主身份。生成后旧码立即失效，已登录的设备不受影响。',
+              '生成恢复码',
+            ) || !mounted) {
+          return;
+        }
+        final code = await lobby.rotateRecovery();
+        if (!mounted || code == null) return;
+        await showDialog<void>(
+          context: context,
+          barrierDismissible: false,
+          builder: (ctx) => AlertDialog(
+            title: const Text('请私下保存恢复码'),
+            scrollable: true,
+            content: SizedBox(
+              width: 350,
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Text('仅显示这一次。拿到它的人就能登录你的账号，请抄在安全的地方，别当成邀请码发给朋友。'),
+                  const SizedBox(height: 20),
+                  SelectableText(
+                    code,
+                    style: const TextStyle(color: dreamMint, fontSize: 18, fontFamily: 'monospace'),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx),
+                child: const Text('我已保存'),
+              ),
+            ],
+          ),
+        );
       case 'rename':
         await _form(
           '修改昵称',
@@ -226,7 +267,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       case 'logout':
         if (await _confirm(
               '退出登录？',
-              lobby.local ? '退出后无法用同一昵称找回账号。临时离开请直接关闭应用。' : '这台设备将不再记住本次登录。',
+              lobby.deviceLogin
+                  ? '退出会取消本机自动登录。要找回原账号和房主身份，需先在“个人资料”里生成并保存账号恢复码。暂时离开请直接关窗口。'
+                  : lobby.local ? '退出后无法用同一昵称找回账号。临时离开请直接关闭应用。' : '这台设备将不再记住本次登录。',
               '退出登录',
             ) &&
             mounted) {
@@ -393,9 +436,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             tooltip: '个人资料',
             enabled: !lobby.busy,
             onSelected: _accountAction,
-            itemBuilder: (_) => const [
-              PopupMenuItem(value: 'rename', child: Text('修改昵称')),
-              PopupMenuItem(value: 'logout', child: Text('退出登录')),
+            itemBuilder: (_) => [
+              const PopupMenuItem(value: 'rename', child: Text('修改昵称')),
+              if (lobby.deviceLogin)
+                const PopupMenuItem(value: 'recovery', child: Text('账号恢复码')),
+              const PopupMenuItem(value: 'logout', child: Text('退出登录')),
             ],
             child: Padding(
               padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
@@ -698,7 +743,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               const SizedBox(width: 7),
               Flexible(
                 child: Text(
-                  lobby.beta
+                  lobby.deviceLogin
+                      ? '本机会记住账号。换电脑前，请点头像保存账号恢复码。'
+                      : lobby.beta
                       ? '本机保留登录 30 天，下次点头像即可进入。'
                       : '本地试用 · 登录在这台设备保留 30 天',
                   style: const TextStyle(
@@ -711,6 +758,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
         ],
+        if (lobby.deviceLogin)
+          TextButton.icon(
+            key: const Key('recover_login'),
+            icon: const Icon(Icons.key_rounded, size: 17),
+            onPressed: busy ? null : () => _form(
+              '找回原账号',
+              '账号恢复码',
+              'recovery_code',
+              hint: '输入 DLR 开头的恢复码',
+              private: true,
+              paste: true,
+              submit: (code, _) => lobby.recover(code),
+            ),
+            label: const Text('用恢复码找回原账号'),
+          ),
         for (final provider in ['qq', 'wechat'])
           if (lobby.providers.contains(provider))
             Padding(
@@ -986,6 +1048,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _space(Space s, bool wide, bool busy) {
+    final channels = OutlinedButton.icon(
+      onPressed: busy ? null : () => showSpacePanel(context, lobby, s),
+      icon: const Icon(Icons.tag_rounded, size: 17),
+      label: const Text('频道'),
+      style: OutlinedButton.styleFrom(
+        padding: const EdgeInsets.symmetric(horizontal: 10),
+        foregroundColor: dreamLilac,
+        minimumSize: const Size(0,42),
+      ),
+    );
     final details = Row(
       children: [
         DreamAvatar(s.name, size: wide ? 49 : 42),
@@ -1006,7 +1078,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
               const SizedBox(height: 4),
               Text(
-                '${s.members} 位成员${s.owner ? ' · 我创建的' : ''}',
+                '${s.members} 位成员${s.owner ? ' · 我创建的' : s.admin ? ' · 管理员' : ''}',
                 style: const TextStyle(fontSize: 12, color: starlight),
               ),
             ],
@@ -1058,6 +1130,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ? Row(
               children: [
                 Expanded(child: details),
+                channels,
+                const SizedBox(width: 10),
                 if (s.owner && s.invite != null) ...[
                   invite,
                   const SizedBox(width: 12),
@@ -1072,6 +1146,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 Row(
                   children: [
                     Expanded(child: details),
+                    channels,
                     menu,
                   ],
                 ),
@@ -1099,11 +1174,12 @@ class _EntryDialog extends StatefulWidget {
     required this.initial,
     required this.secret,
     required this.paste,
+    this.private = false,
     this.hint,
   });
   final String action, label, fieldKey, initial;
   final String? hint;
-  final bool secret, paste;
+  final bool secret, paste, private;
   @override
   State<_EntryDialog> createState() => _EntryDialogState();
 }
@@ -1138,6 +1214,10 @@ class _EntryDialogState extends State<_EntryDialog> {
         children: [
           TextField(
             key: Key(widget.fieldKey),
+            obscureText: widget.private,
+            autocorrect: !widget.private,
+            enableSuggestions: !widget.private,
+            enableIMEPersonalizedLearning: !widget.private,
             controller: _value,
             autofocus: true,
             onSubmitted: widget.secret ? null : (_) => _submit(),

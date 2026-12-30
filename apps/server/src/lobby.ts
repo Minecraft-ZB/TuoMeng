@@ -69,10 +69,11 @@ export class Lobby {
         service: 'tuomeng-server', providers: this.config.providers.map(p => p.name),
         ...(this.config.publicBaseUrl ? { inviteBaseUrl: this.config.publicBaseUrl } : {}),
         local, ...(local && this.config.betaPasscode ? { beta: true } : {}),
+        ...(local ? { deviceLogin: true } : {}),
         createSecretRequired: Boolean(this.config.roomCreateSecret),
       });
     }
-    if (post && ['/auth/local', '/auth/start', '/spaces', '/spaces/join'].includes(path)) {
+    if (post && ['/auth/local', '/auth/start', '/auth/recover', '/auth/renew', '/auth/recovery', '/spaces', '/spaces/join'].includes(path)) {
       const limit = this.attempts.checkAndConsume(path + ':' + ctx.clientIp);
       if (!limit.allowed) throw Errors.rateLimited(limit.retryAfterSeconds);
     }
@@ -93,12 +94,24 @@ export class Lobby {
       return sendJson(res, 201, this.identities.local(nickname));
     }
 
+    if (post && local && path === '/auth/recover') {
+      return sendJson(res, 200, this.identities.recover((await readJsonBody(req)).recoveryCode));
+    }
     const token = extractBearerToken(req);
-    const actor = this.identities.authenticate(token);
     if (post && path === '/auth/logout') {
       this.identities.logout(token);
       return sendJson(res, 200, { ok: true });
     }
+    if (post && local && path === '/auth/device') {
+      return sendJson(res, 200, this.identities.remember(token));
+    }
+    if (post && local && path === '/auth/renew') {
+      return sendJson(res, 200, this.identities.renew(token));
+    }
+    if (post && local && path === '/auth/recovery') {
+      return sendJson(res, 200, this.identities.rotateRecovery(token));
+    }
+    const actor = this.identities.authenticate(token);
     if (post && path === '/auth/profile') {
       const user = this.identities.rename(actor.id, (await readJsonBody(req)).nickname);
       return sendJson(res, 200, { user });
@@ -114,12 +127,54 @@ export class Lobby {
     if (post && path === '/spaces/join') {
       return sendJson(res, 200, this.spaces.join(actor, (await readJsonBody(req)).inviteCode));
     }
-    const action = /^\/spaces\/([a-f0-9-]+)\/(voice|rotate|leave)$/.exec(path);
+    const details = /^\/spaces\/([a-f0-9-]+)$/.exec(path);
+    if (req.method === 'GET' && details) {
+      return sendJson(res, 200, this.spaces.details(actor, details[1]!));
+    }
+    const chat = /^\/spaces\/([a-f0-9-]+)\/channels\/(default|[a-f0-9-]+)\/(messages|files)(?:\/([a-f0-9-]+))?$/.exec(path);
+    if (chat) {
+      const id = chat[1]!;
+      const channelId = chat[2]!;
+      const fileId = chat[4];
+      const service = this.spaces.chat;
+      if (chat[3] === 'messages' && !fileId) {
+        if (req.method === 'GET') return sendJson(res, 200, service.history(actor, id, channelId, url.searchParams));
+        if (post) {
+          const { text } = await readJsonBody(req);
+          return sendJson(res, 201, service.post(this.identities.authenticate(token), id, channelId, text));
+        }
+      }
+      if (chat[3] === 'files') {
+        if (post && !fileId) {
+          const message = await service.upload(() => this.identities.authenticate(token), id, channelId, req);
+          return sendJson(res, 201, message);
+        }
+        if (req.method === 'GET' && fileId) {
+          const file = service.download(actor, id, channelId, fileId);
+          const name = encodeURIComponent(file.name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16));
+          res.writeHead(200, {
+            'Content-Type': file.mimeType,
+            'Content-Length': String(file.data.byteLength),
+            'Content-Disposition': "attachment; filename*=UTF-8''" + name,
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+            'Cache-Control': 'private, no-store',
+          });
+          res.end(file.data);
+          return;
+        }
+      }
+    }
+    const action = /^\/spaces\/([a-f0-9-]+)\/(voice|rotate|leave|channels|members)$/.exec(path);
     if (post && action) {
       const id = action[1]!;
-      if (action[2] === 'voice') return sendJson(res, 200, await this.spaces.voice(actor, id, ctx));
-      if (action[2] === 'rotate') return sendJson(res, 200, this.spaces.rotate(actor, id));
-      this.spaces.leave(actor, id);
+      const body = await readJsonBody(req);
+      const current = this.identities.authenticate(token);
+      if (action[2] === 'voice') return sendJson(res, 200, await this.spaces.voice(current, id, ctx, body.channelId));
+      if (action[2] === 'channels') return sendJson(res, 200, await this.spaces.changeChannel(current, id, body));
+      if (action[2] === 'members') return sendJson(res, 200, await this.spaces.changeMember(current, id, body));
+      if (action[2] === 'rotate') return sendJson(res, 200, this.spaces.rotate(current, id));
+      this.spaces.leave(current, id);
       return sendJson(res, 200, { ok: true });
     }
     throw Errors.roomNotFound('未找到对应的操作');

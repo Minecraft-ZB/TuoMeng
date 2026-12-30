@@ -668,9 +668,13 @@ class MemberStateSyncPayload {
     required this.muted,
     required this.deafened,
     required this.inputMode,
+    this.micChangedByUser = false,
   });
 
   static const String topic = 'tuomeng.state';
+
+  // Initial state, device changes, PTT and reconnects are all silent.
+  final bool micChangedByUser;
 
   final String senderId;
   final bool muted;
@@ -680,6 +684,7 @@ class MemberStateSyncPayload {
   List<int> encodeBytes() => utf8.encode(
         jsonEncode({
           'type': 'state',
+          if (micChangedByUser) 'micChangedByUser': true,
           'senderId': senderId,
           'muted': muted,
           'deafened': deafened,
@@ -703,6 +708,9 @@ class MemberStateSyncPayload {
       final modeRaw = (decoded['inputMode'] ?? 'vad').toString();
       return MemberStateSyncPayload(
         senderId: senderId,
+        micChangedByUser: decoded['micChangedByUser'] == true &&
+            decoded['muted'] is bool && decoded['deafened'] == false &&
+            decoded['inputMode'] == 'vad',
         muted: decoded['muted'] == true,
         deafened: decoded['deafened'] == true,
         inputMode: modeRaw == 'ptt' ? VoiceInputMode.ptt : VoiceInputMode.vad,

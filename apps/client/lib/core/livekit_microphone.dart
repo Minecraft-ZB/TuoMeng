@@ -13,17 +13,39 @@ lk.AudioPublishOptions microphonePublishOptions(VoiceQuality quality) =>
       red: true,
     );
 
+// flutter_webrtc 1.8.0 Windows merges the supplied fields into native
+// GetParameters(). The normal Dart encoding map would also write defaults
+// for active and video fields, and a cached SSRC may predate negotiation.
+class _WindowsBitratePatch extends rtc.RTCRtpParameters {
+  _WindowsBitratePatch(this.bitrate);
+
+  final int bitrate;
+
+  @override
+  Map<String, dynamic> toMap() => {
+    'encodings': [
+      {'maxBitrate': bitrate},
+    ],
+  };
+}
+
 /// 一个房间内串行切换麦克风。静音和退出立即阻止旧请求再次打开声音。
 class LiveKitMicrophone {
   LiveKitMicrophone(
     this.participant, {
     bool? windows,
+    rtc.RTCPeerConnection? Function()? publisher,
     VoiceQuality quality = VoiceQuality.standard,
   }) : _windows = windows ?? Platform.isWindows,
+       _publisher =
+           publisher ??
+           // ignore: invalid_use_of_internal_member
+           (() => participant.room.engine.publisher?.pc),
        _quality = quality;
 
   final lk.LocalParticipant participant;
   final bool _windows;
+  final rtc.RTCPeerConnection? Function() _publisher;
   VoiceQuality _quality;
   Future<void> _tail = Future<void>.value();
   int _revision = 0;
@@ -51,33 +73,82 @@ class LiveKitMicrophone {
       final track = _track;
       if (track != null) {
         final sender = track.sender;
-        final params = sender?.parameters;
-        final layers = params?.encodings;
-        if (sender == null ||
-            params == null ||
-            layers == null ||
-            layers.length != 1) {
-          throw StateError('没有可用的语音发送通道');
+        if (sender == null) throw StateError('没有可用的语音发送通道');
+        if (_windows) {
+          await _setWindowsBitrate(track, sender, quality.bitsPerSecond);
+        } else {
+          await _setMobileBitrate(sender, quality.bitsPerSecond);
         }
-        final layer = layers.single;
-        final previous = layer.maxBitrate;
-        layer.maxBitrate = quality.bitsPerSecond;
-        try {
-          if (!await sender.setParameters(params)) {
-            throw StateError('语音发送端没有接受新的码率');
-          }
-        } catch (_) {
-          // flutter_webrtc caches the supplied parameters even on failure.
-          layer.maxBitrate = previous;
-          rethrow;
+        if (_closed ||
+            !identical(track, _track) ||
+            !identical(track.sender, sender)) {
+          throw StateError('语音发送端已变化，请重试音质设置');
         }
-        if (_closed || !identical(track, _track)) return;
         track.lastPublishOptions = microphonePublishOptions(quality);
       }
       _quality = quality;
     });
     _tail = result.catchError((Object _) {});
     return result;
+  }
+
+  Future<void> _setWindowsBitrate(
+    lk.LocalAudioTrack track,
+    rtc.RTCRtpSender sender,
+    int bitrate,
+  ) async {
+    final pc = _publisher();
+    if (pc == null) throw StateError('没有可用的语音连接');
+    // setParameters stores its argument locally before calling Windows, even
+    // on failure. Use disposable wrappers and read back from the native peer.
+    Future<rtc.RTCRtpSender> readSender() async {
+      final senders = await pc.getSenders();
+      if (_closed ||
+          !identical(pc, _publisher()) ||
+          !identical(track, _track) ||
+          !identical(sender, track.sender)) {
+        throw StateError('语音发送端已变化，请重试音质设置');
+      }
+      return senders.singleWhere(
+        (s) =>
+            s.senderId == sender.senderId &&
+            s.track?.id == track.mediaStreamTrack.id &&
+            s.parameters.encodings?.length == 1,
+        orElse: () => throw StateError('没有可用的语音发送通道'),
+      );
+    }
+
+    final active = await readSender();
+    if (!await active.setParameters(_WindowsBitratePatch(bitrate))) {
+      throw StateError('语音发送端没有接受新的码率');
+    }
+    final verified = await readSender();
+    if (verified.parameters.encodings!.single.maxBitrate != bitrate) {
+      throw StateError('语音发送端的码率没有更新');
+    }
+    sender.parameters.encodings = verified.parameters.encodings;
+  }
+
+  static Future<void> _setMobileBitrate(
+    rtc.RTCRtpSender sender,
+    int bitrate,
+  ) async {
+    final params = sender.parameters;
+    final layers = params.encodings;
+    if (layers == null || layers.length != 1) {
+      throw StateError('没有可用的语音发送通道');
+    }
+    final layer = layers.single;
+    final previous = layer.maxBitrate;
+    layer.maxBitrate = bitrate;
+    try {
+      if (!await sender.setParameters(params)) {
+        throw StateError('语音发送端没有接受新的码率');
+      }
+    } catch (_) {
+      layer.maxBitrate = previous;
+      rethrow;
+    }
   }
 
   Future<void> apply(

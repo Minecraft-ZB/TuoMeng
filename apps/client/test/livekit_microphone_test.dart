@@ -10,11 +10,16 @@ import 'package:tuomeng/core/profile_store.dart';
 
 class _Sender extends Fake implements rtc.RTCRtpSender {
   @override
+  String get senderId => 'microphone';
+  @override
   rtc.MediaStreamTrack? track;
   bool fail = false;
+  bool ignoreUpdate = false;
+  int nativeBitrate = 48000;
+  int reads = 0;
   @override
   final parameters = rtc.RTCRtpParameters(
-    encodings: [rtc.RTCRtpEncoding(maxBitrate: 48000)],
+    encodings: [rtc.RTCRtpEncoding(ssrc: 0, maxBitrate: 48000)],
   );
   final updates = <int?>[];
   @override
@@ -25,6 +30,7 @@ class _Sender extends Fake implements rtc.RTCRtpSender {
 
   Completer<void>? wait;
   final replacing = Completer<void>();
+  final writing = Completer<void>();
 
   @override
   Future<void> replaceTrack(rtc.MediaStreamTrack? next) async {
@@ -66,6 +72,7 @@ class _Participant extends Fake implements lk.LocalParticipant {
     track.lastPublishOptions = publishOptions;
     track.transceiver = transceiver;
     transceiver.sender.track = track.mediaStreamTrack;
+    transceiver.sender.nativeBitrate = publishOptions!.encoding!.maxBitrate;
     return publication = _Publication(track);
   }
 }
@@ -74,6 +81,7 @@ void main() {
   final messenger =
       TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
   const rtcChannel = MethodChannel('FlutterWebRTC.Method');
+  const peerEvents = MethodChannel('FlutterWebRTC/peerConnectionEventtest-pc');
   const liveKitChannel = MethodChannel('livekit_client');
   const before = lk.AudioCaptureOptions(stopAudioCaptureOnMute: false);
   const after = lk.AudioCaptureOptions(
@@ -84,20 +92,79 @@ void main() {
     deviceId: 'usb',
   );
   late _Participant local;
+  late rtc.RTCPeerConnection peer;
   late LiveKitMicrophone mic;
   late List<Map<String, dynamic>> captures;
   late List<String> stopped;
   late bool rejectSettings;
 
-  setUp(() {
+  setUp(() async {
     local = _Participant();
-    mic = LiveKitMicrophone(local, windows: true);
+    mic = LiveKitMicrophone(local, windows: true, publisher: () => peer);
     captures = [];
     stopped = [];
     rejectSettings = false;
     // Exercise real LiveKit track creation and Flutter WebRTC constraint
     // serialization, stubbing the hardware boundary and the room sender.
+    messenger.setMockMethodCallHandler(peerEvents, (call) async => null);
     messenger.setMockMethodCallHandler(rtcChannel, (call) async {
+      if (call.method == 'createPeerConnection') {
+        return {'peerConnectionId': 'test-pc'};
+      }
+      final sender = local.transceiver.sender;
+      if (call.method == 'getSenders') {
+        sender.reads++;
+        // The real Windows map contains post-negotiation SSRC and video
+        // defaults. The cached transceiver above still has SSRC zero.
+        return {
+          'senders': [
+            {
+              'senderId': sender.senderId,
+              'ownsTrack': true,
+              'track': {
+                'id': sender.track!.id,
+                'enabled': sender.track!.enabled,
+                'kind': 'audio',
+                'label': 'audio',
+              },
+              'rtpParameters': {
+                'rtcp': {'cname': 'mic', 'reducedSize': true},
+                'headerExtensions': [],
+                'codecs': [],
+                'encodings': [
+                  {
+                    'ssrc': 42123,
+                    'active': sender.track!.enabled,
+                    'maxBitrate': sender.nativeBitrate,
+                    'maxFramerate': 0,
+                    'minBitrate': 0,
+                    'scaleResolutionDownBy': 1.0,
+                    'scalabilityMode': '',
+                    'priority': 'low',
+                    'networkPriority': 'low',
+                  },
+                ],
+              },
+            },
+          ],
+        };
+      }
+      if (call.method == 'rtpSenderSetParameters') {
+        expect(call.arguments['peerConnectionId'], 'test-pc');
+        expect(call.arguments['rtpSenderId'], sender.senderId);
+        final params = call.arguments['parameters'];
+        final value = params['encodings'].single['maxBitrate'] as int;
+        expect(params, {
+          'encodings': [
+            {'maxBitrate': value},
+          ],
+        });
+        sender.updates.add(value);
+        if (!sender.writing.isCompleted) sender.writing.complete();
+        await sender.wait?.future;
+        if (!sender.fail && !sender.ignoreUpdate) sender.nativeBitrate = value;
+        return {'result': !sender.fail};
+      }
       if (call.method == 'getUserMedia') {
         final options = <String, dynamic>{};
         for (final entry
@@ -124,11 +191,14 @@ void main() {
       if (call.method == 'trackDispose') stopped.add(call.arguments['trackId']);
       return null;
     });
+    peer = await rtc.createPeerConnection({});
   });
 
   tearDown(() async {
     mic.close();
     await local.publication?.track.dispose();
+    await peer.dispose();
+    messenger.setMockMethodCallHandler(peerEvents, null);
     messenger.setMockMethodCallHandler(rtcChannel, null);
     messenger.setMockMethodCallHandler(liveKitChannel, null);
   });
@@ -178,8 +248,51 @@ void main() {
       await mic.apply(false, before);
       await mic.setVoiceQuality(VoiceQuality.standard);
       expect(sender.updates, [96000, 48000]);
+      expect(sender.reads, 4);
+      expect(sender.nativeBitrate, 48000);
+      expect(sender.parameters.encodings!.single.ssrc, 42123);
+      expect(sender.parameters.encodings!.single.active, isFalse);
       expect(sender.track!.enabled, isFalse);
       expect(captures, hasLength(1));
+    },
+  );
+
+  test('mute takes effect while a Windows bitrate write is pending', () async {
+    await mic.apply(true, before);
+    final sender = local.transceiver.sender;
+    sender.wait = Completer();
+    final update = mic.setVoiceQuality(VoiceQuality.economy);
+    await sender.writing.future;
+    final mute = mic.apply(false, before);
+    expect(sender.track!.enabled, isFalse);
+    sender.wait!.complete();
+    await Future.wait([update, mute]);
+    expect(sender.nativeBitrate, 24000);
+    expect(sender.track!.enabled, isFalse);
+    expect(local.publication!.track.muted, isTrue);
+    expect(captures, hasLength(1));
+  });
+
+  test(
+    'a successful Windows reply with unchanged native bitrate is not saved',
+    () async {
+      await mic.apply(true, before);
+      final sender = local.transceiver.sender;
+      sender.ignoreUpdate = true;
+      await expectLater(
+        mic.setVoiceQuality(VoiceQuality.high),
+        throwsStateError,
+      );
+      expect(sender.reads, 2);
+      expect(sender.parameters.encodings!.single.maxBitrate, 48000);
+      expect(
+        local.publication!.track.lastPublishOptions!.encoding!.maxBitrate,
+        48000,
+      );
+      sender.ignoreUpdate = false;
+      await mic.setVoiceQuality(VoiceQuality.high);
+      expect(sender.updates, [96000, 96000]);
+      expect(sender.nativeBitrate, 96000);
     },
   );
 
@@ -281,6 +394,9 @@ void main() {
       });
       await mic.apply(true, before);
       await mic.apply(true, after);
+      await mic.setVoiceQuality(VoiceQuality.economy);
+      expect(local.transceiver.sender.updates, [24000]);
+      expect(local.transceiver.sender.reads, 0);
       expect(calls.single.method, 'setAudioProcessingOptions');
       expect(calls.single.arguments['trackId'], 'mic-1');
       expect(calls.single.arguments['echoCancellation'], false);

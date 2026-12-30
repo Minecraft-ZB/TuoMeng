@@ -6,13 +6,22 @@ import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
-enum ChannelCue { join, leave }
+enum ChannelCue {
+  join,
+  leave,
+  micOn,
+  micOff,
+  deafenOn,
+  deafenOff,
+  peerMicOn,
+  peerMicOff,
+}
 
 /// Only announce confirmed membership changes. Repeated LiveKit snapshots
 /// (e.g. new active speakers) and a reconnect's first roster stay silent.
 class ChannelSounds {
   ChannelSounds({Future<void> Function(ChannelCue)? play})
-      : _play = play ?? _playAsset;
+    : _play = play ?? _playAsset;
 
   final Future<void> Function(ChannelCue) _play;
   bool _entered = false;
@@ -38,6 +47,23 @@ class ChannelSounds {
   void silence() {
     _pending?.cancel();
     _stable = _latest;
+  }
+
+  // Button feedback is independent of the debounce window for group joins.
+  void microphone({required bool muted, required bool audible, String? peer}) {
+    if (!_entered || !audible) return;
+    if (peer != null) {
+      if (_awaitingRoster || !_latest.contains(peer)) return;
+      unawaited(_tryPlay(muted ? ChannelCue.peerMicOff : ChannelCue.peerMicOn));
+    } else {
+      unawaited(_tryPlay(muted ? ChannelCue.micOff : ChannelCue.micOn));
+    }
+  }
+
+  void headphones({required bool deafened, required bool audible}) {
+    if (deafened) silence();
+    if (!_entered || !audible) return;
+    unawaited(_tryPlay(deafened ? ChannelCue.deafenOn : ChannelCue.deafenOff));
   }
 
   void roster(Iterable<String> identities, {required bool audible}) {
@@ -108,9 +134,11 @@ Future<void> _playAsset(ChannelCue cue) async {
 void _playWindowsWave(Uint8List bytes) {
   const sndMemory = 0x0004;
   const sndNoDefault = 0x0002;
-  final playSound = DynamicLibrary.open('winmm.dll').lookupFunction<
-      Int32 Function(Pointer<Uint8>, Pointer<Void>, Uint32),
-      int Function(Pointer<Uint8>, Pointer<Void>, int)>('PlaySoundW');
+  final playSound = DynamicLibrary.open('winmm.dll')
+      .lookupFunction<
+        Int32 Function(Pointer<Uint8>, Pointer<Void>, Uint32),
+        int Function(Pointer<Uint8>, Pointer<Void>, int)
+      >('PlaySoundW');
   final buffer = malloc<Uint8>(bytes.length);
   try {
     buffer.asTypedList(bytes.length).setAll(0, bytes);

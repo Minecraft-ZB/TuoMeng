@@ -10,6 +10,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'models.dart';
 import 'room_controller.dart';
+import 'space_client.dart';
 
 /// 兼容旧版 Windows 安装包的服务文件。发行版优先使用编译时的地址。
 /// 文件损坏时不能静默切换至历史服务。
@@ -49,11 +50,13 @@ class Space {
     : id = data['id'] as String,
       name = data['name'] as String,
       owner = data['role'] == 'owner',
+      admin = data['role'] == 'admin',
       invite = data['inviteCode'] as String?,
       members = data['memberCount'] as int;
   final String id;
   final String name;
   final bool owner;
+  final bool admin;
   final String? invite;
   final int members;
 }
@@ -106,6 +109,8 @@ class LobbyController extends ChangeNotifier {
   bool busy = false;
   bool ready = false;
   bool local = false;
+  bool deviceLogin = false;
+  String? _deviceKey;
   bool beta = false;
   bool requiresSecret = false;
   Set<String> providers = {};
@@ -113,6 +118,9 @@ class LobbyController extends ChangeNotifier {
   String? pendingCode;
   String? savedName;
   String? _token;
+  SpaceClient? activeSpace;
+  String activeChannel = 'default';
+  SpaceClient access(Space s) => SpaceClient(room.api, endpoint, _token!, s.id, s.name);
   String? _poll;
   bool signedIn = false;
   bool _disposed = false;
@@ -139,7 +147,6 @@ class LobbyController extends ChangeNotifier {
     try {
       await fn();
     } on ApiException catch (e) {
-      if (e.statusCode == 401 && _token != null) await _forget();
       error = e.code == ApiErrorCode.networkError
           ? (!ready && !fixedService
                 ? '上次选择的服务连接失败。请重试，或导入好友的完整邀请链接。'
@@ -179,6 +186,8 @@ class LobbyController extends ChangeNotifier {
     inviteBaseUrl = null;
     providers = {};
     local = false;
+    deviceLogin = false;
+    _deviceKey = null;
     beta = false;
     _token = null;
     savedName = null;
@@ -192,6 +201,7 @@ class LobbyController extends ChangeNotifier {
         final record = jsonDecode(saved) as Map;
         savedName = record['nickname'] as String;
         _token = record['token'] as String;
+        _deviceKey = record['deviceKey'] as String?;
       }
     } catch (_) {
       warning = '设备未能读取上次登录，请重新登录。';
@@ -208,6 +218,9 @@ class LobbyController extends ChangeNotifier {
       );
     }
     local = data['local'] == true;
+    final uri = Uri.parse(endpoint);
+    deviceLogin = local && data['deviceLogin'] == true &&
+        (uri.scheme == 'https' || {'127.0.0.1', 'localhost', '::1'}.contains(uri.host));
     beta = local && data['beta'] == true;
     inviteBaseUrl = InviteLinkParser.normalizeServerUrl(
       data['inviteBaseUrl'] as String?,
@@ -217,6 +230,7 @@ class LobbyController extends ChangeNotifier {
     if (endpoint != room.settings.serverUrl) {
       await room.updateConnectionPrefs(serverUrl: endpoint);
     }
+    if (_token != null) await _rememberLocal();
   }
 
   Future<void> selectService(String value, {String? code}) => _run(() async {
@@ -281,7 +295,7 @@ class LobbyController extends ChangeNotifier {
 
   Future<void> tryLocal(String nickname, {String betaCode = ''}) =>
       _run(() async {
-        if (!local) return;
+        if (!local || _token != null) return;
         if (nickname.trim().isEmpty) {
           error = '请填写昵称。';
           return;
@@ -305,13 +319,92 @@ class LobbyController extends ChangeNotifier {
   Future<void> _accept(Map<String, dynamic> result) async {
     _token = result['token'] as String;
     await _saveName(result['user']['nickname'] as String);
+    await _rememberLocal();
     await _fetch();
   }
+
+  Future<void> _rememberLocal() async {
+    if (!deviceLogin || _deviceKey != null || _token == null) return;
+    try {
+      final result = await room.api.lobby(
+        endpoint, 'auth/device', token: _token, body: {},
+      );
+      _deviceKey = result['deviceKey'] as String;
+      await _saveName(savedName!);
+    } on ApiException catch (e) {
+      if (e.statusCode == 400) {
+        deviceLogin = false;
+        return;
+      }
+      if (e.statusCode == 401) {
+        await _forget();
+        throw const ApiException(
+          code: ApiErrorCode.unauthorized,
+          message: '旧登录已失效。如有恢复码，请选择找回原账号。同名会创建新账号。',
+        );
+      }
+      // Retain the valid access session if enrollment is temporarily unavailable.
+      warning = '本机暂时无法自动续期，请稍后重新打开托梦。';
+    }
+  }
+
+  // Only account requests can invalidate a login. A denied invite or
+  // an incorrect creation secret must not clear a saved device.
+  Future<Map<String, dynamic>> _accountRequest(
+    String path, {
+    Map<String, Object?>? body,
+  }) async {
+    Future<Map<String, dynamic>> request() =>
+        room.api.lobby(endpoint, path, token: _token, body: body);
+    try {
+      return await request();
+    } on ApiException catch (e) {
+      if (e.statusCode != 401) rethrow;
+      if (_deviceKey == null) {
+        await _forget();
+        rethrow;
+      }
+      if (!deviceLogin) rethrow;
+    }
+    try {
+      final next = await room.api.lobby(
+        endpoint, 'auth/renew', token: _deviceKey, body: {},
+      );
+      _token = next['token'] as String;
+      await _saveName(next['user']['nickname'] as String);
+    } on ApiException catch (e) {
+      if (e.statusCode == 401) await _forget();
+      rethrow;
+    }
+    return request();
+  }
+
+  Future<String?> rotateRecovery() async {
+    String? code;
+    await _run(() async {
+      if (!deviceLogin || !signedIn) return;
+      final result = await _accountRequest('auth/recovery', body: {});
+      code = result['recoveryCode'] as String;
+    });
+    return code;
+  }
+
+  Future<void> recover(String code) => _run(() async {
+    if (!deviceLogin || _token != null) return;
+    final result = await room.api.lobby(
+      endpoint, 'auth/recover', body: {'recoveryCode': code.trim()},
+    );
+    await _accept(result);
+  });
 
   Future<void> _saveName(String name) async {
     savedName = name;
     try {
-      await vault.write(_key, jsonEncode({'nickname': name, 'token': _token}));
+      await vault.write(_key, jsonEncode({
+        'nickname': name,
+        'token': _token,
+        if (_deviceKey != null) 'deviceKey': _deviceKey,
+      }));
     } catch (_) {
       warning = '设备未能保存登录状态，关闭应用后需要重新登录。';
     }
@@ -321,9 +414,11 @@ class LobbyController extends ChangeNotifier {
   }
 
   Future<void> _forget() async {
+    activeSpace = null;
     signedIn = false;
     savedName = null;
     _token = null;
+    _deviceKey = null;
     spaces = [];
     try {
       await vault.write(_key, null);
@@ -333,25 +428,28 @@ class LobbyController extends ChangeNotifier {
   }
 
   Future<void> logout() => _run(() async {
+    // A device key remains revocable even if its short session has expired.
     try {
-      await room.api.lobby(endpoint, 'auth/logout', token: _token, body: {});
-    } finally {
-      await _forget();
+      await room.api.lobby(
+        endpoint, 'auth/logout',
+        token: deviceLogin ? _deviceKey ?? _token : _token, body: {},
+      );
+    } on ApiException catch (e) {
+      if (e.statusCode != 401 || _deviceKey != null) rethrow;
     }
+    await _forget();
   });
 
   Future<void> rename(String name) => _run(() async {
-    final result = await room.api.lobby(
-      endpoint,
+    final result = await _accountRequest(
       'auth/profile',
-      token: _token,
       body: {'nickname': name},
     );
     await _saveName(result['user']['nickname'] as String);
   });
 
   Future<void> _fetch() async {
-    final data = await room.api.lobby(endpoint, 'spaces', token: _token);
+    final data = await _accountRequest('spaces');
     final name = data['user']['nickname'] as String;
     if (savedName != name || room.settings.nickname != name) {
       await _saveName(name);
@@ -420,17 +518,31 @@ class LobbyController extends ChangeNotifier {
     pendingCode = null;
   });
 
-  Future<void> voice(Space space) => _run(() async {
-    await room.enterSpaceVoice(() async {
-      final result = await room.api.lobby(
-        endpoint,
-        'spaces/${space.id}/voice',
-        token: _token,
-        body: {},
-      );
-      return RoomSessionData.fromJson(result);
-    }, inviteCode: space.invite);
+  Future<void> voice(Space space, {String channel='default', bool muted=false, bool deafened=false}) => _run(() async {
+    final client = access(space);
+    activeSpace = client;
+    activeChannel = channel;
+    await room.enterSpaceVoice(() => client.admit(channel),
+        inviteCode: space.invite, startMuted: muted, startDeafened: deafened);
   });
+
+  bool _switching = false;
+  Future<void> switchChannel(String channel,{bool moved = false}) async {
+    if (_switching || busy || !room.isSpaceCall || room.isBusy || channel == activeChannel) return;
+    final space = spaces.where((s)=>s.id==activeSpace?.id).firstOrNull;
+    if (space == null) return;
+    _switching = true;
+    final muted = room.isManualMuted || moved || room.isHostMuted;
+    final deafened = room.isDeafened;
+    try {
+      final generation = room.callGeneration;
+      await room.leaveRoom();
+      if (_disposed || !signedIn || room.callGeneration!=generation+1) return;
+      await voice(space,channel:channel,muted:muted,deafened:deafened);
+    } finally {
+      _switching=false;
+    }
+  }
 
   @override
   void dispose() {

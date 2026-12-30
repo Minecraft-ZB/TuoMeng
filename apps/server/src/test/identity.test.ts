@@ -126,6 +126,45 @@ test('cancellation, callback errors and timeouts do not create a session or disc
   assert.equal(db.prepare('SELECT count(*) AS n FROM identity_sessions').get()?.n, 0);
 });
 
+test('device renewal survives session cleanup, restarts and account rename; logout is per device', async t => {
+  const { service, createService, db, advance, login } = fixture(t);
+  const first = service.local('房主');
+  const { deviceKey } = service.remember(first.token);
+  const { recoveryCode } = service.rotateRecovery(first.token);
+  const second = service.recover(recoveryCode.toLowerCase());
+  const alternate = service.remember(second.token);
+  assert.deepEqual(second.user, first.user);
+  const user = service.rename(first.user.id, '新名');
+  const social = await login();
+  assert.throws(() => service.remember(social.token));
+  assert.throws(() => service.rotateRecovery(social.token));
+  assert.throws(() => service.authenticate(deviceKey));
+  assert.throws(() => service.renew(first.token));
+  assert.throws(() => service.recover('新名'));
+  const backup = JSON.stringify([
+    db.prepare('SELECT * FROM identity_devices').all(),
+    db.prepare('SELECT * FROM identity_recovery').all(),
+  ]);
+  assert.ok(!backup.includes(deviceKey) && !backup.includes(recoveryCode.replace(/-/g, '').slice(3)));
+  advance(400 * 86400000);
+  assert.notEqual(service.local('新名').user.id, user.id);
+  assert.throws(() => service.authenticate(first.token));
+  assert.throws(() => service.remember(first.token));
+  const restarted = createService();
+  const renewed = restarted.renew(deviceKey);
+  assert.deepEqual(restarted.authenticate(renewed.token), user);
+  const replacement = restarted.rotateRecovery(renewed.token);
+  assert.throws(() => restarted.recover(recoveryCode));
+  assert.deepEqual(restarted.recover(replacement.recoveryCode).user, user);
+  restarted.logout(renewed.token);
+  assert.throws(() => restarted.renew(deviceKey));
+  assert.throws(() => restarted.authenticate(renewed.token));
+  assert.deepEqual(restarted.renew(alternate.deviceKey).user, user);
+  advance(31 * 86400000);
+  restarted.logout(alternate.deviceKey);
+  assert.throws(() => restarted.renew(alternate.deviceKey));
+});
+
 test('expired attempts release capacity', (t) => {
   const { service, start, advance } = fixture(t);
   const first = start();

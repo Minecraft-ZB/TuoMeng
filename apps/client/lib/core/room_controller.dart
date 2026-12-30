@@ -301,6 +301,7 @@ class VoiceRoomController extends ChangeNotifier {
         _liveKitRemotes
           ..clear()
           ..addEntries(list.map((p) => MapEntry(p.identity, p)));
+        _remotePeerStates.removeWhere((id, _) => !_liveKitRemotes.containsKey(id));
         if (_session != null && !_reconnectingSession &&
             _connectionPhase == RoomConnectionPhase.connected) {
           _channelSounds.roster(_liveKitRemotes.keys,
@@ -717,6 +718,8 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> enterSpaceVoice(
     Future<RoomSessionData> Function() admit, {
     String? inviteCode,
+    bool startMuted = false,
+    bool startDeafened = false,
   }) async {
     if (_busy || isInRoom) return;
     _busy = true;
@@ -726,7 +729,7 @@ class VoiceRoomController extends ChangeNotifier {
       final session = await admit();
       _spaceCall = true;
       _spaceInviteCode = inviteCode;
-      await _enterRoomWithSession(session);
+      await _enterRoomWithSession(session, muted: startMuted, deafened: startDeafened);
     } finally {
       if (!isInRoom) _spaceCall = false;
       _busy = false;
@@ -734,9 +737,9 @@ class VoiceRoomController extends ChangeNotifier {
     }
   }
 
-  Future<void> _enterRoomWithSession(RoomSessionData session) async {
+  Future<void> _enterRoomWithSession(RoomSessionData session, {bool muted = false, bool deafened = false}) async {
     try {
-      await _connectSession(session);
+      await _connectSession(session, muted: muted, deafened: deafened);
       if (!_disposed && _session?.participantId == session.participantId &&
           _connectionPhase == RoomConnectionPhase.connected) {
         _channelSounds.entered(_liveKitRemotes.keys,
@@ -750,7 +753,7 @@ class VoiceRoomController extends ChangeNotifier {
     }
   }
 
-  Future<void> _connectSession(RoomSessionData session) async {
+  Future<void> _connectSession(RoomSessionData session, {bool muted = false, bool deafened = false}) async {
     final wsChecked =
         TransportSecurityPolicy.validateWebSocketUri(session.livekitUrl);
     if (wsChecked.uri == null) {
@@ -771,12 +774,16 @@ class VoiceRoomController extends ChangeNotifier {
     _networkMetrics = const NetworkMetricsSnapshot();
 
     _policy.resetForLeave();
+    _policy.setManualMuted(muted);
+    _policy.setDeafened(deafened);
     _policy.setInputMode(_settings.inputMode);
     _policy.setHostMuted(session.isHostMuted);
     await _prepareVoiceQuality();
     await _prepareWindowsCall();
     if (_disposed || audioSession != _audioSession) return;
 
+    await _applyRemoteVolumesToLiveKit();
+    if (_disposed || audioSession != _audioSession) return;
     await _liveKit.connect(
       url: session.livekitUrl,
       token: session.livekitToken,
@@ -859,29 +866,40 @@ class VoiceRoomController extends ChangeNotifier {
   }
 
   /// 切换手动静音（最高优先级）。
-  Future<void> toggleMute() async {
-    _pttReleaseTimer?.cancel();
-    _policy.toggleManualMuted();
-    await _applyMicPolicyToLiveKit();
-    await _syncBackgroundAndTray();
-    await _broadcastLocalState();
-    _safeNotify();
-  }
+  Future<void> toggleMute() => setManualMuted(!_policy.manualMuted);
+
+  bool get _readyForAudioFeedback => !_disposed && isInRoom &&
+      !_reconnectingSession && _connectionPhase == RoomConnectionPhase.connected;
 
   Future<void> setManualMuted(bool muted) async {
+    if (_policy.manualMuted == muted) return;
     _pttReleaseTimer?.cancel();
+    final wasOpen = isMicActivelyPublishing;
+    final manual = _readyForAudioFeedback && inputMode == VoiceInputMode.vad;
     _policy.setManualMuted(muted);
-    await _applyMicPolicyToLiveKit();
-    await _syncBackgroundAndTray();
-    await _broadcastLocalState();
+    final applying = _applyMicPolicyToLiveKit();
+    final revision = _micRevision;
+    await applying;
+    if (_disposed || revision != _micRevision) return;
+    final changed = manual && _readyForAudioFeedback &&
+        _microphoneError == null && wasOpen != isMicActivelyPublishing;
+    if (changed) {
+      _channelSounds.microphone(muted: muted, audible: _canPlayChannelSounds);
+    }
     _safeNotify();
+    await _broadcastLocalState(micChangedByUser: changed);
+    await _syncBackgroundAndTray();
   }
 
   /// 切换闭耳（屏蔽所有远端声音 + 暂停发麦，但不覆写用户的手动静音意图）。
   Future<void> toggleDeafen() async {
     _pttReleaseTimer?.cancel();
     _policy.toggleDeafened();
-    if (_policy.deafened) _channelSounds.silence();
+    _channelSounds.headphones(
+      deafened: _policy.deafened,
+      audible: _readyForAudioFeedback && channelSoundsEnabled &&
+          !_policy.interruptedBySystem,
+    );
     await _applyMicPolicyToLiveKit();
     await _applyRemoteVolumesToLiveKit();
     await _syncBackgroundAndTray();
@@ -974,8 +992,8 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> setMemberVolume(String participantId, double volume) async {
     final clamped = volume.clamp(0.0, 1.0);
     _memberVolumes[participantId] = clamped;
-    await _applyRemoteVolumesToLiveKit();
     _safeNotify();
+    await _applyRemoteVolumesToLiveKit();
   }
 
   /// 切换桌面音频输入设备（严禁破坏手动静音状态）。
@@ -1558,8 +1576,19 @@ class VoiceRoomController extends ChangeNotifier {
     }
     if (msg.topic == MemberStateSyncPayload.topic) {
       final state = MemberStateSyncPayload.tryDecodeBytes(msg.data);
-      if (state != null && state.senderId != current.participantId) {
+      if (state != null && state.senderId == msg.senderIdentity &&
+          state.senderId != current.participantId &&
+          _liveKitRemotes.containsKey(msg.senderIdentity)) {
+        final previous = _remotePeerStates[state.senderId];
         _remotePeerStates[state.senderId] = state;
+        if (state.micChangedByUser && previous?.muted != state.muted &&
+            _readyForAudioFeedback) {
+          _channelSounds.microphone(
+            peer: msg.senderIdentity,
+            muted: state.muted,
+            audible: _canPlayChannelSounds,
+          );
+        }
         _safeNotify();
       }
     }
@@ -1613,13 +1642,14 @@ class VoiceRoomController extends ChangeNotifier {
     );
   }
 
-  Future<void> _broadcastLocalState() async {
+  Future<void> _broadcastLocalState({bool micChangedByUser = false}) async {
     final current = _session;
     if (current == null || _connectionPhase != RoomConnectionPhase.connected) {
       return;
     }
     final payload = MemberStateSyncPayload(
       senderId: current.participantId,
+      micChangedByUser: micChangedByUser,
       muted: _blockedInput || _policy.manualMuted || _policy.deafened || _policy.hostMuted,
       deafened: _policy.deafened,
       inputMode: _policy.inputMode,

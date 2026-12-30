@@ -280,7 +280,7 @@ class SettingsPage extends StatelessWidget {
                           child: SwitchListTile(
                             contentPadding: EdgeInsets.zero,
                             title: const Text('频道进出提示音'),
-                            subtitle: const Text('你或队友加入、离开语音时，播放轻提示音。'),
+                            subtitle: const Text('进出频道、切换闭耳，以及你或队友手动开关自由麦时播放。按键说话时不会反复响。'),
                             value: controller.channelSoundsEnabled,
                             onChanged: controller.setChannelSoundsEnabled,
                           ),

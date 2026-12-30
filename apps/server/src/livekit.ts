@@ -8,6 +8,7 @@ export interface IssueLiveKitTokenParams {
   nickname: string;
   role: RoomRole;
   isHostMuted: boolean;
+  textMuted?: boolean;
   ttlSeconds: number;
 }
 
@@ -16,7 +17,7 @@ export interface LiveKitGateway {
   ensureRoom(roomId: string, maxParticipants: number): Promise<void>;
   deleteRoom(roomId: string): Promise<void>;
   removeParticipant(roomId: string, participantId: string): Promise<void>;
-  setParticipantHostMuted(roomId: string, participantId: string, muted: boolean): Promise<void>;
+  setParticipantHostMuted(roomId: string, participantId: string, muted: boolean, textMuted?: boolean): Promise<void>;
   issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string>;
 }
 
@@ -127,6 +128,7 @@ export class LiveKitServiceGateway implements LiveKitGateway {
     roomId: string,
     participantId: string,
     muted: boolean,
+    textMuted = false,
   ): Promise<void> {
     try {
       await withTimeout(
@@ -134,7 +136,7 @@ export class LiveKitServiceGateway implements LiveKitGateway {
           permission: {
             canPublish: !muted,
             canSubscribe: true,
-            canPublishData: true,
+            canPublishData: !textMuted,
             canUpdateMetadata: false,
           },
         }),
@@ -197,7 +199,7 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       roomRecord: false,
       canPublish: !params.isHostMuted,
       canSubscribe: true,
-      canPublishData: true,
+      canPublishData: !params.textMuted,
       canUpdateOwnMetadata: false,
     });
 

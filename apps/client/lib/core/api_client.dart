@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
@@ -43,6 +44,44 @@ class TuoMengApiClient {
       },
       body: body,
     );
+  }
+
+  static const attachmentLimit = 10 * 1024 * 1024;
+
+  Future<Uint8List> spaceFile(String server, String path, String token, {
+    String? name,
+    Uint8List? bytes,
+  }) async {
+    final uri = _buildUri(server, '/api/v1/$path');
+    final request = http.Request(bytes == null ? 'GET' : 'POST', uri)
+      ..followRedirects = false
+      ..headers['Authorization'] = 'Bearer $token';
+    if (bytes != null) {
+      if (bytes.isEmpty || bytes.length > attachmentLimit || name == null) {
+        throw const FormatException('请选择 10 MB 以内的非空文件');
+      }
+      request.headers['X-File-Name'] = Uri.encodeComponent(name);
+      request.headers['Content-Type'] = 'application/octet-stream';
+      request.bodyBytes = bytes;
+    }
+    const timeout = Duration(seconds: 60);
+    final response = await _http.send(request).timeout(timeout);
+    final output = BytesBuilder(copy: false);
+    await for (final chunk in response.stream.timeout(timeout)) {
+      if (output.length + chunk.length > attachmentLimit) {
+        throw const FormatException('文件超过 10 MB');
+      }
+      output.add(chunk);
+    }
+    final data = output.takeBytes();
+    if (response.statusCode < 200 || response.statusCode >= 300) {
+      Map<String,dynamic> error = {};
+      try {
+        error = jsonDecode(utf8.decode(data)) as Map<String,dynamic>;
+      } catch (_) {}
+      throw parseErrorResponse(response.statusCode, error);
+    }
+    return data;
   }
 
   Uri _buildUri(String serverUrl, String path) {

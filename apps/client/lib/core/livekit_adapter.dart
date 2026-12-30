@@ -215,7 +215,7 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
       );
       _startMonitoring(room);
       _emitRemoteParticipantsSnapshot(room);
-      await _reapplyAllRemoteTrackVolumes(room);
+      await _applyRemoteTrackVolumes(room);
     } catch (e) {
       await disconnect();
       rethrow;
@@ -301,7 +301,7 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
           _connectionPhaseController.add(RoomConnectionPhase.connected);
         }
         _emitRemoteParticipantsSnapshot(room);
-        unawaited(_reapplyAllRemoteTrackVolumes(room));
+        unawaited(_applyRemoteTrackVolumes(room));
       })
       ..on<lk.RoomDisconnectedEvent>((event) {
         if (!identical(room, _room) || _intentionalDisconnect) return;
@@ -382,8 +382,13 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
     }
   }
 
-  Future<void> _reapplyAllRemoteTrackVolumes(lk.Room room) async {
+  Future<void> _applyRemoteTrackVolumes(
+    lk.Room room, {
+    Map<String, double>? previous,
+  }) async {
     for (final participant in room.remoteParticipants.values) {
+      final id = participant.identity;
+      if (previous != null && previous[id] == _lastVolumes[id]) continue;
       for (final pub in participant.audioTrackPublications) {
         final track = pub.track;
         if (track is lk.RemoteAudioTrack) {
@@ -419,13 +424,15 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
     required Map<String, double> participantVolumes,
     required bool deafened,
   }) async {
+    // Dragging one slider should not queue native calls for every other track.
+    final previous = deafened == _lastDeafened ? _lastVolumes : null;
     _lastVolumes = Map<String, double>.from(participantVolumes);
     _lastDeafened = deafened;
     final room = _room;
     if (room == null) {
       return;
     }
-    await _reapplyAllRemoteTrackVolumes(room);
+    await _applyRemoteTrackVolumes(room, previous: previous);
   }
 
   @override

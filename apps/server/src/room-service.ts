@@ -19,8 +19,25 @@ export interface RoomMember {
   nickname: string;
   role: RoomRole;
   isHostMuted: boolean;
+  textMuted?: boolean;
+  pendingChannelId?: string;
+  sessionExp?: number;
   joinedAt: string;
   joinedSeq: number;
+}
+
+interface SpaceVoiceOptions {
+  spaceId: string;
+  channelId: string;
+  owner: boolean;
+  voiceMuted: boolean;
+  textMuted: boolean;
+}
+
+interface SpaceVoicePresence {
+  channelId: string;
+  participantId: string;
+  pendingChannelId?: string;
 }
 
 interface RoomRecord {
@@ -28,6 +45,7 @@ interface RoomRecord {
   roomName: string;
   // A space call has no temporary invite. Only SpaceService can admit its members.
   spaceId?: string;
+  channelId?: string;
   isLocked: boolean;
   inviteActive: boolean;
   inviteCode: string | null;
@@ -60,6 +78,7 @@ export interface JoinRoomInput {
 export interface RoomJoinResult {
   roomId: string;
   roomName: string;
+  channelId?: string;
   inviteCode?: string;
   inviteLink?: string;
   participantId: string;
@@ -164,6 +183,9 @@ function buildInviteLink(baseUrl: string, inviteCode: string): string {
 }
 
 export class RoomService {
+  // Older clients use the temporary-room mute endpoint. In a space this
+  // must pass through the same authorization and persistent policy as chat.
+  public onSpaceMute?: (spaceId: string, host: RoomMember, target: RoomMember, muted: boolean) => Promise<void>;
   private readonly config: ServerConfig;
   private readonly livekit: LiveKitGateway;
   private readonly rateLimiter: SlidingWindowRateLimiter;
@@ -282,27 +304,104 @@ export class RoomService {
     );
   }
 
-  // Invoked only after the server has verified persistent membership. The
-  // first caller hosts this call, independently of who owns the space.
+  // Persistent ownership follows the account, even when someone else is first.
   public async enterSpaceVoice(
-    spaceId: string,
+    options: SpaceVoiceOptions,
     name: string,
     actor: { id: string; nickname: string },
     ctx: RequestEndpointContext,
   ): Promise<RoomJoinResult> {
     const nickname = validateNickname(actor.nickname);
     const clientId = validateClientId(actor.id);
-    const room = this.findSpaceRoom(spaceId);
-    return room
-      ? this.admitMember(room, nickname, clientId, ctx)
-      : this.openRoom(nickname, clientId, validateRoomName(name), ctx, spaceId);
+    const { spaceId, channelId } = options;
+    this.pruneExpiredSpaceVoices();
+    const room = this.findSpaceRoom(spaceId, channelId);
+    const result = room
+      ? await this.admitMember(room, nickname, clientId, ctx, options)
+      : await this.openRoom(nickname, clientId, validateRoomName(name), ctx, options);
+    // Do not drop the current call if the destination is full or locked.
+    const active = this.rooms.get(result.roomId)?.members.get(result.participantId);
+    if (!active) throw Errors.roomNotFound();
+    delete active.pendingChannelId;
+    this.leaveSpaceVoice(spaceId, clientId, result.roomId);
+    return { ...result, channelId };
   }
 
-  private findSpaceRoom(spaceId: string): RoomRecord | undefined {
+  private findSpaceRoom(spaceId: string, channelId: string): RoomRecord | undefined {
     for (const room of this.rooms.values()) {
-      if (room.spaceId === spaceId) return room;
+      if (room.spaceId === spaceId && room.channelId === channelId) return room;
     }
     return undefined;
+  }
+
+  // A crashed app cannot send leave. Use the same second-level cutoff as
+  // renewSession, including its entire grace period. No timer per caller.
+  private pruneExpiredSpaceVoices(spaceId?: string): void {
+    const cutoff = Math.floor(this.nowProvider() / 1000) - this.config.sessionRenewGraceSeconds;
+    for (const room of this.rooms.values()) {
+      if (!room.spaceId || (spaceId && room.spaceId !== spaceId)) continue;
+      for (const member of room.members.values()) {
+        if (member.sessionExp !== undefined && member.sessionExp < cutoff) {
+          void this.detachMember(room, member).catch(() => {});
+        }
+      }
+    }
+  }
+
+  public spaceVoices(spaceId: string): Map<string, SpaceVoicePresence> {
+    this.pruneExpiredSpaceVoices(spaceId);
+    const result = new Map<string, SpaceVoicePresence>();
+    for (const room of this.rooms.values()) {
+      if (room.spaceId !== spaceId || !room.channelId) continue;
+      for (const member of room.members.values()) {
+        result.set(member.clientId, {
+          channelId: room.channelId,
+          participantId: member.participantId,
+          ...(member.pendingChannelId ? { pendingChannelId: member.pendingChannelId } : {}),
+        });
+      }
+    }
+    return result;
+  }
+
+  public renameChannel(spaceId: string, channelId: string, name: string): void {
+    const room = this.findSpaceRoom(spaceId, channelId);
+    if (room) room.roomName = name;
+  }
+
+  public requestMove(spaceId: string, clientId: string, channelId: string): void {
+    const presence = this.spaceVoices(spaceId).get(clientId);
+    if (!presence) throw Errors.invalidInput('成员当前不在语音频道');
+    const source = this.findSpaceRoom(spaceId, presence.channelId)!;
+    const member = source.members.get(presence.participantId)!;
+    if (channelId === presence.channelId) {
+      delete member.pendingChannelId;
+      return;
+    }
+    const destination = this.findSpaceRoom(spaceId, channelId);
+    if (destination?.isLocked) throw Errors.roomLocked();
+    if (destination?.kickedClientIds.has(clientId)) throw Errors.participantKicked();
+    if (destination && destination.members.size >= this.config.maxMembersPerRoom) throw Errors.roomFull();
+    // A client must fetch its own ticket. Never give another user its credentials.
+    member.pendingChannelId = channelId;
+  }
+
+  public async updateSpaceMute(
+    spaceId: string, clientId: string, voiceMuted: boolean, textMuted: boolean,
+  ): Promise<void> {
+    const presence = this.spaceVoices(spaceId).get(clientId);
+    if (!presence) return;
+    const room = this.findSpaceRoom(spaceId, presence.channelId)!;
+    const member = room.members.get(presence.participantId)!;
+    member.isHostMuted = voiceMuted;
+    member.textMuted = textMuted;
+    try {
+      await this.livekit.setParticipantHostMuted(room.roomId, member.participantId, voiceMuted, textMuted);
+    } catch (error) {
+      // A partially applied media grant must not survive a failed change.
+      if (room.members.get(member.participantId) === member) await this.detachMember(room, member);
+      throw error;
+    }
   }
 
   private async openRoom(
@@ -310,9 +409,10 @@ export class RoomService {
     clientId: string,
     roomName: string,
     ctx: RequestEndpointContext,
-    spaceId?: string,
+    options?: SpaceVoiceOptions,
   ): Promise<RoomJoinResult> {
 
+    const spaceId = options?.spaceId;
     if (this.rooms.size >= this.config.maxActiveRooms) {
       throw Errors.roomFull('当前服务器活跃房间数已达上限，请稍后再试');
     }
@@ -324,12 +424,13 @@ export class RoomService {
 
     await this.livekit.ensureRoom(roomId, this.config.maxMembersPerRoom);
 
-    const hostMember: RoomMember = {
+    const firstMember: RoomMember = {
       participantId,
       clientId,
       nickname,
-      role: 'host',
-      isHostMuted: false,
+      role: !options || options.owner ? 'host' : 'member',
+      isHostMuted: options?.voiceMuted ?? false,
+      textMuted: options?.textMuted,
       joinedAt: nowIso,
       joinedSeq: 1,
     };
@@ -338,10 +439,11 @@ export class RoomService {
       roomId,
       roomName,
       spaceId,
+      channelId: options?.channelId,
       isLocked: false,
       inviteActive: inviteCode !== null,
       inviteCode,
-      members: new Map([[participantId, hostMember]]),
+      members: new Map([[participantId, firstMember]]),
       kickedClientIds: new Set(),
       kickedParticipantIds: new Set(),
       createdAt: nowIso,
@@ -349,7 +451,7 @@ export class RoomService {
     };
 
     const session = signSessionToken(
-      { sub: participantId, roomId, clientId, role: 'host' },
+      { sub: participantId, roomId, clientId, role: firstMember.role },
       this.config.sessionSigningSecret,
       this.config.sessionTtlSeconds,
       this.nowProvider(),
@@ -358,11 +460,13 @@ export class RoomService {
       roomId,
       participantId,
       nickname,
-      role: 'host',
-      isHostMuted: false,
+      role: firstMember.role,
+      isHostMuted: firstMember.isHostMuted,
+      textMuted: firstMember.textMuted,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
+    if (spaceId) firstMember.sessionExp = session.exp;
     this.rooms.set(roomId, room);
     if (inviteCode) this.inviteCodeToRoomId.set(inviteCode, roomId);
     this.metrics.recordUserSeen(clientId);
@@ -374,9 +478,9 @@ export class RoomService {
       ...(inviteCode ? { inviteCode, inviteLink: buildInviteLink(ctx.baseUrl, inviteCode) } : {}),
       participantId,
       nickname,
-      role: 'host',
+      role: firstMember.role,
       isLocked: false,
-      isHostMuted: false,
+      isHostMuted: firstMember.isHostMuted,
       sessionToken: session.token,
       sessionExpiresAt: session.expiresAt,
       livekitUrl: ctx.livekitUrl,
@@ -420,10 +524,11 @@ export class RoomService {
     nickname: string,
     clientId: string,
     ctx: RequestEndpointContext,
+    options?: SpaceVoiceOptions,
   ): Promise<RoomJoinResult> {
     const existingMember = this.findMemberByClientId(room, clientId);
 
-    if (room.isLocked && !existingMember) {
+    if (room.isLocked && !existingMember && !options?.owner) {
       throw Errors.roomLocked();
     }
 
@@ -440,6 +545,7 @@ export class RoomService {
 
     let member: RoomMember;
     if (existingMember) {
+      if (!room.members.has(existingMember.participantId)) throw Errors.roomNotFound();
       existingMember.nickname = nickname;
       member = existingMember;
     } else {
@@ -448,8 +554,9 @@ export class RoomService {
         participantId,
         clientId,
         nickname,
-        role: 'member',
-        isHostMuted: false,
+        role: options?.owner ? 'host' : 'member',
+        isHostMuted: options?.voiceMuted ?? false,
+        textMuted: options?.textMuted,
         joinedAt: new Date(this.nowProvider()).toISOString(),
         joinedSeq: room.nextJoinSeq,
       };
@@ -470,9 +577,11 @@ export class RoomService {
       nickname: member.nickname,
       role: member.role,
       isHostMuted: member.isHostMuted,
+      textMuted: member.textMuted,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
+    if (room.spaceId) member.sessionExp = session.exp;
     this.metrics.recordUserSeen(clientId);
     this.syncMetrics();
 
@@ -511,6 +620,8 @@ export class RoomService {
 
     await this.livekit.ensureRoom(room.roomId, this.config.maxMembersPerRoom);
 
+    this.authenticateRoomMember(bearerToken, room.roomId, this.config.sessionRenewGraceSeconds);
+    const { isHostMuted, textMuted } = member;
     const session = signSessionToken(
       { sub: member.participantId, roomId: room.roomId, clientId: member.clientId, role: member.role },
       this.config.sessionSigningSecret,
@@ -523,10 +634,16 @@ export class RoomService {
       participantId: member.participantId,
       nickname: member.nickname,
       role: member.role,
-      isHostMuted: member.isHostMuted,
+      isHostMuted,
+      textMuted,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
+    this.authenticateRoomMember(bearerToken, room.roomId, this.config.sessionRenewGraceSeconds);
+    if (isHostMuted !== member.isHostMuted || textMuted !== member.textMuted) {
+      throw Errors.livekitUnavailable('语音权限刚刚改变，请重新连接');
+    }
+    if (room.spaceId) member.sessionExp = session.exp;
     return {
       roomId: room.roomId,
       roomName: room.roomName,
@@ -543,6 +660,7 @@ export class RoomService {
 
   public getRoomState(bearerToken: string, roomId: string): RoomStateResult {
     const { room, member } = this.authenticateRoomMember(bearerToken, roomId, 0);
+    if (room.spaceId) this.pruneExpiredSpaceVoices(room.spaceId);
 
     const members: RoomStateMemberView[] = Array.from(room.members.values())
       .sort((a, b) => a.joinedSeq - b.joinedSeq)
@@ -570,14 +688,23 @@ export class RoomService {
     return { ok: true };
   }
 
-  public leaveSpaceVoice(spaceId: string, clientId: string): void {
-    const room = this.findSpaceRoom(spaceId);
-    if (!room) return;
-    const member = this.findMemberByClientId(room, clientId);
-    if (member) void this.detachMember(room, member).catch(() => {});
+  public leaveSpaceVoice(spaceId: string, clientId: string, exceptRoom?: string): void {
+    for (const room of this.rooms.values()) {
+      if (room.spaceId !== spaceId || room.roomId === exceptRoom) continue;
+      const member = this.findMemberByClientId(room, clientId);
+      if (member) void this.detachMember(room, member).catch(() => {});
+    }
   }
 
-  private async detachMember(room: RoomRecord, member: RoomMember): Promise<void> {
+  public async blockSpaceVoice(spaceId: string, clientId: string): Promise<void> {
+    const presence = this.spaceVoices(spaceId).get(clientId);
+    if (!presence) return;
+    const room = this.findSpaceRoom(spaceId, presence.channelId)!;
+    const member = room.members.get(presence.participantId)!;
+    await this.detachMember(room, member, true);
+  }
+
+  private async detachMember(room: RoomRecord, member: RoomMember, blocking = false): Promise<void> {
     // Update local access and host succession before any network round trip.
     room.members.delete(member.participantId);
     const closed = room.members.size === 0;
@@ -586,7 +713,7 @@ export class RoomService {
         this.inviteCodeToRoomId.delete(room.inviteCode);
       }
       this.rooms.delete(room.roomId);
-    } else if (member.role === 'host') {
+    } else if (!room.spaceId && member.role === 'host') {
       const nextHost = Array.from(room.members.values()).sort(
         (a, b) => a.joinedSeq - b.joinedSeq,
       )[0];
@@ -599,7 +726,17 @@ export class RoomService {
     try {
       await this.livekit.removeParticipant(room.roomId, member.participantId);
     } catch {
-      // The client may already have disconnected.
+      if (blocking) {
+        // Membership is already revoked. Never report an unconfirmed media
+        // disconnection as successful, and only retry the old participant ID.
+        const retry = setTimeout(() => {
+          void this.livekit.removeParticipant(room.roomId, member.participantId).catch(() => {});
+        }, 2000);
+        retry.unref();
+        if (closed) void this.livekit.deleteRoom(room.roomId).catch(() => {});
+        throw Errors.livekitUnavailable('已拉黑此账号，但还没确认语音断开，正在重试');
+      }
+      // Best effort for a voluntary disconnect.
     }
     if (closed) await this.livekit.deleteRoom(room.roomId);
   }
@@ -688,7 +825,7 @@ export class RoomService {
     targetParticipantId: unknown,
     muted: unknown,
   ): Promise<{ ok: true; isHostMuted: boolean }> {
-    const { room } = this.authenticateHost(bearerToken, roomId);
+    const { room, host } = this.authenticateHost(bearerToken, roomId);
     if (typeof targetParticipantId !== 'string' || !targetParticipantId.trim()) {
       throw Errors.invalidInput('targetParticipantId 不能为空');
     }
@@ -702,6 +839,11 @@ export class RoomService {
       throw Errors.invalidInput('目标成员不在当前房间内');
     }
 
+    if (room.spaceId) {
+      if (!this.onSpaceMute) throw Errors.forbiddenHostOnly();
+      await this.onSpaceMute(room.spaceId, host, target, muted);
+      return { ok: true, isHostMuted: muted };
+    }
     const previousState = target.isHostMuted;
     target.isHostMuted = muted;
     try {
