@@ -94,12 +94,75 @@ abstract interface class VoiceQualityControls {
   Future<void> setVoiceQuality(VoiceQuality quality);
 }
 
+abstract interface class MicrophoneHealthSource {
+  Stream<void> get microphoneRecoveryStream;
+}
+
 /// 基于官方 `livekit_client` + `flutter_webrtc` 的真实语音房间适配器。
-class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
+class RealLiveKitAdapter
+    implements LiveKitAdapter, VoiceQualityControls, MicrophoneHealthSource {
+  final _recovery = StreamController<void>.broadcast(sync: true);
+  @override
+  Stream<void> get microphoneRecoveryStream => _recovery.stream;
+  Timer? _healthTimer;
+  int _generation = 0;
+  int _monitorGeneration = 0;
+  bool _checking = false;
+  int _misses = 0;
+  bool _reported = false;
+
+  bool _current(lk.Room room) =>
+      identical(room, _room) && !_intentionalDisconnect;
+
+  bool _canPublish(lk.Room room, lk.LocalParticipant local) {
+    if (!_current(room) ||
+        !identical(local, room.localParticipant) ||
+        room.connectionState != lk.ConnectionState.connected) {
+      return false;
+    }
+    final permissions = local.permissions;
+    return permissions.canPublish &&
+        (permissions.canPublishSources.isEmpty ||
+            permissions.canPublishSources.any(
+              (source) => source.name == 'MICROPHONE',
+            ));
+  }
+
+  Future<void> _checkMicrophone(lk.Room room) async {
+    final mic = _microphone;
+    if (!_current(room) || _checking || _healthTimer == null || mic == null) {
+      return;
+    }
+    final generation = _monitorGeneration;
+    _checking = true;
+    try {
+      final failed = await mic.needsRecovery().timeout(
+        const Duration(seconds: 2),
+      );
+      if (generation != _monitorGeneration ||
+          !identical(mic, _microphone) ||
+          !_canPublish(room, mic.participant)) {
+        return;
+      }
+      if (failed != true) {
+        _misses = 0;
+        if (failed == false) _reported = false;
+      } else if (++_misses >= 2 && !_reported && !_recovery.isClosed) {
+        _reported = true;
+        _recovery.add(null);
+      }
+    } catch (_) {
+      // A native read failure alone is not evidence that a track has stopped.
+      if (generation == _monitorGeneration) _misses = 0;
+    } finally {
+      if (generation == _monitorGeneration) _checking = false;
+    }
+  }
+
   final StreamController<Set<String>> _activeSpeakersController =
       StreamController<Set<String>>.broadcast();
   final StreamController<List<LiveKitRemoteParticipantSnapshot>>
-      _remoteParticipantsController =
+  _remoteParticipantsController =
       StreamController<List<LiveKitRemoteParticipantSnapshot>>.broadcast();
   final StreamController<LiveKitDataMessage> _dataMessagesController =
       StreamController<LiveKitDataMessage>.broadcast();
@@ -180,7 +243,9 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
     String? inputDeviceId,
     String? outputDeviceId,
   }) async {
-    await disconnect();
+    final generation = ++_generation;
+    await _disconnectRoom();
+    if (_generation != generation) return;
     _intentionalDisconnect = false;
     _connectionPhaseController.add(RoomConnectionPhase.connecting);
 
@@ -206,6 +271,7 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
 
     try {
       await room.connect(url, token);
+      if (!_current(room)) return;
       _connectionPhaseController.add(RoomConnectionPhase.connected);
 
       await setMicrophoneEnabled(
@@ -213,21 +279,29 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
         audioProcessing: audioProcessing,
         inputDeviceId: inputDeviceId,
       );
+      if (!_current(room)) return;
       _startMonitoring(room);
       _emitRemoteParticipantsSnapshot(room);
       await _applyRemoteTrackVolumes(room);
     } catch (e) {
-      await disconnect();
+      if (_current(room)) await disconnect();
       rethrow;
     }
   }
 
-  void _bindRoomEvents(
-    lk.EventsListener<lk.RoomEvent> listener,
-    lk.Room room,
-  ) {
+  void _bindRoomEvents(lk.EventsListener<lk.RoomEvent> listener, lk.Room room) {
+    void reconnecting() {
+      if (!_current(room)) return;
+      _stopMonitoring();
+      _networkMetricsController.add(const NetworkMetricsSnapshot());
+      if (!_connectionPhaseController.isClosed) {
+        _connectionPhaseController.add(RoomConnectionPhase.reconnecting);
+      }
+    }
+
     listener
       ..on<lk.ActiveSpeakersChangedEvent>((event) {
+        if (!_current(room)) return;
         final speakingIds = event.speakers.map((p) => p.identity).toSet();
         if (!_activeSpeakersController.isClosed) {
           _activeSpeakersController.add(speakingIds);
@@ -241,24 +315,33 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.TrackMutedEvent>((event) {
+        if (!_current(room)) return;
         if (event.participant == room.localParticipant) _monitor?.resetSender();
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.TrackUnmutedEvent>((event) {
+        if (!_current(room)) return;
         if (event.participant == room.localParticipant) _monitor?.resetSender();
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.LocalTrackPublishedEvent>((_) {
+        if (!_current(room)) return;
         _monitor?.resetSender();
       })
+      ..on<lk.LocalTrackUnpublishedEvent>((event) {
+        if (!_current(room) ||
+            event.publication.source != lk.TrackSource.microphone) {
+          return;
+        }
+        _monitor?.resetSender();
+        unawaited(_checkMicrophone(room));
+      })
       ..on<lk.TrackSubscribedEvent>((event) {
+        if (!_current(room)) return;
         final track = event.track;
         if (track is lk.RemoteAudioTrack) {
           unawaited(
-            _applySingleRemoteTrackVolume(
-              event.participant.identity,
-              track,
-            ),
+            _applySingleRemoteTrackVolume(event.participant.identity, track),
           );
         }
         _emitRemoteParticipantsSnapshot(room);
@@ -267,6 +350,7 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.ParticipantPermissionsUpdatedEvent>((event) {
+        if (!_current(room)) return;
         if (event.participant == room.localParticipant) {
           final canPublish = event.permissions.canPublish;
           if (!_localHostMutedController.isClosed) {
@@ -275,6 +359,7 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
         }
       })
       ..on<lk.DataReceivedEvent>((event) {
+        if (!_current(room)) return;
         if (!_dataMessagesController.isClosed) {
           _dataMessagesController.add(
             LiveKitDataMessage(
@@ -286,14 +371,8 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
           );
         }
       })
-      ..on<lk.RoomReconnectingEvent>((_) {
-        if (!identical(room, _room) || _intentionalDisconnect) return;
-        _stopMonitoring();
-        _networkMetricsController.add(const NetworkMetricsSnapshot());
-        if (!_connectionPhaseController.isClosed) {
-          _connectionPhaseController.add(RoomConnectionPhase.reconnecting);
-        }
-      })
+      ..on<lk.RoomResumingEvent>((_) => reconnecting())
+      ..on<lk.RoomReconnectingEvent>((_) => reconnecting())
       ..on<lk.RoomReconnectedEvent>((_) {
         if (!identical(room, _room) || _intentionalDisconnect) return;
         _startMonitoring(room);
@@ -325,6 +404,9 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
   void _startMonitoring(lk.Room room) {
     if (!identical(room, _room) || _intentionalDisconnect) return;
     _stopMonitoring();
+    _healthTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      unawaited(_checkMicrophone(room));
+    });
     _monitor = RtcNetworkMonitor(
       // LiveKit 2.16 exposes the selected ICE pair only via engine transports.
       // Poll the connection even when the user hasn't published a microphone.
@@ -347,23 +429,33 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
   }
 
   void _stopMonitoring() {
+    ++_monitorGeneration;
+    _healthTimer?.cancel();
+    _healthTimer = null;
+    _misses = 0;
+    _checking = false;
+    _reported = false;
     _monitor?.stop();
     _monitor = null;
   }
 
   void _emitRemoteParticipantsSnapshot(lk.Room room) {
-    if (_remoteParticipantsController.isClosed) {
+    if (!_current(room) || _remoteParticipantsController.isClosed) {
       return;
     }
-    final snapshots = room.remoteParticipants.values.map((participant) {
-      final muted = !participant.isMicrophoneEnabled();
-      return LiveKitRemoteParticipantSnapshot(
-        identity: participant.identity,
-        name: participant.name.isNotEmpty ? participant.name : participant.identity,
-        isMuted: muted,
-        isSpeaking: participant.isSpeaking,
-      );
-    }).toList(growable: false);
+    final snapshots = room.remoteParticipants.values
+        .map((participant) {
+          final muted = !participant.isMicrophoneEnabled();
+          return LiveKitRemoteParticipantSnapshot(
+            identity: participant.identity,
+            name: participant.name.isNotEmpty
+                ? participant.name
+                : participant.identity,
+            isMuted: muted,
+            isSpeaking: participant.isSpeaking,
+          );
+        })
+        .toList(growable: false);
     _remoteParticipantsController.add(snapshots);
   }
 
@@ -387,6 +479,7 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
     Map<String, double>? previous,
   }) async {
     for (final participant in room.remoteParticipants.values) {
+      if (!_current(room)) return;
       final id = participant.identity;
       if (previous != null && previous[id] == _lastVolumes[id]) continue;
       for (final pub in participant.audioTrackPublications) {
@@ -410,7 +503,11 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
     if (room == null || local == null) return;
     if (!identical(_microphone?.participant, local)) {
       _microphone?.close();
-      _microphone = LiveKitMicrophone(local, quality: _quality);
+      _microphone = LiveKitMicrophone(
+        local,
+        quality: _quality,
+        canEnable: () => _canPublish(room, local),
+      );
     }
     await _microphone!.apply(
       enabled,
@@ -445,23 +542,25 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
     if (local == null) {
       return;
     }
-    await local.publishData(
-      payload,
-      reliable: reliable,
-      topic: topic,
-    );
+    await local.publishData(payload, reliable: reliable, topic: topic);
   }
 
   @override
-  Future<void> disconnect() async {
+  Future<void> disconnect() {
+    ++_generation;
+    return _disconnectRoom();
+  }
+
+  Future<void> _disconnectRoom() async {
     _intentionalDisconnect = true;
     _microphone?.close();
     _microphone = null;
     _stopMonitoring();
-    await _roomListener?.dispose();
+    final listener = _roomListener;
     _roomListener = null;
     final room = _room;
     _room = null;
+    await listener?.dispose();
     if (room != null) {
       try {
         await room.disconnect();
@@ -475,6 +574,7 @@ class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
   @override
   Future<void> dispose() async {
     await disconnect();
+    await _recovery.close();
     await _activeSpeakersController.close();
     await _remoteParticipantsController.close();
     await _dataMessagesController.close();

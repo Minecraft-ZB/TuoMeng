@@ -34,6 +34,7 @@ class LiveKitMicrophone {
   LiveKitMicrophone(
     this.participant, {
     bool? windows,
+    this.canEnable,
     rtc.RTCPeerConnection? Function()? publisher,
     VoiceQuality quality = VoiceQuality.standard,
   }) : _windows = windows ?? Platform.isWindows,
@@ -44,6 +45,7 @@ class LiveKitMicrophone {
        _quality = quality;
 
   final lk.LocalParticipant participant;
+  final bool Function()? canEnable;
   final bool _windows;
   final rtc.RTCPeerConnection? Function() _publisher;
   VoiceQuality _quality;
@@ -51,6 +53,49 @@ class LiveKitMicrophone {
   Future<void> _tail = Future<void>.value();
   int _revision = 0;
   bool _closed = false;
+  bool _requested = false;
+  bool _applying = false;
+  lk.LocalAudioTrack? _detached;
+
+  bool get _allowed => !_closed && _requested && (canEnable?.call() ?? true);
+
+  // Silence is normal with DTX. Check the publication and native sender,
+  // never a quiet speaker, a low bitrate or an unavailable statistics sample.
+  Future<bool?> needsRecovery() async {
+    if (_applying || !_allowed) return null;
+    final revision = _revision;
+    final track = _track;
+    _detached = null;
+    if (track == null) return true;
+    // A remote mute can arrive before the permission-change event.
+    if (track.muted) return null;
+    final sender = track.sender;
+    if (!track.isActive || sender == null) {
+      _detached = track;
+      return true;
+    }
+    if (!_windows) return !track.mediaStreamTrack.enabled;
+    final pc = _publisher();
+    if (pc == null) return null;
+    final senders = await pc.getSenders();
+    if (!_allowed ||
+        revision != _revision ||
+        _applying ||
+        !identical(pc, _publisher()) ||
+        !identical(track, _track) ||
+        !identical(sender, track.sender) ||
+        track.muted) {
+      return null;
+    }
+    final actual = senders
+        .where((s) => s.senderId == sender.senderId)
+        .firstOrNull;
+    if (actual == null || actual.track?.id != track.mediaStreamTrack.id) {
+      _detached = track;
+      return true;
+    }
+    return !track.mediaStreamTrack.enabled || actual.track?.enabled == false;
+  }
 
   lk.LocalAudioTrack? get _track {
     final publication = participant.getTrackPublicationBySource(
@@ -163,6 +208,8 @@ class LiveKitMicrophone {
   }) {
     if (_closed) return Future<void>.value();
     final revision = ++_revision;
+    _requested = enabled;
+    _applying = true;
     // 不能等正在打开的设备返回后才静音。待替换的流在交接完成前也一直禁用。
     if (!enabled) _track?.mediaStreamTrack.enabled = false;
     final result = _tail.then((_) async {
@@ -171,10 +218,22 @@ class LiveKitMicrophone {
         await _track?.mute(stopOnMute: false);
         return;
       }
-      final track = _track;
+      if (!_allowed) return;
+      var track = _track;
+      if (forceRestart && track != null && identical(track, _detached)) {
+        final pub = participant.getTrackPublicationBySource(
+          lk.TrackSource.microphone,
+        );
+        if (!identical(pub?.track, track) || track.muted) return;
+        track.mediaStreamTrack.enabled = false;
+        await participant.removePublishedTrack(pub!.sid);
+        if (revision != _revision || !_allowed || _track != null) return;
+        track = null;
+      }
+      _detached = null;
       if (track == null) {
         final first = await lk.LocalAudioTrack.create(options);
-        if (revision != _revision) {
+        if (revision != _revision || !_allowed || _track != null) {
           await first.dispose();
           return;
         }
@@ -189,7 +248,10 @@ class LiveKitMicrophone {
           await first.dispose();
           rethrow;
         }
-        if (revision == _revision && identical(_track, first)) {
+        if (revision == _revision &&
+            _allowed &&
+            identical(_track, first) &&
+            !first.muted) {
           first.mediaStreamTrack.enabled = true;
         }
         return;
@@ -209,7 +271,9 @@ class LiveKitMicrophone {
         // ignore: experimental_member_use
         await track.setAudioProcessingOptions(options.processing);
       }
-      if (revision != _revision || !identical(_track, track)) return;
+      if (revision != _revision || !_allowed || !identical(_track, track)) {
+        return;
+      }
       if (track.muted) {
         await track.unmute(stopOnMute: false);
       } else if (!track.mediaStreamTrack.enabled) {
@@ -217,8 +281,11 @@ class LiveKitMicrophone {
       }
     });
     // 错误由本次调用者处理，不让它挡住随后的静音或重试。
-    _tail = result.catchError((Object _) {});
-    return result;
+    final settled = result.whenComplete(() {
+      if (revision == _revision) _applying = false;
+    });
+    _tail = settled.catchError((Object _) {});
+    return settled;
   }
 
   Future<void> _replaceWindowsInput(

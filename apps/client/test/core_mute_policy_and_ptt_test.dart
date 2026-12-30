@@ -122,7 +122,16 @@ class _WindowsBridge extends _ControllableBridge
   }
 }
 
-class _FakeLiveKitAdapter implements LiveKitAdapter {
+class _FakeLiveKitAdapter implements LiveKitAdapter, MicrophoneHealthSource {
+  final recovery = StreamController<void>.broadcast();
+  final initialMics = <bool>[];
+  final connectedTokens = <String>[];
+  final micUpdates = <({bool enabled, bool forced})>[];
+  Future<void> Function()? duringConnect;
+
+  @override
+  Stream<void> get microphoneRecoveryStream => recovery.stream;
+
   final StreamController<Set<String>> speakers =
       StreamController<Set<String>>.broadcast();
   final StreamController<List<LiveKitRemoteParticipantSnapshot>> remotes =
@@ -178,7 +187,10 @@ class _FakeLiveKitAdapter implements LiveKitAdapter {
   }) async {
     connectedInput = inputDeviceId;
     connectedOutput = outputDeviceId;
+    connectedTokens.add(token);
+    initialMics.add(initialMicEnabled);
     micEnabledHistory.add(initialMicEnabled);
+    await duringConnect?.call();
     phase.add(RoomConnectionPhase.connected);
   }
 
@@ -190,6 +202,7 @@ class _FakeLiveKitAdapter implements LiveKitAdapter {
     bool forceRestartTrack = false,
   }) async {
     micEnabledHistory.add(enabled);
+    micUpdates.add((enabled: enabled, forced: forceRestartTrack));
     if (failMicrophone) throw StateError('test microphone unavailable');
     if (enabled) appliedAudio = audioProcessing;
   }
@@ -222,6 +235,7 @@ class _FakeLiveKitAdapter implements LiveKitAdapter {
     await hostMuted.close();
     await phase.close();
     await disconnected.close();
+    await recovery.close();
   }
 }
 
@@ -280,10 +294,13 @@ void main() {
       int pttDelayMs = 180,
       _ControllableBridge? platform,
       InMemoryProfileStore? profile,
+      _FakeLiveKitAdapter? adapter,
+      Future<void> Function()? onRenew,
+      Future<void> Function()? onLeave,
       Future<void> Function(VoiceRoomController)? beforeJoin,
     }) async {
       final bridge = platform ?? _ControllableBridge();
-      final liveKit = _FakeLiveKitAdapter();
+      final liveKit = adapter ?? _FakeLiveKitAdapter();
       final store = profile ?? InMemoryProfileStore(
         UserProfileSettings(
           clientId: 'client-1',
@@ -321,6 +338,7 @@ void main() {
           );
         }
         if (request.url.path == '/api/v1/sessions/renew') {
+          await onRenew?.call();
           return jsonResp(
             <String, Object?>{
               'roomId': 'rm_test',
@@ -338,16 +356,17 @@ void main() {
           );
         }
         if (request.url.path.endsWith('/state')) {
+          final second = request.url.path.endsWith('/rm_next/state');
           return jsonResp(
             <String, Object?>{
-              'roomId': 'rm_test',
-              'roomName': '开黑测试房',
+              'roomId': second ? 'rm_next' : 'rm_test',
+              'roomName': second ? '新房间' : '开黑测试房',
               'isLocked': false,
               'inviteActive': true,
               'inviteCode': 'TM-TEST-0001',
               'members': <Map<String, Object?>>[
                 <String, Object?>{
-                  'participantId': 'p_self',
+                  'participantId': second ? 'p_next' : 'p_self',
                   'nickname': '张三',
                   'role': 'host',
                   'isHostMuted': false,
@@ -357,6 +376,7 @@ void main() {
             200,
           );
         }
+        if (request.url.path.endsWith('/leave')) await onLeave?.call();
         return jsonResp(const <String, Object?>{'ok': true}, 200);
       });
 
@@ -420,6 +440,155 @@ void main() {
         liveKit: env.liveKit,
         profile: profile,
       );
+    }
+
+    test('mute pressed during connection cannot be undone by the join snapshot', () async {
+      final adapter = _FakeLiveKitAdapter();
+      final started = Completer<void>();
+      final release = Completer<void>();
+      adapter.duringConnect = () {
+        started.complete();
+        return release.future;
+      };
+      late VoiceRoomController controller;
+      final joining = createJoinedController(
+        adapter: adapter,
+        beforeJoin: (room) async {
+          controller = room;
+          addTearDown(controller.dispose);
+        },
+      );
+      await started.future.timeout(const Duration(seconds: 3));
+      final muting = controller.setManualMuted(true);
+      await Future<void>.delayed(Duration.zero);
+      release.complete();
+      final env = await joining;
+      addTearDown(env.bridge.dispose);
+      await muting;
+      expect(adapter.initialMics, [false]);
+      expect(adapter.micEnabledHistory, isNot(contains(true)));
+      expect(controller.isManualMuted, isTrue);
+      expect(controller.isMicActivelyPublishing, isFalse);
+    });
+
+    test('live mic starts only after connection and a health event forces track recovery', () async {
+      final env = await createJoinedController();
+      addTearDown(() async {
+        env.controller.dispose();
+        await env.bridge.dispose();
+      });
+      final adapter = env.liveKit;
+      expect(adapter.initialMics, [false]);
+      expect(adapter.micUpdates.last.enabled, isTrue);
+      adapter.micUpdates.clear();
+      adapter.recovery.add(null);
+      await Future<void>.delayed(Duration.zero);
+      expect(adapter.micUpdates, contains((enabled: true, forced: true)));
+    });
+
+    for (final mode in ['manual mute', 'idle PTT', 'deafened', 'host muted']) {
+      test('a microphone health event never starts audio during $mode', () async {
+        final env = await createJoinedController();
+        addTearDown(() async {
+          env.controller.dispose();
+          await env.bridge.dispose();
+        });
+        final room = env.controller;
+        final adapter = env.liveKit;
+        await Future<void>.delayed(Duration.zero);
+        switch (mode) {
+          case 'manual mute':
+            await room.setManualMuted(true);
+          case 'idle PTT':
+            await room.setInputMode(VoiceInputMode.ptt);
+          case 'deafened':
+            await room.toggleDeafen();
+          case 'host muted':
+            adapter.hostMuted.add(true);
+            await Future<void>.delayed(Duration.zero);
+        }
+        expect(room.isMicActivelyPublishing, isFalse);
+        adapter.micEnabledHistory.clear();
+        adapter.recovery.add(null);
+        await Future<void>.delayed(Duration.zero);
+        expect(adapter.micEnabledHistory, isNot(contains(true)));
+        expect(room.isMicActivelyPublishing, isFalse);
+      });
+    }
+
+    RoomSessionData nextRoom() => RoomSessionData(
+      roomId: 'rm_next',
+      roomName: '新房间',
+      participantId: 'p_next',
+      nickname: '张三',
+      role: 'host',
+      isLocked: false,
+      isHostMuted: false,
+      sessionToken: 'tok_next',
+      sessionExpiresAt: DateTime.now().toUtc().add(const Duration(minutes: 15)),
+      livekitUrl: 'ws://127.0.0.1:7880',
+      livekitToken: 'lk_next',
+    );
+
+    test('quick rejoin waits for the previous HTTP leave to finish', () async {
+      final pending = Completer<void>();
+      final release = Completer<void>();
+      final order = <String>[];
+      final env = await createJoinedController(onLeave: () async {
+        order.add('leaving');
+        if (!pending.isCompleted) pending.complete();
+        await release.future;
+        order.add('left');
+      });
+      final room = env.controller;
+      addTearDown(() async {
+        room.dispose();
+        await env.bridge.dispose();
+      });
+      final leaving = room.leaveRoom();
+      await pending.future.timeout(const Duration(seconds: 3));
+      final rejoining = room.enterSpaceVoice(() async {
+        order.add('admitted');
+        return nextRoom();
+      });
+      await Future<void>.delayed(Duration.zero);
+      expect(order, ['leaving']);
+      release.complete();
+      await Future.wait([leaving, rejoining]);
+      expect(order, ['leaving', 'left', 'admitted']);
+      expect(env.liveKit.connectedTokens, ['lk_1', 'lk_next']);
+      expect(room.session?.roomId, 'rm_next');
+    });
+
+    for (final switchRooms in [false, true]) {
+      test('late reconnect renewal cannot revive a call after ${switchRooms ? "switching rooms" : "leaving"}', () async {
+        final renewing = Completer<void>();
+        final release = Completer<void>();
+        final env = await createJoinedController(onRenew: () {
+          if (!renewing.isCompleted) renewing.complete();
+          return release.future;
+        });
+        final room = env.controller;
+        addTearDown(() async {
+          room.dispose();
+          await env.bridge.dispose();
+        });
+        env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+        await renewing.future.timeout(const Duration(seconds: 4));
+        await room.leaveRoom();
+        if (switchRooms) {
+          await room.enterSpaceVoice(() async => nextRoom(), startMuted: true);
+          expect(room.session?.roomId, 'rm_next');
+        }
+        env.liveKit.micEnabledHistory.clear();
+        release.complete();
+        await Future<void>.delayed(Duration.zero);
+        expect(room.session?.roomId, switchRooms ? 'rm_next' : null);
+        expect(room.session?.sessionToken, switchRooms ? 'tok_next' : null);
+        expect(env.liveKit.connectedTokens, ['lk_1', if (switchRooms) 'lk_next']);
+        expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+        if (switchRooms) expect(room.isManualMuted, isTrue);
+      });
     }
 
     test('Windows follows changed defaults without reopening other devices', () async {
