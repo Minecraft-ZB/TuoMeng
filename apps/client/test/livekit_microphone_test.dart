@@ -1,0 +1,204 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
+import 'package:livekit_client/livekit_client.dart' as lk;
+import 'package:tuomeng/core/livekit_microphone.dart';
+
+class _Sender extends Fake implements rtc.RTCRtpSender {
+  @override
+  rtc.MediaStreamTrack? track;
+  bool fail = false;
+  Completer<void>? wait;
+  final replacing = Completer<void>();
+
+  @override
+  Future<void> replaceTrack(rtc.MediaStreamTrack? next) async {
+    expect(next!.enabled, isFalse);
+    if (!replacing.isCompleted) replacing.complete();
+    await wait?.future;
+    if (fail) throw StateError('replace failed');
+    track = next;
+  }
+}
+
+class _Transceiver extends Fake implements rtc.RTCRtpTransceiver {
+  @override
+  final _Sender sender = _Sender();
+}
+
+class _Publication extends Fake
+    implements lk.LocalTrackPublication<lk.LocalAudioTrack> {
+  _Publication(this.track);
+  @override
+  final lk.LocalAudioTrack track;
+}
+
+class _Participant extends Fake implements lk.LocalParticipant {
+  _Publication? publication;
+  final transceiver = _Transceiver();
+
+  @override
+  _Publication? getTrackPublicationBySource(lk.TrackSource source) =>
+      publication;
+
+  @override
+  Future<_Publication> publishAudioTrack(
+    lk.LocalAudioTrack track, {
+    lk.AudioPublishOptions? publishOptions,
+  }) async {
+    expect(track.mediaStreamTrack.enabled, isFalse);
+    await track.start();
+    track.transceiver = transceiver;
+    transceiver.sender.track = track.mediaStreamTrack;
+    return publication = _Publication(track);
+  }
+}
+
+void main() {
+  final messenger =
+      TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+  const rtcChannel = MethodChannel('FlutterWebRTC.Method');
+  const liveKitChannel = MethodChannel('livekit_client');
+  const before = lk.AudioCaptureOptions(stopAudioCaptureOnMute: false);
+  const after = lk.AudioCaptureOptions(
+    echoCancellation: false,
+    noiseSuppression: false,
+    autoGainControl: false,
+    stopAudioCaptureOnMute: false,
+    deviceId: 'usb',
+  );
+  late _Participant local;
+  late LiveKitMicrophone mic;
+  late List<Map<String, dynamic>> captures;
+  late List<String> stopped;
+  late bool rejectSettings;
+
+  setUp(() {
+    local = _Participant();
+    mic = LiveKitMicrophone(local, windows: true);
+    captures = [];
+    stopped = [];
+    rejectSettings = false;
+    // Exercise real LiveKit track creation and Flutter WebRTC constraint
+    // serialization, stubbing the hardware boundary and the room sender.
+    messenger.setMockMethodCallHandler(rtcChannel, (call) async {
+      if (call.method == 'getUserMedia') {
+        final options = <String, dynamic>{};
+        for (final entry
+            in call.arguments['constraints']['audio']['optional']) {
+          options.addAll(Map<String, dynamic>.from(entry));
+        }
+        captures.add(options);
+        return {
+          'streamId': 'stream-${captures.length}',
+          'audioTracks': [
+            {
+              'id': 'mic-${captures.length}',
+              'label': 'Microphone',
+              'kind': 'audio',
+              'enabled': true,
+              'settings': {
+                ...options,
+                if (rejectSettings) 'echoCancellation': true,
+              },
+            },
+          ],
+        };
+      }
+      if (call.method == 'trackDispose') stopped.add(call.arguments['trackId']);
+      return null;
+    });
+  });
+
+  tearDown(() async {
+    mic.close();
+    await local.publication?.track.dispose();
+    messenger.setMockMethodCallHandler(rtcChannel, null);
+    messenger.setMockMethodCallHandler(liveKitChannel, null);
+  });
+
+  test(
+    'Windows sends changed settings to a new source on the same sender',
+    () async {
+      await mic.apply(true, before);
+      final original = local.publication;
+      await mic.apply(true, after, forceRestart: true);
+      await mic.apply(true, after);
+      expect(local.publication, same(original));
+      expect(captures, hasLength(2));
+      expect(captures.last['sourceId'], 'usb');
+      expect(captures.last['echoCancellation'], false);
+      expect(captures.last['noiseSuppression'], false);
+      expect(captures.last['autoGainControl'], false);
+      expect(local.transceiver.sender.track!.id, 'mic-2');
+      expect(local.transceiver.sender.track!.enabled, isTrue);
+      expect(stopped, contains('mic-1'));
+    },
+  );
+
+  test('no capture or unmute on muted changes until explicit unmute', () async {
+    await mic.apply(false, before);
+    expect(captures, isEmpty);
+    await mic.apply(true, before);
+    await mic.apply(false, after, forceRestart: true);
+    expect(captures, hasLength(1));
+    expect(local.transceiver.sender.track!.enabled, isFalse);
+    await mic.apply(true, after);
+    expect(local.transceiver.sender.track!.id, 'mic-2');
+    expect(local.transceiver.sender.track!.enabled, isTrue);
+  });
+
+  test('mute while replacing disables old and new media immediately', () async {
+    await mic.apply(true, before);
+    final sender = local.transceiver.sender;
+    sender.wait = Completer();
+    final update = mic.apply(true, after);
+    await sender.replacing.future;
+    final mute = mic.apply(false, after);
+    expect(sender.track!.enabled, isFalse);
+    sender.wait!.complete();
+    await Future.wait([update, mute]);
+    expect(sender.track!.enabled, isFalse);
+    expect(local.publication!.track.muted, isTrue);
+  });
+
+  test(
+    'mismatched processing flags and failed replacements keep working source',
+    () async {
+      await mic.apply(true, before);
+      final sender = local.transceiver.sender;
+      rejectSettings = true;
+      await expectLater(mic.apply(true, after), throwsStateError);
+      rejectSettings = false;
+      sender.fail = true;
+      await expectLater(mic.apply(true, after), throwsStateError);
+      expect(stopped, containsAll(['mic-2', 'mic-3']));
+      expect(sender.track!.id, 'mic-1');
+      expect(sender.track!.enabled, isTrue);
+      expect(local.publication!.track.currentOptions, same(before));
+      sender.fail = false;
+      await mic.apply(true, after);
+      expect(sender.track!.id, 'mic-4');
+    },
+  );
+
+  test(
+    'mobile uses native live processing without reopening the microphone',
+    () async {
+      mic = LiveKitMicrophone(local, windows: false);
+      final calls = <MethodCall>[];
+      messenger.setMockMethodCallHandler(liveKitChannel, (call) async {
+        calls.add(call);
+        return {'code': 'applied'};
+      });
+      await mic.apply(true, before);
+      await mic.apply(true, after);
+      expect(calls.single.method, 'setAudioProcessingOptions');
+      expect(calls.single.arguments['trackId'], 'mic-1');
+      expect(calls.single.arguments['echoCancellation'], false);
+      expect(captures, hasLength(1));
+    },
+  );
+}

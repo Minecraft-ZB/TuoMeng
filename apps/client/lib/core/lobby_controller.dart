@@ -11,8 +11,8 @@ import 'package:url_launcher/url_launcher.dart';
 import 'models.dart';
 import 'room_controller.dart';
 
-/// Missing means a public build. An invalid file must never silently send a
-/// player to a historical service, so keep the installation locked on error.
+/// 兼容旧版 Windows 安装包的服务文件。发行版优先使用编译时的地址。
+/// 文件损坏时不能静默切换至历史服务。
 String? _portableService(String executable) {
   final file = File(p.join(p.dirname(executable), 'tuomeng-endpoint.txt'));
   try {
@@ -30,7 +30,7 @@ String? _portableService(String executable) {
 }
 
 /// The login endpoint belongs to an installation, not to a voice space.
-/// Public builds may be bootstrapped with a host's invitation instead.
+/// A self-hosted build without an endpoint must wait for an invitation.
 String resolveService(
   String stored, {
   required String platform,
@@ -39,8 +39,9 @@ String resolveService(
   if (packaged.trim().isNotEmpty) {
     return InviteLinkParser.normalizeServerUrl(packaged) ?? '';
   }
-  return InviteLinkParser.normalizeServerUrl(stored) ??
-      (platform == 'windows' ? 'http://127.0.0.1:8780' : '');
+  // A friend's computer is not a voice server. Only use an explicitly
+  // configured address, including for local development on Windows.
+  return InviteLinkParser.normalizeServerUrl(stored) ?? '';
 }
 
 class Space {
@@ -140,7 +141,9 @@ class LobbyController extends ChangeNotifier {
     } on ApiException catch (e) {
       if (e.statusCode == 401 && _token != null) await _forget();
       error = e.code == ApiErrorCode.networkError
-          ? '暂时连不上托梦，请检查网络后重试。'
+          ? (!ready && !fixedService
+                ? '上次选择的服务连接失败。请重试，或导入好友的完整邀请链接。'
+                : '暂时连不上托梦，请检查网络后重试。')
           : e.displayMessage;
     } catch (_) {
       error = '连接没有完成，请重试或确认服务已更新。';
@@ -165,8 +168,14 @@ class LobbyController extends ChangeNotifier {
     await _loadLogin();
   });
 
+  // A newly selected service is only persisted after a successful handshake.
+  // Keep the target and invitation when retrying a temporary network failure.
+  Future<void> retryConnection() =>
+      fixedService || endpoint.isEmpty ? start() : _run(_loadLogin);
+
   Future<void> _loadLogin() async {
     ready = false;
+    warning = null;
     inviteBaseUrl = null;
     providers = {};
     local = false;

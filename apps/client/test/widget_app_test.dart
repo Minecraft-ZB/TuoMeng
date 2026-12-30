@@ -152,6 +152,47 @@ class _WidgetDesktopBridge extends FallbackPlatformBridge {
 }
 
 void main() {
+  test('fresh Windows install never probes loopback; retry keeps the invited service', () async {
+    final bridge = _WidgetDesktopBridge();
+    final requests = <Uri>[];
+    final client = MockClient((request) async {
+      requests.add(request.url);
+      if (requests.length == 1) throw const SocketException('offline');
+      return http.Response(
+        '{"service":"tuomeng-server","local":true,"beta":true,"providers":[]}',
+        200,
+      );
+    });
+    final room = VoiceRoomController(
+      platformBridge: bridge,
+      profileStore: InMemoryProfileStore(),
+      apiClient: TuoMengApiClient(httpClient: client),
+      liveKitAdapter: _WidgetFakeLiveKit(),
+    );
+    final lobby = LobbyController(room, vault: _Vault(), packaged: '');
+    addTearDown(() async {
+      lobby.dispose();
+      room.dispose();
+      client.close();
+      await bridge.dispose();
+    });
+    await room.initialize();
+    await lobby.start();
+    expect(lobby.endpoint, isEmpty);
+    expect(lobby.error, isNull);
+    expect(requests, isEmpty);
+    const base = 'https://voice.example.com/service';
+    await lobby.selectService(base, code: 'TS-TEST-0001');
+    expect(lobby.ready, isFalse);
+    expect(lobby.error, contains('重试'));
+    expect(room.settings.serverUrl, isEmpty);
+    await lobby.retryConnection();
+    expect(requests, [Uri.parse('$base/api/v1/auth/options'), requests.first]);
+    expect(lobby.ready && lobby.beta, isTrue);
+    expect(lobby.pendingCode, 'TS-TEST-0001');
+    expect(room.settings.serverUrl, base);
+  });
+
   test(
     'Windows uses the bundled HTTPS file ahead of saved preferences',
     () async {
@@ -395,7 +436,11 @@ void main() {
     expect(shared.inviteCode, owned.invite);
     expect(shared.serverUrl, base);
     expect(lobby.acceptsHost(shared.serverUrl), isTrue);
-    expect(lobby.endpoint, 'http://127.0.0.1:8780');
+    expect(lobby.endpoint, isEmpty);
+    expect(
+      resolveService('http://127.0.0.1:8780', platform: 'windows', packaged: ''),
+      'http://127.0.0.1:8780',
+    );
   });
 
   const providers = {
@@ -528,7 +573,7 @@ void main() {
       final store = InMemoryProfileStore(
         const UserProfileSettings(
           clientId: 'widget-client-1',
-          serverUrl: '',
+          serverUrl: 'http://127.0.0.1:8780',
           nickname: '',
         ),
       );

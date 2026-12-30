@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart' as lk;
 
+import 'livekit_microphone.dart';
 import 'models.dart';
 
 /// LiveKit 远端成员快照（来自 SFU 实时状态）。
@@ -107,6 +108,7 @@ class RealLiveKitAdapter implements LiveKitAdapter {
       StreamController<LiveKitDisconnectInfo>.broadcast();
 
   lk.Room? _room;
+  LiveKitMicrophone? _microphone;
   lk.EventsListener<lk.RoomEvent>? _roomListener;
   final Map<String, lk.EventsListener<lk.TrackEvent>> _trackListeners =
       <String, lk.EventsListener<lk.TrackEvent>>{};
@@ -427,20 +429,20 @@ class RealLiveKitAdapter implements LiveKitAdapter {
     String? inputDeviceId,
     bool forceRestartTrack = false,
   }) async {
-    final local = _room?.localParticipant;
-    if (local == null) {
-      return;
+    final room = _room;
+    final local = room?.localParticipant;
+    if (room == null || local == null) return;
+    if (!identical(_microphone?.participant, local)) {
+      _microphone?.close();
+      _microphone = LiveKitMicrophone(local);
     }
-    final captureOptions = _buildCaptureOptions(audioProcessing, inputDeviceId);
-    if (forceRestartTrack && enabled) {
-      await local.setMicrophoneEnabled(false);
-    }
-    await local.setMicrophoneEnabled(
+    await _microphone!.apply(
       enabled,
-      audioCaptureOptions: enabled ? captureOptions : null,
+      _buildCaptureOptions(audioProcessing, inputDeviceId),
+      forceRestart: forceRestartTrack,
     );
-    if (enabled && _room != null) {
-      _attachLocalAudioTrackStatsListener(_room!);
+    if (enabled && identical(_room, room)) {
+      _attachLocalAudioTrackStatsListener(room);
     }
   }
 
@@ -478,6 +480,8 @@ class RealLiveKitAdapter implements LiveKitAdapter {
   @override
   Future<void> disconnect() async {
     _intentionalDisconnect = true;
+    _microphone?.close();
+    _microphone = null;
     for (final listener in _trackListeners.values) {
       await listener.dispose();
     }

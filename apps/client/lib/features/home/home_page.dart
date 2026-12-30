@@ -138,6 +138,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       if (ok && mounted) {
         await lobby.selectService(host, code: invite.inviteCode);
       }
+    } else if (!lobby.ready && host != null) {
+      lobby.pendingCode = invite.inviteCode;
+      await lobby.retryConnection();
     } else {
       setState(() => lobby.pendingCode = invite.inviteCode);
     }
@@ -559,10 +562,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (busy || !room.initialized)
           const Text('正在连接托梦…', style: TextStyle(color: starlight))
         else if (lobby.endpoint.isEmpty && !lobby.fixedService)
-          const Text('首次使用，请导入好友分享的完整邀请链接。', style: TextStyle(color: starlight))
+          const Text('还没有连接服务。请粘贴好友发来的完整邀请链接，或安装官方最新版。', style: TextStyle(color: starlight))
         else
           OutlinedButton.icon(
-            onPressed: lobby.start,
+            onPressed: lobby.retryConnection,
             icon: const Icon(Icons.refresh),
             label: const Text('重新连接'),
           ),

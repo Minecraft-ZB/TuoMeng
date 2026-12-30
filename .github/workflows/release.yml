@@ -35,6 +35,9 @@ on:
 permissions:
   contents: read
 
+env:
+  TUOMENG_DEFAULT_SERVER: ${{ vars.TUOMENG_DEFAULT_SERVER }}
+
 jobs:
   prepare-release:
     name: Pre-Release Gate & Metadata
@@ -56,6 +59,7 @@ jobs:
 
       - name: Mandatory Shift Left hygiene & update verification gate
         run: |
+          node packaging/updates/verify-service.mjs config
           node scripts/hygiene-check.mjs --all
           node --test packaging/updates/*.test.mjs
 
@@ -158,6 +162,7 @@ jobs:
           flutter pub get
           $argsList = @(
             "build", "windows", "--release",
+            "--dart-define=TUOMENG_DEFAULT_SERVER=$env:TUOMENG_DEFAULT_SERVER",
             "--build-name=$env:APP_VERSION",
             "--build-number=$env:BUILD_NUMBER",
             "--dart-define=TUOMENG_UPDATE_CHANNEL=$env:UPDATE_CHANNEL"
@@ -167,6 +172,9 @@ jobs:
           }
           & flutter @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the service inside the Windows program
+        run: node packaging/updates/verify-service.mjs windows
 
       - name: Ensure Inno Setup (iscc) is installed
         shell: pwsh
@@ -273,11 +281,15 @@ jobs:
             "--build-name=${APP_VERSION}"
             "--build-number=${BUILD_NUMBER}"
             "--dart-define=TUOMENG_UPDATE_CHANNEL=${UPDATE_CHANNEL}"
+            "--dart-define=TUOMENG_DEFAULT_SERVER=${TUOMENG_DEFAULT_SERVER}"
           )
           if [ -n "$UPDATE_PUBKEY" ]; then
             EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${UPDATE_PUBKEY}")
           fi
           flutter build apk --release "${EXTRA_DEFINES[@]}"
+
+      - name: Verify the service inside every APK architecture
+        run: node packaging/updates/verify-service.mjs android
 
       - name: Stage APK, SHA256SUMS & hygiene check
         shell: bash
@@ -343,6 +355,7 @@ jobs:
             "--build-name=${APP_VERSION}"
             "--build-number=${BUILD_NUMBER}"
             "--dart-define=TUOMENG_UPDATE_CHANNEL=${UPDATE_CHANNEL}"
+            "--dart-define=TUOMENG_DEFAULT_SERVER=${TUOMENG_DEFAULT_SERVER}"
           )
           if [ -n "$UPDATE_PUBKEY" ]; then
             EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${UPDATE_PUBKEY}")

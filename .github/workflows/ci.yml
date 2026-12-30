@@ -11,6 +11,10 @@ on:
 permissions:
   contents: read
 
+env:
+  TUOMENG_DEFAULT_SERVER: ${{ vars.TUOMENG_DEFAULT_SERVER }}
+  TUOMENG_ALLOW_EMPTY_SERVER: ${{ github.event_name == 'pull_request' || github.repository != 'Minecraft-ZB/TuoMeng' }}
+
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -51,6 +55,9 @@ jobs:
 
       - name: Run Shift Left open-source hygiene check
         run: node scripts/hygiene-check.mjs --all
+
+      - name: Check the bundled HTTPS service before building
+        run: node packaging/updates/verify-service.mjs config
 
       - name: Run hygiene & two-version update regression tests
         run: node --test packaging/updates/*.test.mjs
@@ -127,6 +134,7 @@ jobs:
           flutter pub get
           $argsList = @(
             "build", "windows", "--release",
+            "--dart-define=TUOMENG_DEFAULT_SERVER=$env:TUOMENG_DEFAULT_SERVER",
             "--dart-define=TUOMENG_UPDATE_CHANNEL=test"
           )
           if (-not [string]::IsNullOrWhiteSpace($env:TUOMENG_TEST_UPDATE_PUBKEY)) {
@@ -135,6 +143,9 @@ jobs:
           }
           & flutter @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Verify the service inside the Windows program
+        run: node packaging/updates/verify-service.mjs windows
 
       - name: Ensure Inno Setup (iscc) is available
         shell: pwsh
@@ -234,11 +245,15 @@ jobs:
         run: |
           flutter pub get
           EXTRA_DEFINES=("--dart-define=TUOMENG_UPDATE_CHANNEL=test")
+          EXTRA_DEFINES+=("--dart-define=TUOMENG_DEFAULT_SERVER=${TUOMENG_DEFAULT_SERVER}")
           TUOMENG_TEST_UPDATE_PUBKEY=$(printf '%s' "$TUOMENG_TEST_UPDATE_PUBKEY" | tr -d '\r\n \t')
           if [ -n "$TUOMENG_TEST_UPDATE_PUBKEY" ]; then
             EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${TUOMENG_TEST_UPDATE_PUBKEY}")
           fi
           flutter build apk --release "${EXTRA_DEFINES[@]}"
+
+      - name: Verify the service inside every APK architecture
+        run: node packaging/updates/verify-service.mjs android
 
       - name: Stage APK, compute SHA-256 & scan artifact hygiene
         shell: bash
@@ -297,6 +312,7 @@ jobs:
         run: |
           flutter pub get
           EXTRA_DEFINES=("--dart-define=TUOMENG_UPDATE_CHANNEL=test")
+          EXTRA_DEFINES+=("--dart-define=TUOMENG_DEFAULT_SERVER=${TUOMENG_DEFAULT_SERVER}")
           TUOMENG_TEST_UPDATE_PUBKEY=$(printf '%s' "$TUOMENG_TEST_UPDATE_PUBKEY" | tr -d '\r\n \t')
           if [ -n "$TUOMENG_TEST_UPDATE_PUBKEY" ]; then
             EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${TUOMENG_TEST_UPDATE_PUBKEY}")

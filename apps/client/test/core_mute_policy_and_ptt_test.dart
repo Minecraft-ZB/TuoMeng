@@ -66,6 +66,8 @@ class _FakeLiveKitAdapter implements LiveKitAdapter {
       StreamController<LiveKitDisconnectInfo>.broadcast();
 
   final List<bool> micEnabledHistory = <bool>[];
+  AudioProcessingSettings? appliedAudio;
+  bool failMicrophone = false;
   bool lastDeafened = false;
   Map<String, double> lastVolumes = <String, double>{};
 
@@ -112,6 +114,8 @@ class _FakeLiveKitAdapter implements LiveKitAdapter {
     bool forceRestartTrack = false,
   }) async {
     micEnabledHistory.add(enabled);
+    if (failMicrophone) throw StateError('test microphone unavailable');
+    if (enabled) appliedAudio = audioProcessing;
   }
 
   @override
@@ -290,6 +294,38 @@ void main() {
       expect(ok, isTrue);
       return (controller: controller, bridge: bridge, liveKit: liveKit);
     }
+
+    test('audio settings apply now or on next unmute; a failed switch can retry', () async {
+      final env = await createJoinedController();
+      addTearDown(() async {
+        env.controller.dispose();
+        await env.bridge.dispose();
+      });
+      final controller = env.controller;
+      final mic = env.liveKit;
+      final next = controller.settings.audioProcessing.copyWith(echoCancellation: false);
+      mic.micEnabledHistory.clear();
+      await controller.updateAudioProcessing(next);
+      expect(mic.appliedAudio, same(next));
+      expect(mic.micEnabledHistory, [true]);
+      await controller.setManualMuted(true);
+      mic.micEnabledHistory.clear();
+      final muted = next.copyWith(echoCancellation: true, noiseSuppression: false);
+      await controller.updateAudioProcessing(muted);
+      await controller.retryMicrophoneSettings();
+      expect(mic.micEnabledHistory, isEmpty);
+      await controller.setManualMuted(false);
+      expect(mic.appliedAudio, same(muted));
+      mic.failMicrophone = true;
+      final latest = muted.copyWith(autoGainControl: false);
+      await controller.updateAudioProcessing(latest);
+      expect(controller.microphoneError, contains('重试'));
+      expect(mic.appliedAudio, same(muted));
+      mic.failMicrophone = false;
+      await controller.retryMicrophoneSettings();
+      expect(controller.microphoneError, isNull);
+      expect(mic.appliedAudio, same(latest));
+    });
 
     test('manual mute stays muted across LiveKit reconnect, phone call, route switch and device switch', () async {
       final env = await createJoinedController();

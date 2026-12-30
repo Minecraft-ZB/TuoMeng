@@ -203,10 +203,35 @@ class SettingsPage extends StatelessWidget {
                           title: '声音处理',
                           child: Column(
                             children: <Widget>[
+                              if (controller.microphoneError != null)
+                                ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  title: Text(
+                                    controller.microphoneError!,
+                                    style: TextStyle(
+                                      color: Theme.of(context).colorScheme.error,
+                                      fontSize: 13,
+                                    ),
+                                  ),
+                                  trailing: controller.isMicActivelyPublishing
+                                      ? TextButton(
+                                          onPressed: controller.retryMicrophoneSettings,
+                                          child: const Text('重试'),
+                                        )
+                                      : null,
+                                )
+                              else if (controller.isInRoom && !controller.isMicActivelyPublishing)
+                                const ListTile(
+                                  contentPadding: EdgeInsets.zero,
+                                  title: Text(
+                                    '当前没有开麦，改动会在下次开麦时生效。',
+                                    style: TextStyle(color: starlight, fontSize: 13),
+                                  ),
+                                ),
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 title: const Text('回声消除'),
-                                subtitle: const Text('消除音箱或耳机漏音引起的回声'),
+                                subtitle: const Text('减少队友听到的回声。外放时请让音箱远离麦克风。'),
                                 value: ap.echoCancellation,
                                 onChanged: (v) =>
                                     controller.updateAudioProcessing(

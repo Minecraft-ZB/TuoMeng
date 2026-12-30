@@ -48,6 +48,8 @@ class VoiceRoomController extends ChangeNotifier {
   bool _busy = false;
   String? _statusMessage;
   String? _errorMessage;
+  String? _microphoneError;
+  int _micRevision = 0;
 
   ServerHealth? _lastHealth;
   MicPermissionState _micPermission = MicPermissionState.denied;
@@ -86,7 +88,8 @@ class VoiceRoomController extends ChangeNotifier {
   bool get initialized => _initialized;
   bool get isBusy => _busy;
   String? get statusMessage => _statusMessage;
-  String? get errorMessage => _errorMessage;
+  String? get errorMessage => _errorMessage ?? _microphoneError;
+  String? get microphoneError => _microphoneError;
   ServerHealth? get lastHealth => _lastHealth;
   MicPermissionState get micPermission => _micPermission;
   List<PlatformAudioDevice> get audioDevices => _audioDevices;
@@ -623,6 +626,8 @@ class VoiceRoomController extends ChangeNotifier {
     _channelSounds.suspend();
     _cancelTimers();
     _session = null;
+    ++_micRevision;
+    _microphoneError = null;
     _spaceCall = false;
     _spaceInviteCode = null;
     _serverSnapshot = null;
@@ -730,16 +735,25 @@ class VoiceRoomController extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// 独立开关 AEC / NS / AGC（若当前处于正常开麦状态则平滑重启采集轨道，若已静音绝不开麦）。
+  /// 静音时只保存选择，下一次开麦由适配器应用，不能为了改设置而开麦。
   Future<void> updateAudioProcessing(AudioProcessingSettings next) async {
     _settings = _settings.copyWith(audioProcessing: next);
+    _safeNotify();
     await _profileStore.save(_settings);
-    if (isInRoom) {
-      await _applyMicPolicyToLiveKit(
-        forceRestartTrack: _policy.shouldPublishMicrophone,
-      );
+    if (!_disposed &&
+        isInRoom &&
+        _policy.shouldPublishMicrophone &&
+        identical(_settings.audioProcessing, next)) {
+      await _applyMicPolicyToLiveKit();
     }
     _safeNotify();
+  }
+
+  Future<void> retryMicrophoneSettings() async {
+    if (!_disposed && isInRoom && _policy.shouldPublishMicrophone) {
+      await _applyMicPolicyToLiveKit(forceRestartTrack: true);
+      _safeNotify();
+    }
   }
 
   /// 调节单个远端成员音量（0.0 ~ 1.0，即 0% ~ 100%）。
@@ -1330,15 +1344,22 @@ class VoiceRoomController extends ChangeNotifier {
     if (!isInRoom) {
       return;
     }
+    final revision = ++_micRevision;
+    final enabled = _policy.shouldPublishMicrophone;
     try {
       await _liveKit.setMicrophoneEnabled(
-        _policy.shouldPublishMicrophone,
+        enabled,
         audioProcessing: _settings.audioProcessing,
         inputDeviceId: _settings.selectedInputDeviceId,
         forceRestartTrack: forceRestartTrack,
       );
+      if (revision == _micRevision) _microphoneError = null;
     } catch (_) {
-      // 避免音轨瞬时状态错误抛出未捕获异常。
+      if (_disposed || revision != _micRevision || !isInRoom) return;
+      _microphoneError = enabled
+          ? '麦克风设置未能应用，请检查输入设备后重试。'
+          : '未能确认麦克风已静音，请先离开语音。';
+      _safeNotify();
     }
   }
 
