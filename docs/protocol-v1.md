@@ -233,7 +233,7 @@
 
 ### 5.4 持久服务器与临时语音
 
-以下操作均需账号令牌。服务器对象包含 `id`、`name`、`role`、`memberCount`。角色为房主 `owner`、管理员 `admin` 或普通成员 `member`。只有房主会收到 `inviteCode`。`memberCount` 包含当前未通话的成员，排除被拉黑的账号。
+以下操作均需账号令牌。服务器对象包含 `id`、`name`、`role`、`memberCount`。角色为房主 `owner`、管理员 `admin` 或普通成员 `member`。只有房主会收到兼容字段 `inviteCode`。有邀请权限的成员收到 `joinId`，即可复制分享的 TS 码。`memberCount` 包含当前未通话的成员，排除被拉黑的账号。
 
 | 接口 | 输入和结果 |
 | :--- | :--- |
@@ -246,7 +246,7 @@
 
 房主始终为小队创建者，离开语音不转移身份。语音请求体可指定 `channelId`，省略时进入 `default` 大厅。一个账号在同一小队仅保留一个当前语音频道。语音续期和离开语音使用 `sessionToken`，连接 LiveKit 使用 `livekitToken`。这两种短期凭据和账号令牌不可互换。服务器内的语音不支持通过临时房间接口生成 `TM-` 邀请码。
 
-从 0.2.7 起，下表路径相对于 `/api/v1/spaces/:id`。每次访问都校验小队成员资格。后加入的成员可查看此前的历史。离开或拉黑后无法再读取消息和文件，本地已经保存的副本不会被追回。
+从 0.2.7 起，下表路径相对于 `/api/v1/spaces/:id`。每次访问都校验小队成员资格。后加入的成员通过对应频道的权限和密码校验后可查看此前的历史。离开或拉黑后无法再读取消息和文件，本地已经保存的副本不会被追回。
 
 | 接口 | 输入和结果 |
 | --- | --- |
@@ -257,6 +257,19 @@
 | `POST /channels/:channelId/messages` | 提交 `text`，1 到 2000 字。文字禁言同时禁止发消息和上传附件。 |
 | `POST /channels/:channelId/files` | 文件名经百分号编码写入 `X-File-Name`，请求体为原始字节。单文件非空，最多 10 MiB。成功返回含附件的消息。 |
 | `GET /channels/:channelId/files/:fileId` | 登录后按频道权限获取原文件。没有公开下载地址。 |
+
+0.3.0 增加以下约定。已有服务器保留原邀请范围、频道和历史，另建一个独立文字频道。按账号去重的累计成员数只从已有成员、权限和聊天记录补录。已离开的名单仅对管理层返回。
+
+| 请求或对象 | 约定 |
+| --- | --- |
+| 创建或加入服务器 | 可带 `password`。加入密码与部署端配置的创建口令无关。已在服务器的成员无须再次提供加入密码。 |
+| 服务器和详情 | `locked`、`inviteRole`、`totalMembers`。详情含自定义身份 `roles`、`members[].roles` 和已退出名单 `formerMembers`。 |
+| `POST /settings` | 仅房主。可选 `inviteRole`、`roles` 和 `password`。收紧邀请范围会更换 TS 码。密码省略表示不改，空字符串表示移除，频道同理。 |
+| `POST /channels` | 创建时指定 `kind` 为 `text` 或 `voice`，默认语音。创建和 `settings` 操作支持 `password`、`access`、`roles`、`writeAccess` 和 `writeRoles`。访问和发言权限可选 member、admin、owner、roles。roles 按名单任一匹配。用 `action: unlock`、`channelId` 和 `password` 解锁。 |
+| 频道状态 | `locked` 表示设有密码，`unlocked` 表示通过密码条件。`allowed`、`canWrite` 分别为身份访问、发言资格，实际使用还受禁言、拉黑等限制。文字频道不能进语音。 |
+| `POST /members` | 房主用 `action: roles`、`userId`、`roles` 变更成员身份。 |
+| `POST /voice` | 同服最新获准的语音请求接替前一端。旧通话访问状态、续期或离开时收到 HTTP 409 和 `VOICE_REPLACED`，停止旧通话并保留账号。处理服务器安排的调动时附加 `moved: true` 与 `expectedParticipantId`，旧通话先断开本地媒体，服务端核对原通话及待转入的频道后执行转移。 |
+| `POST /delete` | 仅房主在无人通话时提交完全匹配服务器名称的 `confirmName`，删除此服务器及其所有从属数据。 |
 
 常驻小队的历史和附件与账号共用 SQLite 数据库。部署前用 SQLite 备份接口制作副本并试迁移，运行期间需监控磁盘和备份容量。语音不录音，旧临时聊天无法补录。
 
@@ -274,7 +287,7 @@
 | `QQ_APP_ID`、`QQ_APP_SECRET` | 使用获批的 QQ 互联网站应用，回调为 `<PUBLIC_BASE_URL>/api/v1/auth/callback/qq`。 |
 | `WECHAT_APP_ID`、`WECHAT_APP_SECRET` | 使用获批的微信开放平台网站应用，回调为 `<PUBLIC_BASE_URL>/api/v1/auth/callback/wechat`。 |
 | `TUOMENG_IDENTITY_DB` | SQLite 数据库文件。直接启动时默认位于工作目录下的 `data/identity.sqlite`。Docker 开发版和部署版分别使用 `local-accounts` 与 `accounts` 数据卷，升级时保留并备份对应卷。 |
-| `ROOM_CREATE_SECRET` | 可选。启用后，创建服务器和临时房间都需提供创建口令。加入已有服务器只需有效的服务器邀请码和登录状态。 |
+| `ROOM_CREATE_SECRET` | 可选。启用后，创建服务器和临时房间都需提供创建口令。加入已有服务器需要有效邀请码、账号登录状态，以及该服务器配置的加入密码（若有）。 |
 
 每个平台的两个配置项都留空即可关闭该平台，只填一项会阻止启动。配置由服务端注入，客户端不接触平台密钥。数据库保存账号、昵称、平台身份摘要、登录令牌摘要及有效期、服务器、邀请码和成员关系。数据库和备份需要限制访问。服务与反向代理日志须排除授权回调参数、令牌、邀请信息和第三方请求地址。
 
