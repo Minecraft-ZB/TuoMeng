@@ -13,7 +13,11 @@ import 'package:livekit_client/src/core/engine.dart';
 
 import 'direct_network.dart';
 
-Future<lk.Room> createVoiceRoom(String url, lk.RoomOptions options) async {
+Future<lk.Room> createVoiceRoom(
+  String url,
+  String token,
+  lk.RoomOptions options,
+) async {
   final route = await directNetwork.forVoice(url);
   if (route == null) return lk.Room(roomOptions: options);
   // ignore: invalid_use_of_internal_member
@@ -39,6 +43,7 @@ Future<lk.Room> createVoiceRoom(String url, lk.RoomOptions options) async {
         response['peerConnectionId'] as String,
         config,
         route,
+        () => connectVoiceStream(directNetwork.endpoint!, route, token),
       );
     },
   );
@@ -66,18 +71,25 @@ bool isGatewayCandidate(String candidate, VoiceRoute route) {
 /// server endpoint. No packet inspection, persistent state or shared listener.
 /// The original WebRTC stack authenticates ICE and encrypts/decrypts media.
 class VoiceDatagramPath {
-  VoiceDatagramPath._(this._socket, this.route) {
+  VoiceDatagramPath._(this._socket, this.route, this._connect) {
     _socket.writeEventsEnabled = false;
     _socket.listen(_handle, onError: (Object _) => close());
   }
   final VoiceRoute route;
   final RawDatagramSocket _socket;
+  final Future<WebSocket> Function()? _connect;
+  Timer? _compatibility;
+  WebSocket? _stream;
+  bool _udpConfirmed = false;
   int? _peerPort;
   bool _closed = false;
   int get port => _socket.port;
   bool get closed => _closed;
 
-  static Future<VoiceDatagramPath> open(VoiceRoute route) async {
+  static Future<VoiceDatagramPath> open(
+    VoiceRoute route, {
+    Future<WebSocket> Function()? connect,
+  }) async {
     final socket = await RawDatagramSocket.bind(
       route.local,
       0,
@@ -98,7 +110,39 @@ class VoiceDatagramPath {
         // Source binding still applies on systems without this option.
       }
     }
-    return VoiceDatagramPath._(socket, route);
+    return VoiceDatagramPath._(socket, route, connect);
+  }
+
+  // A physical interface can reach HTTPS while real-time UDP is unavailable.
+  // Only try the service's secure compatibility stream after UDP is silent.
+  Future<void> _tryStream() async {
+    if (_closed || _udpConfirmed || _connect == null) return;
+    try {
+      final stream = await _connect();
+      if (_closed || _udpConfirmed) {
+        unawaited(stream.close());
+        return;
+      }
+      _stream = stream;
+      stream.listen(
+        (data) {
+          if (!_closed &&
+              data is List<int> &&
+              data.isNotEmpty &&
+              data.length <= 8192) {
+            try {
+              _socket.send(data, route.local, _peerPort!);
+            } on SocketException {
+              close();
+            }
+          }
+        },
+        onError: (Object _) => close(),
+        onDone: close,
+      );
+    } catch (_) {
+      // Native WebRTC still has the service's original candidates.
+    }
   }
 
   void _handle(RawSocketEvent event) {
@@ -110,11 +154,23 @@ class VoiceDatagramPath {
         if (data.address == route.local && data.port != port) {
           _peerPort ??= data.port;
           if (data.port == _peerPort) {
-            _socket.send(data.data, route.gateway, _voicePort);
+            final stream = _stream;
+            if (stream != null) {
+              if (stream.readyState == WebSocket.open) stream.add(data.data);
+            } else {
+              _compatibility ??= Timer(
+                const Duration(milliseconds: 145),
+                _tryStream,
+              );
+              _socket.send(data.data, route.gateway, _voicePort);
+            }
           }
         } else if (data.address == route.gateway &&
             data.port == _voicePort &&
-            _peerPort != null) {
+            _peerPort != null &&
+            _stream == null) {
+          _udpConfirmed = true;
+          _compatibility?.cancel();
           _socket.send(data.data, route.local, _peerPort!);
         }
       }
@@ -136,13 +192,16 @@ class VoiceDatagramPath {
   void close() {
     if (_closed) return;
     _closed = true;
+    _compatibility?.cancel();
+    unawaited(_stream?.close());
     _socket.close();
   }
 }
 
 class _PhysicalPeer extends RTCPeerConnectionNative {
-  _PhysicalPeer(super.id, super.configuration, this.route);
+  _PhysicalPeer(super.id, super.configuration, this.route, this.connectStream);
   final VoiceRoute route;
+  final Future<WebSocket> Function() connectStream;
   Future<VoiceDatagramPath?>? _opening;
   VoiceDatagramPath? _path;
   bool _ended = false;
@@ -150,7 +209,7 @@ class _PhysicalPeer extends RTCPeerConnectionNative {
 
   Future<VoiceDatagramPath?> _open() async {
     try {
-      final path = await VoiceDatagramPath.open(route);
+      final path = await VoiceDatagramPath.open(route, connect: connectStream);
       if (_ended) {
         path.close();
         return null;
@@ -179,7 +238,7 @@ class _PhysicalPeer extends RTCPeerConnectionNative {
           if (_ended) return;
           // Keep the SDK's normal route available for handoff / UDP failure.
           late final Timer timer;
-          timer = Timer(const Duration(milliseconds: 750), () async {
+          timer = Timer(const Duration(milliseconds: 1100), () async {
             _fallbacks.remove(timer);
             if (!_ended) {
               try {

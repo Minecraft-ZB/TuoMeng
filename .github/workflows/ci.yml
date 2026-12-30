@@ -72,6 +72,12 @@ jobs:
           c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-playback-suppression.cpp -o "$RUNNER_TEMP/test-playback"
           "$RUNNER_TEMP/test-playback"
 
+      - name: Test the optional authenticated voice path
+        working-directory: packaging/voice
+        run: |
+          npm ci --ignore-scripts
+          node --test *.test.mjs
+
       - name: Run local release drill (isolated staging)
         run: node scripts/release-local-drill.mjs
 

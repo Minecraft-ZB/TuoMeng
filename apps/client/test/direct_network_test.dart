@@ -70,6 +70,64 @@ void main() {
   final local = InternetAddress.loopbackIPv4;
   final gateway = InternetAddress('127.0.0.2');
   final route = (local: local, index: 1, gateway: gateway);
+  test(
+    'silent UDP triggers one secure stream, keeps packet boundaries and closes',
+    () async {
+      final sink = await RawDatagramSocket.bind(gateway, 7882);
+      final peer = await RawDatagramSocket.bind(local, 0);
+      final server = await HttpServer.bind(local, 0);
+      final closed = Completer<void>();
+      final opened = Completer<void>();
+      var starts = 0;
+      server.listen((req) async {
+        final ws = await WebSocketTransformer.upgrade(req);
+        ws.listen(
+          (data) {
+            ws.add(data);
+          },
+          onDone: () {
+            if (!closed.isCompleted) closed.complete();
+          },
+        );
+      });
+      final path = await VoiceDatagramPath.open(
+        route,
+        connect: () async {
+          starts++;
+          final ws = await WebSocket.connect('ws://127.0.0.1:${server.port}');
+          opened.complete();
+          return ws;
+        },
+      );
+      addTearDown(() async {
+        path.close();
+        peer.close();
+        sink.close();
+        await server.close(force: true);
+      });
+      final result = Completer<void>();
+      final packets = <List<int>>[];
+      peer.listen((event) {
+        if (event != RawSocketEvent.read) return;
+        packets.add(peer.receive()!.data);
+        if (packets.length == 2) result.complete();
+      });
+      peer.send([2], local, path.port);
+      await opened.future.timeout(const Duration(seconds: 3));
+      await Future<void>.delayed(Duration.zero);
+      peer.send([1, 2], local, path.port);
+      peer.send([3], local, path.port);
+      await result.future.timeout(const Duration(seconds: 3));
+      expect(packets, [
+        [1, 2],
+        [3],
+      ]);
+      expect(starts, 1);
+      path.close();
+      await closed.future.timeout(const Duration(seconds: 3));
+    },
+    skip: !Platform.isLinux,
+  );
   const candidate =
       'candidate:100 1 udp 2113994751 127.0.0.2 7882 typ host generation 0';
 

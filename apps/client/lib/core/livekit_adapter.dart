@@ -273,6 +273,7 @@ class RealLiveKitAdapter
     final captureOptions = _buildCaptureOptions(audioProcessing, inputDeviceId);
     final room = await createVoiceRoom(
       url,
+      token,
       lk.RoomOptions(
         defaultAudioCaptureOptions: captureOptions,
         defaultAudioPublishOptions: microphonePublishOptions(_quality),

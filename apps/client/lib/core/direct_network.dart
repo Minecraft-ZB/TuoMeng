@@ -16,6 +16,68 @@ typedef VoiceRoute = ({
   InternetAddress gateway,
 });
 
+/// The optional compatibility endpoint speaks only to this service's SFU.
+/// One authenticated stream per peer, with normal hostname verification.
+Future<WebSocket> connectVoiceStream(
+  Uri service,
+  VoiceRoute route,
+  String ticket,
+) async {
+  // This exact existing HTTPS route also accepts WebSocket upgrades.
+  // Ordinary GET/POST requests never carry a voice ticket.
+  final path = '${service.path.replaceFirst(RegExp(r'/+$'), '')}-download';
+  if (service.scheme != 'https' ||
+      service.host.isEmpty ||
+      service.port != 443 ||
+      service.userInfo.isNotEmpty ||
+      ticket.isEmpty) {
+    throw const SocketException('Missing voice endpoint');
+  }
+  final url = Uri(scheme: 'wss', host: service.host, port: 443, path: path);
+  final client = HttpClient()..findProxy = (_) => 'DIRECT';
+  var attempted = false;
+  client.connectionFactory = (uri, proxy, port) async {
+    if (attempted ||
+        proxy != null ||
+        uri.scheme != 'https' ||
+        uri.host != url.host ||
+        uri.port != 443 ||
+        uri.path != path) {
+      throw const SocketException('Unexpected voice endpoint');
+    }
+    attempted = true;
+    final socket = await Socket.connect(
+      route.gateway,
+      443,
+      sourceAddress: route.local,
+      timeout: const Duration(milliseconds: 900),
+    );
+    try {
+      final secure = await SecureSocket.secure(
+        socket,
+        host: url.host,
+      ).timeout(const Duration(milliseconds: 1200));
+      return ConnectionTask.fromSocket<Socket>(
+        Future.value(secure),
+        secure.destroy,
+      );
+    } catch (_) {
+      socket.destroy();
+      rethrow;
+    }
+  };
+  try {
+    return await WebSocket.connect(
+      url.toString(),
+      headers: {HttpHeaders.authorizationHeader: 'Bearer $ticket'},
+      compression: CompressionOptions.compressionOff,
+      customClient: client,
+    ).timeout(const Duration(milliseconds: 2400));
+  } finally {
+    client.close(force: true);
+  }
+}
+
 InternetAddress? publicGateway(String hint) {
   final ip = InternetAddress.tryParse(hint);
   if (ip == null ||
