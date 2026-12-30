@@ -259,6 +259,32 @@ void main() {
     },
   );
 
+  for (final windows in [true, false]) {
+    test(
+      '320 kbps is a real sender cap on ${windows ? "Windows" : "mobile"}',
+      () async {
+        mic = LiveKitMicrophone(local, windows: windows, publisher: () => peer);
+        await mic.setVoiceQuality(VoiceQuality.maximum);
+        await mic.apply(true, before);
+        final track = local.publication!.track;
+        final sender = local.transceiver.sender;
+        expect(track.lastPublishOptions!.encoding!.maxBitrate, 320000);
+        expect(track.lastPublishOptions!.dtx, isTrue);
+        for (final q in [
+          VoiceQuality.enhanced,
+          VoiceQuality.ultra,
+          VoiceQuality.maximum,
+        ]) {
+          await mic.setVoiceQuality(q);
+        }
+        expect(sender.updates, [128000, 192000, 320000]);
+        expect(sender.parameters.encodings!.single.maxBitrate, 320000);
+        expect(track.lastPublishOptions!.encoding!.maxBitrate, 320000);
+        expect(captures, hasLength(1));
+      },
+    );
+  }
+
   test('Windows can restore the old choice after a lost readback', () async {
     await mic.apply(true, before);
     final sender = local.transceiver.sender;

@@ -1,10 +1,31 @@
 #include "../../apps/client/windows/runner/microphone_gain_filter.h"
+#include "../../apps/client/windows/runner/microphone_activity.h"
 
 #include <cassert>
 #include <cmath>
 #include <limits>
 
 int main() {
+  tuomeng::MicrophoneActivity meter;
+  const float speech[] = {1280, -1280, 1280, -1280};
+  const float quiet[] = {0, 0, 0, 0};
+  meter.Measure(4, 4, speech);
+  assert(meter.Take() == -1);
+  meter.Enable(true);
+  meter.Measure(4, 4, nullptr);
+  meter.Measure(5, 4, speech);
+  assert(meter.Take() == -1);
+  meter.Measure(4, 4, quiet);
+  assert(meter.Take() == 0);
+  meter.Measure(4, 4, speech);
+  meter.Measure(4, 4, quiet);
+  assert(meter.Take() == 1280);
+  assert(meter.Take() == -1);
+  meter.Measure(4, 4, speech);
+  meter.Enable(false);
+  meter.Enable(true);
+  assert(meter.Take() == -1);
+
   tuomeng::MicrophoneGainFilter filter;
   float voice[] = {1000.0f, -2000.0f, 0.0f, 1000.0f, 42.0f};
   assert(!filter.Set(-1));

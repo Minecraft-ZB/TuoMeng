@@ -51,14 +51,17 @@ class Space {
       name = data['name'] as String,
       owner = data['role'] == 'owner',
       admin = data['role'] == 'admin',
-      invite = data['inviteCode'] as String?,
+      invite = (data['joinId'] ?? data['inviteCode']) as String?,
+      locked = data['locked'] == true,
+      totalMembers = (data['totalMembers'] ?? data['memberCount']) as int,
       members = data['memberCount'] as int;
   final String id;
   final String name;
   final bool owner;
   final bool admin;
   final String? invite;
-  final int members;
+  final int members, totalMembers;
+  final bool locked;
 }
 
 class LoginVault {
@@ -68,6 +71,35 @@ class LoginVault {
   Future<void> write(String key, String? value) => value == null
       ? _storage.delete(key: key)
       : _storage.write(key: key, value: value);
+}
+
+/// Only successful, acknowledged visits count. Do not key this off the
+/// nickname or the invitation, either of which can change or be reused.
+class FirstVoiceVisit {
+  FirstVoiceVisit(this.vault, String profile, String endpoint, String? actor, String space)
+    : _key = actor == null || actor.isEmpty ? null :
+        'tuomeng.voiceVisit.${sha256.convert(utf8.encode(jsonEncode([profile, endpoint, actor, space])))}';
+
+  final LoginVault vault;
+  final String? _key;
+
+  Future<bool> get needsMute async {
+    try {
+      final key = _key;
+      return key == null || await vault.read(key) != 'seen';
+    } catch (_) {
+      return true;
+    }
+  }
+
+  Future<void> acknowledge() async {
+    try {
+      final key = _key;
+      if (key != null) await vault.write(key, 'seen');
+    } catch (_) {
+      // Keep the next visit safely muted if local storage is unavailable.
+    }
+  }
 }
 
 String _accountSuffix(String id) => id.length > 8 ? id.substring(id.length - 8) : id;
@@ -156,6 +188,16 @@ class LobbyController extends ChangeNotifier {
   String? savedName;
   String? _token;
   SpaceClient? activeSpace;
+  FirstVoiceVisit? _firstVoice;
+  bool get firstVoiceMuted => _firstVoice != null;
+  void acknowledgeFirstVoice() {
+    if (!room.isSpaceCall || room.connectionPhase != RoomConnectionPhase.connected) return;
+    final pending = _firstVoice;
+    room.confirmFirstVoice();
+    _firstVoice = null;
+    if (pending != null) unawaited(pending.acknowledge());
+    _refresh();
+  }
   String activeChannel = 'default';
   SpaceClient access(Space s) => SpaceClient(room.api, endpoint, _token!, s.id, s.name);
   String? _poll;
@@ -669,8 +711,11 @@ class LobbyController extends ChangeNotifier {
     spaces = [space, ...spaces.where((item) => item.id != space.id)];
   }
 
-  Future<void> create(String name, String secret) =>
-      _run(() => _saveSpace('spaces', {'name': name.trim()}, secret));
+  Future<void> create(String name, String secret, {String password = ''}) =>
+      _run(() => _saveSpace('spaces', {
+        'name': name.trim(),
+        if (password.isNotEmpty) 'password': password,
+      }, secret));
 
   Future<void> rotate(Space space) =>
       _run(() => _saveSpace('spaces/${space.id}/rotate', {}));
@@ -685,7 +730,7 @@ class LobbyController extends ChangeNotifier {
     spaces = spaces.where((item) => item.id != space.id).toList();
   });
 
-  Future<void> join(String raw) => _run(() async {
+  Future<void> join(String raw, {String password = ''}) => _run(() async {
     final invite = InviteLinkParser.parse(raw);
     if (beta && invite?.inviteCode.toUpperCase().startsWith('TM-') == true) {
       error = '旧版 TM 邀请码已停用，请好友发一个 TS 开头的新邀请码。';
@@ -703,18 +748,25 @@ class LobbyController extends ChangeNotifier {
         nickname: room.settings.nickname,
       );
     } else {
-      await _saveSpace('spaces/join', {'inviteCode': code});
+      await _saveSpace('spaces/join', {
+        'inviteCode': code,
+        if (password.isNotEmpty) 'password': password,
+      });
     }
     pendingCode = null;
   });
 
-  Future<void> voice(Space space, {String channel='default', bool muted=false, bool deafened=false}) => _run(() async {
+  Future<void> voice(Space space, {String channel='default', bool muted=false, bool deafened=false, String? expectedParticipantId}) => _run(() async {
     final client = access(space);
+    final visit = FirstVoiceVisit(vault, room.bridge.profileId, endpoint, _userId, space.id);
+    final first = !space.owner && await visit.needsMute;
+    if (_disposed || !signedIn || room.isInRoom) return;
+    _firstVoice = first ? visit : null;
     activeSpace = client;
     activeChannel = channel;
     try {
-      await room.enterSpaceVoice(() => client.admit(channel),
-          inviteCode: space.invite, startMuted: muted, startDeafened: deafened);
+      await room.enterSpaceVoice(() => client.admit(channel, expectedParticipantId: expectedParticipantId),
+          inviteCode: space.invite, firstVisit: first, startMuted: muted, startDeafened: deafened);
     } on ApiException {
       rethrow;
     } catch (_) {
@@ -722,6 +774,7 @@ class LobbyController extends ChangeNotifier {
       error = '没能连上语音频道，请再点一次「加入语音」。小队和聊天记录会保留。';
     } finally {
       if (!room.isInRoom && identical(activeSpace, client)) {
+        _firstVoice = null;
         activeSpace = null;
         activeChannel = 'default';
       }
@@ -736,13 +789,25 @@ class LobbyController extends ChangeNotifier {
     _switching = true;
     final muted = room.isManualMuted || moved || room.isHostMuted;
     final deafened = room.isDeafened;
+    final previous = moved ? room.session : null;
+    final server = endpoint;
     try {
       final generation = room.callGeneration;
-      await room.leaveRoom();
-      if (_disposed || !signedIn || room.callGeneration!=generation+1) return;
-      await voice(space,channel:channel,muted:muted,deafened:deafened);
+      // The server must still see the old participant to authorize an
+      // admin move atomically. A stale device may never initiate a fresh join.
+      if (moved && previous == null) return;
+      await room.leaveRoom(keepForMove: moved);
+      if (_disposed || !signedIn || room.voiceReplaced || room.callGeneration!=generation+1) return;
+      await voice(space,channel:channel,muted:muted,deafened:deafened,expectedParticipantId:previous?.participantId);
     } finally {
       _switching=false;
+      if (previous != null && !room.isInRoom) {
+        try {
+          await room.api.leaveRoom(serverUrl:server, roomId:previous.roomId, sessionToken:previous.sessionToken);
+        } catch (_) {
+          // Already retired by a move or another device.
+        }
+      }
     }
   }
 

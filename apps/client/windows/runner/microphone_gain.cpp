@@ -1,6 +1,7 @@
 #include "microphone_gain.h"
 
 #include "microphone_gain_filter.h"
+#include "microphone_activity.h"
 #include "playback_suppression.h"
 
 // Use the same WebRTC instance as LiveKit. Keep third-party header warnings
@@ -27,6 +28,7 @@ class CaptureGain final : public libwebrtc::RTCAudioProcessing::CustomProcessing
   void Process(int, int frames, int capacity, float* buffer) override {
     if (mono_) tuomeng::SuppressPlayback(frames, capacity, buffer);
     filter.Process(frames, capacity, buffer);
+    if (mono_) activity.Measure(frames, capacity, buffer);
   }
   void Reset(int) override {
     tuomeng::ResetPlaybackAnalysis();
@@ -35,6 +37,7 @@ class CaptureGain final : public libwebrtc::RTCAudioProcessing::CustomProcessing
   void Release() override { Initialize(0, 0); }
 
   tuomeng::MicrophoneGainFilter filter;
+  tuomeng::MicrophoneActivity activity;
   bool mono_ = false;
 };
 
@@ -63,7 +66,16 @@ bool SetMicrophoneGain(int percent) {
   return capture.filter.Set(percent);
 }
 
+bool EnableMicrophoneActivity(bool enabled) {
+  if (enabled && !AttachMicrophoneProcessing()) return false;
+  capture.activity.Enable(enabled);
+  return true;
+}
+
+int TakeMicrophoneActivity() { return capture.activity.Take(); }
+
 void ShutdownMicrophoneGain() {
+  capture.activity.Enable(false);
   tuomeng::StopPlaybackSuppression();
   capture.filter.Set(100);
   attached = false;

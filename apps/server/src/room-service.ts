@@ -1,5 +1,5 @@
 import type { ServerConfig } from './config.js';
-import { Errors } from './errors.js';
+import { Errors, isAppError } from './errors.js';
 import type { LiveKitGateway } from './livekit.js';
 import { AnonymousMetricsTracker, type AnonymousMetricsSnapshot } from './metrics.js';
 import {
@@ -191,6 +191,10 @@ export class RoomService {
   private readonly rateLimiter: SlidingWindowRateLimiter;
   private readonly metrics: AnonymousMetricsTracker;
   private readonly rooms = new Map<string, RoomRecord>();
+  // Keep a reason for retired voice identities only until their last possible
+  // renewal. Device logins and space memberships are completely independent.
+  private readonly replaced = new Map<string, number>();
+  private readonly transfers = new Map<string, { completion: Promise<void>; leaveRequested: boolean }>();
   private readonly inviteCodeToRoomId = new Map<string, string>();
   private readonly nowProvider: () => number;
 
@@ -254,6 +258,7 @@ export class RoomService {
       throw Errors.unauthorized('会话凭证与目标房间不匹配');
     }
 
+    if (this.replaced.has(payload.sub)) throw Errors.voiceReplaced();
     const room = this.rooms.get(payload.roomId);
     if (!room) {
       throw Errors.roomNotFound();
@@ -316,9 +321,21 @@ export class RoomService {
     const { spaceId, channelId } = options;
     this.pruneExpiredSpaceVoices();
     const room = this.findSpaceRoom(spaceId, channelId);
-    const result = room
-      ? await this.admitMember(room, nickname, clientId, ctx, options)
-      : await this.openRoom(nickname, clientId, validateRoomName(name), ctx, options);
+    const previous = room && this.findMemberByClientId(room, clientId);
+    const admit = (destination?: RoomRecord) => destination
+      ? this.admitMember(destination, nickname, clientId, ctx, options)
+      : this.openRoom(nickname, clientId, validateRoomName(name), ctx, options);
+    let result: RoomJoinResult;
+    try {
+      result = await admit(room);
+    } catch (error) {
+      // The previous device may have voluntarily left during ensureRoom or
+      // token issuance, even closing a one-person room. Recheck once as a new
+      // admission with today's lock, capacity and kick rules.
+      if (!room || !previous || !isAppError(error) || error.code !== 'ROOM_NOT_FOUND' ||
+          room.kickedClientIds.has(clientId) || room.members.has(previous.participantId)) throw error;
+      result = await admit(this.findSpaceRoom(spaceId, channelId));
+    }
     // Do not drop the current call if the destination is full or locked.
     const active = this.rooms.get(result.roomId)?.members.get(result.participantId);
     if (!active) throw Errors.roomNotFound();
@@ -393,6 +410,7 @@ export class RoomService {
     if (!presence) return;
     const room = this.findSpaceRoom(spaceId, presence.channelId)!;
     const member = room.members.get(presence.participantId)!;
+    if (member.isHostMuted === voiceMuted && member.textMuted === textMuted) return;
     member.isHostMuted = voiceMuted;
     member.textMuted = textMuted;
     try {
@@ -544,7 +562,17 @@ export class RoomService {
     if (this.rooms.get(room.roomId) !== room) throw Errors.roomNotFound();
 
     let member: RoomMember;
-    if (existingMember) {
+    if (existingMember && options) {
+      // Every explicit space admission gets a new voice identity. A delayed
+      // leave or renew from a previous device can never target this one.
+      member = {
+        ...existingMember,
+        participantId: generateParticipantId(),
+        nickname,
+        isHostMuted: options.voiceMuted,
+        textMuted: options.textMuted,
+      };
+    } else if (existingMember) {
       if (!room.members.has(existingMember.participantId)) throw Errors.roomNotFound();
       existingMember.nickname = nickname;
       member = existingMember;
@@ -561,7 +589,7 @@ export class RoomService {
         joinedSeq: room.nextJoinSeq,
       };
       room.nextJoinSeq += 1;
-      room.members.set(participantId, member);
+      if (!options) room.members.set(participantId, member);
     }
 
     const session = signSessionToken(
@@ -581,7 +609,46 @@ export class RoomService {
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
-    if (room.spaceId) member.sessionExp = session.exp;
+    if (options) {
+      if (this.rooms.get(room.roomId) !== room) throw Errors.roomNotFound();
+      if (room.kickedClientIds.has(clientId)) throw Errors.participantKicked();
+      if (existingMember) {
+        if (room.members.get(existingMember.participantId) !== existingMember) throw Errors.roomNotFound();
+        // Only retire the previous account's call after admission, permission
+        // checks and token issuance succeed. Never remove a replacement by ID.
+        // A LiveKit removal can take up to five seconds or fail. An outgoing
+        // client may already be submitting /leave in response to the media
+        // disconnect. Protect the incoming seat immediately, but do not report
+        // a successful takeover to a polling client until removal succeeds.
+        const transfer = {
+          completion: Promise.resolve().then(() =>
+            this.livekit.removeParticipant(room.roomId, existingMember.participantId)),
+          leaveRequested: false,
+        };
+        this.transfers.set(existingMember.participantId, transfer);
+        try {
+          await transfer.completion;
+        } catch {
+          if (transfer.leaveRequested && room.members.get(existingMember.participantId) === existingMember) {
+            void this.detachMember(room, existingMember).catch(() => {});
+          }
+          throw Errors.livekitUnavailable('未能切换语音设备，请稍后再试');
+        } finally {
+          this.transfers.delete(existingMember.participantId);
+        }
+        if (room.members.get(existingMember.participantId) !== existingMember) throw Errors.roomNotFound();
+        this.markReplaced(existingMember);
+        room.members.delete(existingMember.participantId);
+        // A previous join may still be completing the media handshake. Sweep
+        // that old, unrepeatable identity once more after it settles.
+        const retry = setTimeout(() => {
+          void this.livekit.removeParticipant(room.roomId, existingMember.participantId).catch(() => {});
+        }, 3000);
+        retry.unref();
+      }
+      member.sessionExp = session.exp;
+      room.members.set(member.participantId, member);
+    }
     this.metrics.recordUserSeen(clientId);
     this.syncMetrics();
 
@@ -618,9 +685,19 @@ export class RoomService {
       this.config.sessionRenewGraceSeconds,
     );
 
+    // The gateway bounds removal time. Never issue or return credentials while
+    // the outgoing voice identity is in transit. Re-check membership after
+    // every asynchronous boundary, including failed transfers.
+    const recheck = () => this.authenticateRoomMember(bearerToken, room.roomId, this.config.sessionRenewGraceSeconds);
+    const initial = this.transfers.get(member.participantId);
+    if (initial) {
+      await initial.completion.catch(() => {});
+      recheck();
+    }
     await this.livekit.ensureRoom(room.roomId, this.config.maxMembersPerRoom);
-
-    this.authenticateRoomMember(bearerToken, room.roomId, this.config.sessionRenewGraceSeconds);
+    const pending = this.transfers.get(member.participantId);
+    if (pending) await pending.completion.catch(() => {});
+    recheck();
     const { isHostMuted, textMuted } = member;
     const session = signSessionToken(
       { sub: member.participantId, roomId: room.roomId, clientId: member.clientId, role: member.role },
@@ -639,7 +716,9 @@ export class RoomService {
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
-    this.authenticateRoomMember(bearerToken, room.roomId, this.config.sessionRenewGraceSeconds);
+    const current = this.transfers.get(member.participantId);
+    if (current) await current.completion.catch(() => {});
+    recheck();
     if (isHostMuted !== member.isHostMuted || textMuted !== member.textMuted) {
       throw Errors.livekitUnavailable('语音权限刚刚改变，请重新连接');
     }
@@ -684,6 +763,11 @@ export class RoomService {
 
   public async leaveRoom(bearerToken: string, roomId: string): Promise<{ ok: true }> {
     const { room, member } = this.authenticateRoomMember(bearerToken, roomId, 0);
+    const transfer = this.transfers.get(member.participantId);
+    if (transfer) {
+      transfer.leaveRequested = true;
+      throw Errors.voiceReplaced();
+    }
     await this.detachMember(room, member);
     return { ok: true };
   }
@@ -692,8 +776,19 @@ export class RoomService {
     for (const room of this.rooms.values()) {
       if (room.spaceId !== spaceId || room.roomId === exceptRoom) continue;
       const member = this.findMemberByClientId(room, clientId);
-      if (member) void this.detachMember(room, member).catch(() => {});
+      if (member) {
+        if (exceptRoom) this.markReplaced(member);
+        void this.detachMember(room, member).catch(() => {});
+      }
     }
+  }
+
+  private markReplaced(member: RoomMember) {
+    const now = Math.floor(this.nowProvider() / 1000);
+    for (const [id, until] of this.replaced) {
+      if (until < now || this.replaced.size >= 4096) this.replaced.delete(id);
+    }
+    this.replaced.set(member.participantId, (member.sessionExp ?? now) + this.config.sessionRenewGraceSeconds);
   }
 
   public async blockSpaceVoice(spaceId: string, clientId: string): Promise<void> {
@@ -734,7 +829,7 @@ export class RoomService {
         }, 2000);
         retry.unref();
         if (closed) void this.livekit.deleteRoom(room.roomId).catch(() => {});
-        throw Errors.livekitUnavailable('已拉黑此账号，但还没确认语音断开，正在重试');
+        throw Errors.livekitUnavailable('已撤回此账号的频道权限，但还没确认语音断开，正在重试');
       }
       // Best effort for a voluntary disconnect.
     }

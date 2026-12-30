@@ -6,22 +6,39 @@ import 'models.dart';
 
 typedef SpaceJson = Map<String, dynamic>;
 
+List<String> _names(Object? raw) =>
+    raw is List ? List.unmodifiable(raw.whereType<String>()) : const [];
+
 class VoiceChannel {
   VoiceChannel(SpaceJson d)
     : id = d['id'] as String,
       name = d['name'] as String,
       people = (d['voiceCount'] as int?) ?? 0,
-      isDefault = d['isDefault'] == true;
+      isDefault = d['isDefault'] == true,
+      kind = d['kind'] as String? ?? 'voice',
+      locked = d['locked'] == true,
+      unlocked = d['locked'] != true || d['unlocked'] == true,
+      allowed = d['allowed'] != false,
+      canWrite = d['canWrite'] != false,
+      access = d['access'] as String? ?? 'member',
+      writeAccess = d['writeAccess'] as String? ?? 'member',
+      roles = _names(d['roles']),
+      writeRoles = _names(d['writeRoles']);
   final String id, name;
   final int people;
   final bool isDefault;
+  final bool locked, unlocked, allowed, canWrite;
+  final String kind, access, writeAccess;
+  final List<String> roles, writeRoles;
+  bool get isText => kind == 'text';
 }
 
 class SpaceMember {
   SpaceMember(SpaceJson d)
     : id = d['id'] as String,
       name = d['nickname'] as String,
-      role = d['role'] as String,
+      role = d['role'] as String? ?? 'member',
+      roles = _names(d['roles']),
       blocked = d['blocked'] == true,
       voiceMuted = d['voiceMuted'] == true,
       textMuted = d['textMuted'] == true,
@@ -29,6 +46,7 @@ class SpaceMember {
       pending = d['pendingChannelId'] as String?,
       participant = d['participantId'] as String?;
   final String id, name, role;
+  final List<String> roles;
   final bool blocked, voiceMuted, textMuted;
   final String? channel, pending, participant;
   String get badge => switch (role) {
@@ -41,6 +59,20 @@ class SpaceMember {
 class SpaceDetail {
   SpaceDetail(SpaceJson d)
     : role = d['role'] as String,
+      name = d['name'] as String? ?? '',
+      inviteCode = (d['joinId'] ?? d['inviteCode']) as String?,
+      locked = d['locked'] == true,
+      inviteRole = d['inviteRole'] as String? ?? 'owner',
+      totalMembers =
+          (d['totalMembers'] ??
+                  d['memberCount'] ??
+                  (d['members'] as List).length)
+              as int,
+      roles = _names(d['roles']),
+      formerMembers = (d['formerMembers'] as List? ?? const [])
+          .cast<SpaceJson>()
+          .map(SpaceMember.new)
+          .toList(),
       self = d['selfId'] as String,
       channels = (d['channels'] as List)
           .cast<SpaceJson>()
@@ -51,6 +83,12 @@ class SpaceDetail {
           .map(SpaceMember.new)
           .toList();
   final String self, role;
+  final String name, inviteRole;
+  final String? inviteCode;
+  final bool locked;
+  final int totalMembers;
+  final List<String> roles;
+  final List<SpaceMember> formerMembers;
   final List<VoiceChannel> channels;
   final List<SpaceMember> members;
   bool get owner => role == 'owner';
@@ -134,16 +172,44 @@ class SpaceClient {
   Future<SpaceJson> _call(String path, [Map<String, Object?>? body]) =>
       _api.lobby(_server, path, token: _token, body: body);
   Future<SpaceDetail> detail() async => SpaceDetail(await _call(_path));
+  Future<SpaceDetail> settings({
+    String? password,
+    String? inviteRole,
+    List<String>? roles,
+  }) async => SpaceDetail(
+    await _call('$_path/settings', {
+      'password': ?password,
+      'inviteRole': ?inviteRole,
+      'roles': ?roles,
+    }),
+  );
+
+  Future<void> deleteSpace(String confirmName) async {
+    await _call('$_path/delete', {'confirmName': confirmName});
+  }
+
   Future<SpaceDetail> channel(
     String action, {
     String? channelId,
     String? name,
+    String? password,
+    String? kind,
+    String? access,
+    List<String>? roles,
+    String? writeAccess,
+    List<String>? writeRoles,
     bool confirmHistory = false,
   }) async => SpaceDetail(
     await _call('$_path/channels', {
       'action': action,
       'channelId': ?channelId,
       'name': ?name,
+      'password': ?password,
+      'kind': ?kind,
+      'access': ?access,
+      'roles': ?roles,
+      'writeAccess': ?writeAccess,
+      'writeRoles': ?writeRoles,
       if (confirmHistory) 'confirmHistory': true,
     }),
   );
@@ -151,12 +217,14 @@ class SpaceClient {
     String userId,
     String action, {
     bool? enabled,
+    List<String>? roles,
     String? channelId,
   }) async => SpaceDetail(
     await _call('$_path/members', {
       'action': action,
       'userId': userId,
       'enabled': ?enabled,
+      'roles': ?roles,
       'channelId': ?channelId,
     }),
   );
@@ -199,12 +267,18 @@ class SpaceClient {
     return data;
   }
 
-  Future<RoomSessionData> admit(String channel) async =>
-      RoomSessionData.fromJson(
-        await _call('$_path/voice', {
-          if (channel != 'default') 'channelId': channel,
-        }),
-      );
+  Future<RoomSessionData> admit(
+    String channel, {
+    String? expectedParticipantId,
+  }) async => RoomSessionData.fromJson(
+    await _call('$_path/voice', {
+      if (channel != 'default') 'channelId': channel,
+      if (expectedParticipantId != null) ...{
+        'moved': true,
+        'expectedParticipantId': expectedParticipantId,
+      },
+    }),
+  );
 }
 
 String spaceError(Object e) =>

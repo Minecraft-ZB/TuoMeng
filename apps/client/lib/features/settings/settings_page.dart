@@ -710,15 +710,26 @@ class _VoiceQualityPicker extends StatelessWidget {
   const _VoiceQualityPicker(this.controller);
   final VoiceRoomController controller;
 
+  String get _outgoing {
+    if (controller.connectionPhase != RoomConnectionPhase.connected) {
+      return '等待连接';
+    }
+    if (!controller.isMicActivelyPublishing) return '未发送';
+    final rate = controller.networkMetrics.sendKbps;
+    if (rate == null || !rate.isFinite || rate < 0) return '采样中';
+    return '${rate.toStringAsFixed(1)} kbps';
+  }
+
   @override
   Widget build(BuildContext context) => Column(
-    crossAxisAlignment: CrossAxisAlignment.start,
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      Row(
+      Wrap(
+        alignment: WrapAlignment.spaceBetween,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        spacing: 12,
         children: [
-          const Expanded(
-            child: Text('语音音质', style: TextStyle(fontWeight: FontWeight.w600)),
-          ),
+          const Text('语音音质', style: TextStyle(fontWeight: FontWeight.w600)),
           DropdownButtonHideUnderline(
             child: DropdownButton<VoiceQuality>(
               key: const Key('voice_quality'),
@@ -745,8 +756,14 @@ class _VoiceQualityPicker extends StatelessWidget {
           ),
         ],
       ),
+      if (controller.isInRoom)
+        Text(
+          '当前发送 · $_outgoing',
+          key: const Key('voice_current_rate'),
+          style: const TextStyle(color: dreamMint, fontSize: 13, height: 1.6),
+        ),
       const Text(
-        '调整发给队友的音质。实际码率随说话和网络状况变化，静音时不发送语音。',
+        '这里设置的是发送上限。实际码率随声音和网络变化，普通聊天推荐标准或高清，较高档位会增加流量。',
         style: TextStyle(color: starlight, fontSize: 13, height: 1.5),
       ),
       if (controller.voiceQualityError case final error?) _AudioWarning(error),

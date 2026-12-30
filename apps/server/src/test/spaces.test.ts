@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,6 +24,12 @@ const ctx = {
 };
 const config = loadConfig({ TUOMENG_ALLOW_DEV_DEFAULTS: 'true' });
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { resolve, promise };
+}
+
 function setup(db: DatabaseSync, gateway: Partial<LiveKitGateway> = {}, nowProvider?: () => number) {
   new IdentityService(db, []);
   for (const { id, nickname } of [owner, member, guest]) {
@@ -40,6 +47,363 @@ function setup(db: DatabaseSync, gateway: Partial<LiveKitGateway> = {}, nowProvi
   return { rooms, spaces: new SpaceService(db, rooms, config) };
 }
 
+test('live policy changes revoke voice, queued moves, reads and writes across renewals', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const removed: string[] = [];
+  const permissions: [boolean, boolean | undefined][] = [];
+  const { spaces, rooms } = setup(db, {
+    async removeParticipant(_, id) { removed.push(id); },
+    async setParticipantHostMuted(_, __, audio, text) { permissions.push([audio, text]); },
+  });
+  const { id, inviteCode } = spaces.create(owner, '设置');
+  spaces.join(member, inviteCode);
+  spaces.join(guest, inviteCode);
+  const policy = (body: Record<string, unknown>) => spaces.changeChannel(owner, id, {
+    action: 'settings', channelId: 'default', ...body,
+  });
+  const host = await spaces.voice(owner, id, ctx);
+  const call = await spaces.voice(member, id, ctx);
+  await policy({ writeAccess: 'admin' });
+  assert.deepEqual(permissions, [[true, true]]);
+  assert.equal((await rooms.renewSession(call.sessionToken, ctx)).isHostMuted, true);
+  assert.equal(spaces.chat.history(member, id, 'default', new URLSearchParams()).textMuted, true);
+  assert.throws(() => spaces.chat.post(member, id, 'default', '禁止'), { code: 'FORBIDDEN_HOST_ONLY' });
+  await spaces.changeMember(owner, id, { action: 'voiceMute', userId: member.id, enabled: false });
+  assert.equal((await rooms.renewSession(call.sessionToken, ctx)).isHostMuted, true);
+  await spaces.changeMember(owner, id, { action: 'admin', userId: member.id, enabled: true });
+  assert.equal((await rooms.renewSession(call.sessionToken, ctx)).isHostMuted, false);
+  await policy({ access: 'admin' });
+  await assert.rejects(spaces.voice(guest, id, ctx), { code: 'FORBIDDEN_HOST_ONLY' });
+  const second = (await spaces.changeChannel(owner, id, { action: 'create', name: '其他' })).channels[1]!.id;
+  const elsewhere = await spaces.voice(guest, id, ctx, second);
+  await assert.rejects(spaces.changeMember(owner, id,
+    { action: 'move', userId: guest.id, channelId: 'default' }), { code: 'FORBIDDEN_HOST_ONLY' });
+  await policy({ access: 'member' });
+  await spaces.changeMember(owner, id, { action: 'move', userId: guest.id, channelId: 'default' });
+  assert.equal(rooms.spaceVoices(id).get(guest.id)?.pendingChannelId, 'default');
+  await policy({ access: 'owner' });
+  assert.equal(rooms.spaceVoices(id).get(guest.id)?.pendingChannelId, undefined);
+  assert.equal(rooms.spaceVoices(id).get(guest.id)?.participantId, elsewhere.participantId);
+  assert.deepEqual(removed, [call.participantId]);
+  await assert.rejects(rooms.renewSession(call.sessionToken, ctx), { code: 'UNAUTHORIZED' });
+  assert.equal(rooms.getRoomState(host.sessionToken, host.roomId).members.length, 1);
+  assert.throws(() => spaces.chat.history(member, id, 'default', new URLSearchParams()), { code: 'FORBIDDEN_HOST_ONLY' });
+  await assert.rejects(spaces.changeChannel(member, id, {
+    action: 'settings', channelId: 'default', access: 'member',
+  }), { code: 'FORBIDDEN_HOST_ONLY' });
+  await assert.rejects(spaces.changeMember(member, id, {
+    action: 'roles', userId: guest.id, roles: [],
+  }), { code: 'FORBIDDEN_HOST_ONLY' });
+  await policy({ access: 'member', writeAccess: 'member' });
+  const old = await spaces.voice(member, id, ctx);
+  await policy({ password: randomUUID() });
+  assert.ok(removed.includes(old.participantId));
+  await assert.rejects(rooms.renewSession(old.sessionToken, ctx), { code: 'UNAUTHORIZED' });
+  await assert.rejects(spaces.voice(member, id, ctx), { code: 'ROOM_LOCKED' });
+  assert.equal(rooms.getRoomState(host.sessionToken, host.roomId).members.length, 1);
+});
+
+test('a late renewal cannot restore access after changing the allowed identity in a live call', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  let delay = false;
+  const paused = deferred();
+  const resume = deferred();
+  const { spaces, rooms } = setup(db, {
+    async issueParticipantToken() {
+      if (delay) {
+        paused.resolve();
+        await resume.promise;
+      }
+      return 'mock';
+    },
+  });
+  const { id, inviteCode } = spaces.create(owner, '身份');
+  spaces.join(member, inviteCode);
+  await spaces.settings(owner, id, { roles: ['战队', '练习'] });
+  const assign = (roles: string[]) => spaces.changeMember(owner, id, { action: 'roles', userId: member.id, roles });
+  await assign(['战队', '练习']);
+  await spaces.changeChannel(owner, id, { action: 'settings', channelId: 'default',
+    access: 'roles', roles: ['练习'], writeAccess: 'roles', writeRoles: ['战队'] });
+  await assert.rejects(spaces.settings(owner, id, { roles: [] }), { code: 'INVALID_INPUT' });
+  assert.deepEqual(spaces.details(owner, id).roles, ['战队', '练习']);
+  const call = await spaces.voice(member, id, ctx);
+  delay = true;
+  const renewed = rooms.renewSession(call.sessionToken, ctx);
+  await paused.promise;
+  await assign(['战队']);
+  resume.resolve();
+  await assert.rejects(renewed, { code: 'ROOM_NOT_FOUND' });
+  await assert.rejects(spaces.voice(member, id, ctx), { code: 'FORBIDDEN_HOST_ONLY' });
+  assert.equal(rooms.spaceVoices(id).size, 0);
+});
+
+test('unlock is account and channel scoped, expires on password change, block or leave', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  let { spaces } = setup(db);
+  const password = randomUUID();
+  const replacement = randomUUID();
+  const { id, inviteCode } = await spaces.createWithPassword(owner, '保护', undefined, password);
+  await spaces.joinWithPassword(member, inviteCode, password);
+  await spaces.joinWithPassword(guest, inviteCode, password);
+  const protect = (channelId: string, secret: string) =>
+    spaces.changeChannel(owner, id, { action: 'settings', channelId, password: secret });
+  const detail = await protect('default', password);
+  const text = detail.channels.find(c => c.kind === 'text')!.id;
+  await protect(text, password);
+  const hashes = [db.prepare('SELECT password_digest FROM space_settings').get()?.password_digest,
+    ...db.prepare('SELECT password_digest FROM channel_settings').all().map(r => r.password_digest)];
+  assert.equal(new Set(hashes).size, 3);
+  assert.ok(hashes.every(hash => !!hash && hash !== password));
+  const unlock = (secret: string) =>
+    spaces.changeChannel(member, id, { action: 'unlock', channelId: text, password: secret });
+  await unlock(password);
+  const req = Readable.from([Buffer.from('demo')]) as IncomingMessage;
+  req.headers = { 'x-file-name': 'test.txt' };
+  const file = (await spaces.chat.upload(() => member, id, text, req)).attachment!.id;
+  spaces = setup(db).spaces;
+  assert.equal(spaces.chat.download(member, id, text, file).name, 'test.txt');
+  assert.throws(() => spaces.chat.download(guest, id, text, file), { code: 'ROOM_LOCKED' });
+  await assert.rejects(spaces.voice(member, id, ctx), { code: 'ROOM_LOCKED' });
+  await protect(text, replacement);
+  assert.throws(() => spaces.chat.download(member, id, text, file), { code: 'ROOM_LOCKED' });
+  await assert.rejects(unlock(password), { code: 'ROOM_LOCKED' });
+  await unlock(replacement);
+  const block = (enabled: boolean) => spaces.changeMember(owner, id, { action: 'block', userId: member.id, enabled });
+  await block(true);
+  await block(false);
+  assert.throws(() => spaces.chat.download(member, id, text, file), { code: 'ROOM_LOCKED' });
+  await unlock(replacement);
+  spaces.leave(member, id);
+  await spaces.joinWithPassword(member, inviteCode, password);
+  assert.throws(() => spaces.chat.download(member, id, text, file), { code: 'ROOM_LOCKED' });
+  await protect(text, '');
+  assert.equal(spaces.chat.download(member, id, text, file).name, 'test.txt');
+});
+
+test('visitor history deduplicates accounts and space deletion is isolated and cascades to files', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { spaces, rooms } = setup(db);
+  const kept = spaces.create(owner, '同名');
+  spaces.chat.post(owner, kept.id, 'default', '保留');
+  const { id, inviteCode } = spaces.create(owner, '同名');
+  spaces.join(member, inviteCode);
+  spaces.join(guest, inviteCode);
+  await spaces.changeMember(owner, id, { action: 'admin', userId: member.id, enabled: true });
+  await spaces.settings(owner, id, { roles: ['访客'] });
+  await spaces.changeMember(owner, id, { action: 'roles', userId: guest.id, roles: ['访客'] });
+  const req = Readable.from([Buffer.from('test')]) as IncomingMessage;
+  req.headers = { 'x-file-name': 'message.txt' };
+  await spaces.chat.upload(() => guest, id, 'default', req);
+  spaces.leave(guest, id);
+  assert.equal(spaces.details(member, id).memberCount, 2);
+  assert.equal(spaces.details(member, id).totalMembers, 3);
+  assert.deepEqual(spaces.details(member, id).formerMembers, [guest]);
+  spaces.join(guest, inviteCode);
+  assert.equal(spaces.details(guest, id).totalMembers, 3);
+  assert.deepEqual(spaces.details(guest, id).members.find(m => m.id === guest.id)?.roles, []);
+  assert.deepEqual(spaces.details(owner, id).formerMembers, []);
+  spaces.leave(guest, id);
+  await spaces.changeMember(owner, id, { action: 'admin', userId: member.id, enabled: false });
+  assert.deepEqual(spaces.details(member, id).formerMembers, []);
+  assert.deepEqual(setup(db).spaces.details(owner, id).formerMembers, [guest]);
+  const call = await spaces.voice(member, id, ctx);
+  await assert.rejects(spaces.deleteSpace(owner, id, '同名'), { code: 'INVALID_INPUT' });
+  await rooms.leaveRoom(call.sessionToken, call.roomId);
+  await spaces.deleteSpace(owner, id, '同名');
+  assert.equal(spaces.list(member).length, 0);
+  assert.equal(spaces.chat.history(owner, kept.id, 'default', new URLSearchParams()).messages[0]?.text, '保留');
+  assert.equal(db.prepare('SELECT count(*) n FROM space_files').get()?.n, 0);
+  assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
+  for (const table of ['space_settings', 'space_members', 'space_visitors', 'space_permissions', 'space_roles',
+    'space_member_roles', 'space_channels', 'channel_settings', 'channel_unlocks', 'space_messages']) {
+    assert.equal(db.prepare('SELECT count(*) n FROM ' + table + ' WHERE space_id = ?').get(id)?.n, 0, table);
+  }
+});
+
+test('a failed device transfer keeps the original voice seat and a suspended renewal never wins it back', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const paused = deferred(), resume = deferred();
+  let fail = false, delay = false, failRemoval = false;
+  const removed: string[] = [];
+  let onRemove: (() => void) | undefined;
+  const { spaces, rooms } = setup(db, {
+    async issueParticipantToken() {
+      if (fail) throw new Error('issue failed');
+      if (delay) {
+        delay = false;
+        paused.resolve();
+        await resume.promise;
+      }
+      return 'mock';
+    },
+    async removeParticipant(_, participantId) {
+      if (failRemoval) throw new Error('unavailable');
+      removed.push(participantId);
+      onRemove?.();
+    },
+  });
+  const { id, inviteCode } = spaces.create(owner, '多设备');
+  spaces.join(member, inviteCode);
+  const first = await spaces.voice(member, id, ctx);
+  const text = spaces.details(member, id).channels.find(c => c.kind === 'text')!;
+  await assert.rejects(spaces.voice(member, id, ctx, text.id), { code: 'INVALID_INPUT' });
+  fail = true;
+  await assert.rejects(spaces.voice(member, id, ctx), /issue failed/);
+  fail = false;
+  failRemoval = true;
+  await assert.rejects(spaces.voice(member, id, ctx), { code: 'LIVEKIT_UNAVAILABLE' });
+  failRemoval = false;
+  assert.deepEqual(removed, []);
+  assert.equal(rooms.getRoomState(first.sessionToken, first.roomId).members[0]?.participantId, first.participantId);
+  delay = true;
+  const renewal = rooms.renewSession(first.sessionToken, ctx);
+  await paused.promise;
+  onRemove = () => {
+    assert.equal(rooms.getRoomState(first.sessionToken, first.roomId).members[0]?.participantId, first.participantId);
+  };
+  const last = await spaces.voice(member, id, ctx);
+  resume.resolve();
+  await assert.rejects(renewal, { code: 'VOICE_REPLACED' });
+  assert.deepEqual(removed, [first.participantId]);
+  assert.equal(rooms.spaceVoices(id).get(member.id)?.participantId, last.participantId);
+  assert.equal(rooms.getRoomState(last.sessionToken, last.roomId).members.length, 1);
+});
+
+test('legacy migration preserves a voice channel named 闲聊, old history and proven former members only', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { spaces } = setup(db);
+  const { id, inviteCode } = spaces.create(owner, '旧资料');
+  const oldTextId = spaces.details(owner, id).channels.find(c => c.kind === 'text')!.id;
+  await spaces.changeChannel(owner, id, { action: 'delete', channelId: oldTextId });
+  await spaces.changeChannel(owner, id, { action: 'rename', channelId: 'default', name: '闲聊' });
+  spaces.join(member, inviteCode);
+  spaces.join(guest, inviteCode);
+  spaces.chat.post(member, id, 'default', '不能丢');
+  spaces.leave(member, id);
+  spaces.leave(guest, id);
+  // Strip only the new metadata from this synthetic in-memory fixture.
+  db.exec('DROP TRIGGER remember_space_visitor; DROP TABLE space_visitors; DROP TABLE space_settings; DROP TABLE channel_settings;');
+  const restored = setup(db).spaces;
+  const detail = restored.details(owner, id);
+  assert.equal(detail.joinId, inviteCode);
+  assert.equal(detail.inviteRole, 'owner');
+  assert.deepEqual(detail.formerMembers, [member]);
+  assert.equal(detail.totalMembers, 2);
+  assert.deepEqual(detail.channels.map(c => [c.name, c.kind]), [['闲聊', 'voice'], ['闲聊 2', 'text']]);
+  assert.equal(restored.chat.history(owner, id, 'default', new URLSearchParams()).messages[0]?.text, '不能丢');
+  await restored.changeChannel(owner, id, { action: 'delete', channelId: detail.channels[1]!.id });
+  assert.equal(setup(db).spaces.details(owner, id).channels.length, 1);
+});
+
+test('password rotation is atomic with invite settings and preserves existing members', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { spaces } = setup(db);
+  const { id, inviteCode } = spaces.create(owner, '仅邀请');
+  spaces.join(member, inviteCode);
+  await assert.rejects(spaces.settings(member, id, { roles: ['随意'] }), { code: 'FORBIDDEN_HOST_ONLY' });
+  await assert.rejects(spaces.settings(owner, id, { roles: ['房主'] }), { code: 'INVALID_INPUT' });
+  await assert.rejects(spaces.settings(owner, id, { roles: ['普通'], inviteRole: 'fake' }), { code: 'INVALID_INPUT' });
+  assert.deepEqual(spaces.details(owner, id).roles, []);
+  const password = randomUUID();
+  const restricted = await spaces.settings(owner, id, { password, inviteRole: 'owner' });
+  assert.equal(restricted.locked, true);
+  assert.notEqual(restricted.joinId, inviteCode);
+  assert.equal(spaces.details(member, id).joinId, undefined);
+  assert.throws(() => spaces.join(guest, inviteCode), { code: 'INVITE_INVALID_OR_REVOKED' });
+  assert.throws(() => spaces.join(guest, restricted.joinId), { code: 'ROOM_LOCKED' });
+  assert.equal(spaces.join(member, restricted.joinId).memberCount, 2);
+  await spaces.settings(owner, id, { password: randomUUID() });
+  await assert.rejects(spaces.joinWithPassword(guest, restricted.joinId, password), { code: 'ROOM_LOCKED' });
+  const open = await spaces.settings(owner, id, { password: '' });
+  assert.equal(open.locked, false);
+  assert.equal(spaces.join(guest, open.joinId).memberCount, 3);
+});
+
+test('a delayed leave during admission cannot cancel a new device in a one-person or shared channel', async t => {
+  for (const shared of [false, true]) {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    let next: (() => Promise<void>) | undefined;
+    const { spaces, rooms } = setup(db, {
+      async ensureRoom() {
+        const pending = next;
+        next = undefined;
+        if (pending) await pending();
+      },
+    });
+    const { id, inviteCode } = spaces.create(owner, '换设备');
+    spaces.join(member, inviteCode);
+    if (shared) await spaces.voice(owner, id, ctx);
+    const first = await spaces.voice(member, id, ctx);
+    next = async () => { await rooms.leaveRoom(first.sessionToken, first.roomId); };
+    const last = await spaces.voice(member, id, ctx);
+    assert.notEqual(first.participantId, last.participantId);
+    assert.equal(rooms.spaceVoices(id).get(member.id)?.participantId, last.participantId);
+    assert.equal(rooms.getRoomState(last.sessionToken, last.roomId).members.length, shared ? 2 : 1);
+    await assert.rejects(rooms.leaveRoom(first.sessionToken, first.roomId));
+    assert.equal((await rooms.renewSession(last.sessionToken, ctx)).participantId, last.participantId);
+  }
+});
+
+test('a pending transfer waits for real media removal, never hands off a renewal, and rolls back a failure', async t => {
+  for (const result of ['success', 'failure', 'failure-after-leave']) {
+    const db = new DatabaseSync(':memory:');
+    t.after(() => db.close());
+    const entered = deferred(), resume = deferred();
+    let issued = 0;
+    const { spaces, rooms } = setup(db, {
+      async issueParticipantToken() { issued++; return 'mock'; },
+      async removeParticipant() {
+        entered.resolve();
+        await resume.promise;
+        if (result !== 'success') throw new Error('timed out');
+      },
+    });
+    const { id, inviteCode } = spaces.create(owner, '等待切换');
+    spaces.join(member, inviteCode);
+    const first = await spaces.voice(member, id, ctx);
+    const second = spaces.voice(member, id, ctx);
+    await entered.promise;
+    // Polling sees the old occupant until removal is confirmed, even if the
+    // API call is slow. Renewal waits before asking for a new media ticket.
+    assert.equal(rooms.getRoomState(first.sessionToken, first.roomId).members[0]?.participantId, first.participantId);
+    const renewal = rooms.renewSession(first.sessionToken, ctx);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(issued, 2);
+    if (result !== 'failure') {
+      await assert.rejects(rooms.leaveRoom(first.sessionToken, first.roomId), { code: 'VOICE_REPLACED' });
+    }
+    if (result === 'success') {
+      const stale = assert.rejects(renewal, { code: 'VOICE_REPLACED' });
+      resume.resolve();
+      const latest = await second;
+      await stale;
+      assert.equal(issued, 2);
+      assert.equal(rooms.spaceVoices(id).get(member.id)?.participantId, latest.participantId);
+    } else {
+      const failed = assert.rejects(second, { code: 'LIVEKIT_UNAVAILABLE' });
+      if (result === 'failure-after-leave') {
+        const stale = assert.rejects(renewal, { code: 'ROOM_NOT_FOUND' });
+        resume.resolve();
+        await Promise.all([failed, stale]);
+        assert.equal(rooms.spaceVoices(id).size, 0);
+      } else {
+        resume.resolve();
+        await failed;
+        assert.equal((await renewal).participantId, first.participantId);
+        assert.equal(rooms.spaceVoices(id).get(member.id)?.participantId, first.participantId);
+      }
+    }
+  }
+});
+
 test('server membership and rotated invitations survive closing and reopening SQLite', () => {
   const dir = mkdtempSync(join(tmpdir(), 'tuomeng-spaces-'));
   const file = join(dir, 'test.sqlite');
@@ -50,7 +414,8 @@ test('server membership and rotated invitations survive closing and reopening SQ
     const original = spaces.create(owner, ' 晚间小队 ');
     assert.match(original.inviteCode!, /^TS-[A-Z\d]{4}-[A-Z\d]{4}$/);
     const joined = spaces.join(member, original.inviteCode!.toLowerCase());
-    assert.deepEqual(joined, { id: original.id, name: '晚间小队', role: 'member', memberCount: 2 });
+    assert.deepEqual(joined, { id: original.id, name: '晚间小队', role: 'member', memberCount: 2,
+      totalMembers: 2, inviteRole: 'member', locked: false, joinId: original.inviteCode });
     assert.deepEqual(spaces.join(member, original.inviteCode), joined);
     assert.throws(() => spaces.rotate(member, original.id), { code: 'FORBIDDEN_HOST_ONLY' });
     assert.throws(() => spaces.leave(owner, original.id), { code: 'INVALID_INPUT' });
@@ -60,7 +425,7 @@ test('server membership and rotated invitations survive closing and reopening SQ
     db = new DatabaseSync(file);
     const restarted = setup(db).spaces;
     assert.deepEqual(restarted.list(owner), [rotated]);
-    assert.deepEqual(restarted.list(member), [joined]);
+    assert.deepEqual(restarted.list(member), [{ ...joined, joinId: rotated.inviteCode }]);
     assert.deepEqual(restarted.list(guest), []);
     assert.throws(() => restarted.join(guest, original.inviteCode), { code: 'INVITE_INVALID_OR_REVOKED' });
     assert.equal(restarted.join(guest, rotated.inviteCode).memberCount, 3);
@@ -84,7 +449,7 @@ test('concurrent callers share one call, only the persistent owner hosts, no tem
     spaces.voice(member, space.id, ctx),
   ]);
   assert.equal(first.roomId, second.roomId);
-  assert.equal(first.participantId, reconnect.participantId);
+  assert.notEqual(first.participantId, reconnect.participantId);
   assert.equal(first.role, 'member');
   assert.equal(second.role, 'host');
   assert.equal(spaces.list(owner)[0]?.role, 'owner');
@@ -92,11 +457,12 @@ test('concurrent callers share one call, only the persistent owner hosts, no tem
     assert.equal('inviteCode' in call, false);
     assert.equal('inviteLink' in call, false);
   }
-  const state = rooms.getRoomState(first.sessionToken, first.roomId);
+  assert.throws(() => rooms.getRoomState(first.sessionToken, first.roomId), { code: 'VOICE_REPLACED' });
+  const state = rooms.getRoomState(reconnect.sessionToken, reconnect.roomId);
   assert.equal(state.members.length, 2);
   assert.equal(state.inviteActive, false);
   assert.equal(state.inviteCode, null);
-  assert.throws(() => rooms.rotateInvite(first.sessionToken, first.roomId, ctx), { code: 'FORBIDDEN_HOST_ONLY' });
+  assert.throws(() => rooms.rotateInvite(reconnect.sessionToken, reconnect.roomId, ctx), { code: 'FORBIDDEN_HOST_ONLY' });
   assert.throws(() => rooms.revokeInvite(second.sessionToken, second.roomId), { code: 'INVALID_INPUT' });
   for (const inviteCode of [space.inviteCode, space.id, first.roomId]) {
     await assert.rejects(rooms.joinRoom({ inviteCode, nickname: guest.nickname, clientId: guest.id }, ctx),
@@ -104,8 +470,10 @@ test('concurrent callers share one call, only the persistent owner hosts, no tem
   }
   assert.equal((await rooms.renewSession(second.sessionToken, ctx)).role, 'host');
   await rooms.leaveRoom(second.sessionToken, second.roomId);
-  assert.equal((await rooms.renewSession(first.sessionToken, ctx)).role, 'member');
-  await rooms.leaveRoom(first.sessionToken, first.roomId);
+  await assert.rejects(rooms.renewSession(first.sessionToken, ctx), { code: 'VOICE_REPLACED' });
+  await assert.rejects(rooms.leaveRoom(first.sessionToken, first.roomId), { code: 'VOICE_REPLACED' });
+  assert.equal((await rooms.renewSession(reconnect.sessionToken, ctx)).role, 'member');
+  await rooms.leaveRoom(reconnect.sessionToken, reconnect.roomId);
   assert.equal(spaces.list(owner)[0]?.memberCount, 2);
   const reopened = await spaces.voice(member, space.id, ctx);
   assert.notEqual(reopened.roomId, first.roomId);
@@ -126,12 +494,14 @@ test('space voice respects locks and host mutes, leaving a space also leaves the
   rooms.setRoomLock(host.sessionToken, host.roomId, false);
   const call = await spaces.voice(member, space.id, ctx);
   await rooms.setParticipantHostMute(host.sessionToken, host.roomId, call.participantId, true);
-  assert.equal((await spaces.voice(member, space.id, ctx)).isHostMuted, true);
+  const next = await spaces.voice(member, space.id, ctx);
+  assert.equal(next.isHostMuted, true);
   spaces.leave(member, space.id);
-  assert.deepEqual(removed, [call.participantId]);
+  assert.deepEqual(removed, [call.participantId, next.participantId]);
   assert.deepEqual(spaces.list(member), []);
   assert.equal(rooms.getRoomState(host.sessionToken, host.roomId).members.length, 1);
-  await assert.rejects(rooms.renewSession(call.sessionToken, ctx), { code: 'UNAUTHORIZED' });
+  await assert.rejects(rooms.renewSession(call.sessionToken, ctx), { code: 'VOICE_REPLACED' });
+  await assert.rejects(rooms.renewSession(next.sessionToken, ctx), { code: 'UNAUTHORIZED' });
   await assert.rejects(spaces.voice(member, space.id, ctx), { code: 'ROOM_NOT_FOUND' });
 });
 
@@ -171,8 +541,9 @@ test('legacy SQLite gets exactly one default channel, retains owner, roles and m
   await spaces.changeMember(member, 'a1', { action: 'textMute', userId: guest.id, enabled: true });
   await spaces.changeMember(member, 'a1', { action: 'block', userId: guest.id, enabled: true });
   const restarted = setup(db).spaces;
-  assert.deepEqual(restarted.details(member, 'a1').channels.map(c => c.name), ['休息区']);
-  assert.deepEqual(restarted.list(member), [{ id: 'a1', name: '老小队', role: 'admin', memberCount: 2 }]);
+  assert.deepEqual(restarted.details(member, 'a1').channels.map(c => c.name), ['休息区', '闲聊']);
+  assert.deepEqual(restarted.list(member), [{ id: 'a1', name: '老小队', role: 'admin', memberCount: 2,
+    totalMembers: 3, inviteRole: 'owner', locked: false }]);
   assert.throws(() => restarted.join(guest, 'TS-AAAA-BBBB'), { code: 'PARTICIPANT_KICKED' });
   await restarted.changeMember(member, 'a1', { action: 'block', userId: guest.id, enabled: false });
   restarted.leave(guest, 'a1');
@@ -227,15 +598,15 @@ test('only owners appoint admins, moves require live members and preserve calls 
   rooms.setRoomLock(other.sessionToken, other.roomId, false);
   const switched = await spaces.voice(guest, id, ctx, channelId);
   assert.equal(switched.roomId, other.roomId);
-  assert.throws(() => rooms.getRoomState(before.sessionToken, before.roomId), { code: 'ROOM_NOT_FOUND' });
+  assert.throws(() => rooms.getRoomState(before.sessionToken, before.roomId), { code: 'VOICE_REPLACED' });
   assert.equal(spaces.details(guest, id).members.find(m => m.id === guest.id)?.pendingChannelId, undefined);
   const renamed = await spaces.changeChannel(member, id, { action: 'rename', channelId, name: '改名' });
-  assert.deepEqual(renamed.channels.map(c => c.voiceCount), [0, 2]);
+  assert.deepEqual(renamed.channels.map(c => c.voiceCount), [0, 2, 0]);
   assert.equal(rooms.getRoomState(other.sessionToken, other.roomId).roomName, '改名');
   await assert.rejects(spaces.changeChannel(member, id, remove), invalid);
   await rooms.leaveRoom(other.sessionToken, other.roomId);
   await rooms.leaveRoom(switched.sessionToken, switched.roomId);
-  assert.equal((await spaces.changeChannel(member, id, remove)).channels.length, 1);
+  assert.equal((await spaces.changeChannel(member, id, remove)).channels.length, 2);
   await spaces.changeMember(owner, id, { ...promote, enabled: false });
   await assert.rejects(spaces.changeChannel(member, id, create), forbidden);
 });

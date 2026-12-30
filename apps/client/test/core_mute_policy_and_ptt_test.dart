@@ -308,6 +308,7 @@ void main() {
       _FakeLiveKitAdapter? adapter,
       Future<void> Function()? onRenew,
       Future<void> Function()? onLeave,
+      String? replacedAt,
       Future<void> Function(VoiceRoomController)? beforeJoin,
     }) async {
       final bridge = platform ?? _ControllableBridge();
@@ -347,6 +348,9 @@ void main() {
             },
             201,
           );
+        }
+        if (replacedAt != null && request.url.path.endsWith('/$replacedAt')) {
+          return jsonResp({'error': {'code':'VOICE_REPLACED','message': '另一台设备已加入语音'}},409);
         }
         if (request.url.path == '/api/v1/sessions/renew') {
           await onRenew?.call();
@@ -705,6 +709,49 @@ void main() {
       livekitUrl: 'ws://127.0.0.1:7880',
       livekitToken: 'lk_next',
     );
+
+    for (final stage in ['state', 'leave', 'renew']) {
+      test('device takeover via $stage stops the older call without renewing it', () async {
+        var renewals = 0;
+        final env = await createJoinedController(replacedAt: stage, onRenew: () async {renewals++;});
+        final room = env.controller;
+        addTearDown(() async {
+          room.dispose();
+          await env.bridge.dispose();
+        });
+        if (stage == 'state') {
+          await room.refreshRoomState();
+        } else {
+          env.liveKit.disconnected.add(LiveKitDisconnectInfo(
+            isKicked: stage == 'leave', reasonName: stage == 'leave' ? 'participantRemoved' : 'signal',
+          ));
+        }
+        await Future<void>.delayed(Duration(milliseconds: stage == 'renew' ? 1200 : 100));
+        expect(room.isInRoom, isFalse);
+        expect(room.statusMessage, '另一台设备已加入语音');
+        expect(renewals, 0);
+        expect(env.liveKit.connectedTokens, ['lk_1']);
+      });
+    }
+
+    test('a terminal removal during reconnect cancels the pending renewal', () async {
+      var renewals = 0;
+      final env = await createJoinedController(replacedAt: 'leave', onRenew: () async { renewals++; });
+      final room = env.controller;
+      addTearDown(() async {
+        room.dispose();
+        await env.bridge.dispose();
+      });
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      await Future<void>.delayed(Duration.zero);
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(isKicked:true));
+      await Future<void>.delayed(const Duration(milliseconds: 1100));
+      expect(room.isInRoom, isFalse);
+      expect(room.voiceReplaced, isTrue);
+      expect(room.statusMessage, '另一台设备已加入语音');
+      expect(renewals, 0);
+    });
 
     test('quick rejoin waits for the previous HTTP leave to finish', () async {
       final pending = Completer<void>();

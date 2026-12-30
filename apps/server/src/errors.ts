@@ -4,6 +4,7 @@ export type ProtocolErrorCode =
   | 'CREATE_SECRET_REQUIRED'
   | 'FORBIDDEN_HOST_ONLY'
   | 'ROOM_LOCKED'
+  | 'VOICE_REPLACED'
   | 'PARTICIPANT_KICKED'
   | 'ROOM_NOT_FOUND'
   | 'INVITE_INVALID_OR_REVOKED'
@@ -73,6 +74,9 @@ export const Errors = {
   },
   roomLocked(message = '房间已锁定，暂不允许新成员加入'): AppError {
     return new AppError(403, 'ROOM_LOCKED', message, false);
+  },
+  voiceReplaced(): AppError {
+    return new AppError(409, 'VOICE_REPLACED', '你的账号已在另一台设备加入语音，此设备已退出通话。', false);
   },
   participantKicked(message = '你已被房主移出该房间，无法重新加入'): AppError {
     return new AppError(403, 'PARTICIPANT_KICKED', message, false);

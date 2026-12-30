@@ -53,6 +53,26 @@ class _RosterApi extends TuoMengApiClient {
 class _Media extends RealLiveKitAdapter {
   final rosters =
       StreamController<List<LiveKitRemoteParticipantSnapshot>>.broadcast();
+  final speaking = StreamController<Set<String>>.broadcast();
+  final hostMute = StreamController<bool>.broadcast();
+  final phases = StreamController<RoomConnectionPhase>.broadcast();
+
+  double? localLevel;
+  int samples = 0;
+  @override
+  bool get isMicrophoneLive => localLevel != null;
+  @override
+  Future<double?> localMicrophoneLevel() async {
+    samples++;
+    return localLevel;
+  }
+
+  @override
+  Stream<Set<String>> get activeSpeakersStream => speaking.stream;
+  @override
+  Stream<bool> get localHostMutedStream => hostMute.stream;
+  @override
+  Stream<RoomConnectionPhase> get connectionPhaseStream => phases.stream;
 
   @override
   Stream<List<LiveKitRemoteParticipantSnapshot>> get remoteParticipantsStream =>
@@ -82,6 +102,9 @@ class _Media extends RealLiveKitAdapter {
 
   @override
   Future<void> dispose() async {
+    await speaking.close();
+    await hostMute.close();
+    await phases.close();
     await rosters.close();
     await super.dispose();
   }
@@ -130,6 +153,45 @@ void main() {
   });
 
   List<String> ids() => room.members.map((m) => m.participantId).toList();
+
+  testWidgets(
+    'local activity never waits for the server and cannot override mute or disconnect',
+    (tester) async {
+      await room.initialize();
+      media.localLevel = .035;
+      await room.enterSpaceVoice(_admit);
+      await tester.pump(const Duration(milliseconds: 85));
+      expect(room.members.first.isSpeaking, isTrue);
+      media.speaking.add({'old'});
+      await tester.pump();
+      expect(room.members.first.isSpeaking, isTrue);
+      expect(room.members.last.isSpeaking, isTrue);
+      await room.setManualMuted(true);
+      final mutedSamples = media.samples;
+      media.speaking.add({'self'});
+      await tester.pump(const Duration(milliseconds: 210));
+      expect(room.members.first.isSpeaking, isFalse);
+      expect(media.samples, mutedSamples);
+      await room.setManualMuted(false);
+      expect(room.members.first.isSpeaking, isFalse);
+      await tester.pump(const Duration(milliseconds: 85));
+      expect(room.members.first.isSpeaking, isTrue);
+      media.hostMute.add(true);
+      await tester.pump();
+      expect(room.members.first.isSpeaking, isFalse);
+      media.hostMute.add(false);
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 85));
+      expect(room.members.first.isSpeaking, isTrue);
+      media.phases.add(RoomConnectionPhase.reconnecting);
+      await tester.pump();
+      expect(room.members.first.isSpeaking, isFalse);
+      await room.leaveRoom();
+      final endedSamples = media.samples;
+      await tester.pump(const Duration(milliseconds: 350));
+      expect(media.samples, endedSamples);
+    },
+  );
 
   testWidgets(
     'rapid rejoin replaces the old ID even before the next HTTP poll',

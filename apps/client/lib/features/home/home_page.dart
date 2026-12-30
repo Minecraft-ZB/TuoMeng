@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import '../../core/lobby_controller.dart';
 import '../../core/models.dart';
 import '../../core/room_controller.dart';
+import '../../core/space_client.dart';
 import '../../core/update_service.dart';
 import '../../platform/android_platform.dart';
 import '../../platform/platform_bridge.dart';
@@ -35,6 +36,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   VoiceRoomController get room => widget.controller;
   bool _loaded = false;
   bool _showingLink = false;
+  bool _checkingVoice = false;
 
   @override
   void initState() {
@@ -131,8 +133,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final invite = InviteLinkParser.parse(raw);
     if (invite == null) return message('请检查邀请码或邀请链接');
     if (lobby.signedIn) {
-      final ok = await _confirm('接受邀请？', invite.inviteCode, '加入');
-      if (ok && mounted) await lobby.join(raw);
+      await _serverForm(create: false, initial: raw);
       return;
     }
     final host = invite.serverUrl;
@@ -164,7 +165,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     bool private = false,
     required Future<void> Function(String value, String password) submit,
   }) async {
-    final values = await showDialog<(String, String)>(
+    final values = await showDialog<(String, String, String)>(
       context: context,
       builder: (_) => _EntryDialog(
         action: action,
@@ -180,24 +181,54 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (values != null && mounted) await submit(values.$1, values.$2);
   }
 
-  Future<void> _join() => _form(
-    '加入服务器',
-    '邀请码或邀请链接',
-    'invite_code_field',
-    initial: lobby.pendingCode ?? '',
-    paste: true,
-    hint: '粘贴好友发来的邀请',
-    submit: (v, _) => lobby.join(v),
-  );
+  Future<void> _join() => _serverForm(create: false);
+  Future<void> _create() => _serverForm(create: true);
 
-  Future<void> _create() => _form(
-    '创建服务器',
-    '服务器名称',
-    'room_name_field',
-    hint: '例如 周五开黑',
-    secret: lobby.requiresSecret,
-    submit: lobby.create,
-  );
+  Future<void> _serverForm({required bool create, String? initial}) async {
+    final values = await showDialog<(String, String, String)>(
+      context: context,
+      builder: (_) => _EntryDialog(
+        action: create ? '创建服务器' : '加入服务器',
+        label: create ? '服务器名称' : '加入 ID 或邀请链接',
+        fieldKey: create ? 'room_name_field' : 'invite_code_field',
+        initial: create ? '' : (initial ?? lobby.pendingCode ?? ''),
+        paste: !create,
+        hint: create ? '例如 周五开黑' : '粘贴 TS 开头的 ID 或好友邀请',
+        secret: create && lobby.requiresSecret,
+        serverPassword: true,
+      ),
+    );
+    if (values == null || !mounted) return;
+    if (create) {
+      await lobby.create(values.$1, values.$2, password: values.$3);
+    } else {
+      await lobby.join(values.$1, password: values.$3);
+    }
+  }
+
+  Future<void> _talk(Space space) async {
+    if (_checkingVoice || lobby.busy || room.isBusy) return;
+    setState(() => _checkingVoice = true);
+    final client = lobby.access(space);
+    final generation = room.callGeneration;
+    try {
+      final detail = await client.detail();
+      final channel = detail.channels.where((c) => c.isDefault && !c.isText).firstOrNull;
+      if (!mounted || generation != room.callGeneration || !lobby.signedIn) return;
+      if (channel == null || !channel.allowed) {
+        message('默认语音频道暂不可进，请在频道列表选择其他频道。');
+        await showSpacePanel(context, lobby, space);
+        return;
+      }
+      if (!channel.unlocked && !await authorizeVoiceChannel(context, client, channel)) return;
+      if (!mounted || generation != room.callGeneration || !lobby.signedIn) return;
+      await lobby.voice(space, channel: channel.id);
+    } catch (e) {
+      if (mounted) message(spaceError(e));
+    } finally {
+      if (mounted) setState(() => _checkingVoice = false);
+    }
+  }
 
   Future<void> _copy(String text, String title) async {
     await Clipboard.setData(ClipboardData(text: text));
@@ -213,6 +244,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       case 'rotate':
         if (await _confirm('更换邀请码？', '旧邀请将失效，已加入的朋友不受影响。', '更换') && mounted) {
           await lobby.rotate(s);
+        }
+      case 'delete':
+        if (s.owner && await confirmDeleteSpace(context, lobby.access(s)) && mounted) {
+          await lobby.refresh();
         }
       case 'leave':
         if (await _confirm('退出「${s.name}」？', '下次加入需要重新获取邀请。', '退出') &&
@@ -349,7 +384,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   List<Widget> _notices() {
     final update = widget.updateService.state;
     final problem = lobby.error ?? room.errorMessage ?? lobby.warning;
+    final notice = room.statusMessage;
     return [
+      if (notice != null && problem == null && lobby.signedIn)
+        Padding(
+          padding: const EdgeInsets.only(bottom: 12),
+          child: Material(
+            color: const Color(0xFF17363F),
+            borderRadius: BorderRadius.circular(12),
+            child: ListTile(
+              leading: const Icon(Icons.info_outline_rounded, color: dreamMint),
+              title: Text(notice, style: const TextStyle(color: moonlight, fontSize: 14)),
+              trailing: IconButton(
+                onPressed: room.clearMessages,
+                icon: const Icon(Icons.close_rounded, size: 18),
+                tooltip: '知道了',
+              ),
+            ),
+          ),
+        ),
       if (update.hasAvailableUpdate &&
           update.availableRelease!.buildNumber !=
               room.settings.dismissedUpdateBuild) ...[
@@ -874,8 +927,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _dashboard(double width) {
-    final wide = width >= 690;
-    final busy = lobby.busy || room.isBusy;
+    final wide = width >= 760;
+    final busy = lobby.busy || room.isBusy || _checkingVoice;
     final name = lobby.savedName ?? '';
     final inset = wide ? 36.0 : 16.0;
     final spaces = lobby.spaces;
@@ -929,7 +982,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                               ),
                             ),
                           Padding(
-                            padding: EdgeInsets.all(wide ? 30 : 18),
+                            padding: EdgeInsets.all(wide ? 22 : 18),
                             child: Column(
                               crossAxisAlignment: CrossAxisAlignment.start,
                               children: [
@@ -956,7 +1009,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                                     fontSize: 13,
                                   ),
                                 ),
-                                const SizedBox(height: 22),
+                                const SizedBox(height: 16),
                                 Wrap(
                                   spacing: 10,
                                   runSpacing: 10,
@@ -1102,8 +1155,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _space(Space s, bool wide, bool busy) {
+    void open() => showSpacePanel(context, lobby, s);
     final channels = OutlinedButton.icon(
-      onPressed: busy ? null : () => showSpacePanel(context, lobby, s),
+      onPressed: busy ? null : open,
       icon: const Icon(Icons.tag_rounded, size: 17),
       label: const Text('频道'),
       style: OutlinedButton.styleFrom(
@@ -1114,27 +1168,36 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
     final details = Row(
       children: [
-        DreamAvatar(s.name, size: wide ? 49 : 42),
-        const SizedBox(width: 14),
+        InkWell(
+          borderRadius: BorderRadius.circular(30),
+          onTap: busy ? null : open,
+          child: DreamAvatar(s.name, size: wide ? 49 : 42),
+        ),
+        const SizedBox(width: 12),
         Expanded(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(
-                s.name,
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(
-                  fontSize: 17,
-                  color: moonlight,
-                  fontWeight: FontWeight.w700,
-                ),
+              InkWell(
+                onTap: busy ? null : open,
+                child: Row(children: [
+                  if (s.locked) const Padding(
+                    padding: EdgeInsets.only(right: 5),
+                    child: Tooltip(message: '加入需密码',child: Icon(Icons.lock_rounded,size: 16,color: dreamLilac)),
+                  ),
+                  Flexible(child: Text(
+                    s.name, maxLines: 1, overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(fontSize: 17, color: moonlight, fontWeight: FontWeight.w700),
+                  )),
+                ]),
               ),
               const SizedBox(height: 4),
               Text(
-                '${s.members} 位成员${s.owner ? ' · 我创建的' : s.admin ? ' · 管理员' : ''}',
+                '${s.members} 位成员 · 累计 ${s.totalMembers} 人${s.owner ? ' · 房主' : s.admin ? ' · 管理员' : ''}',
+                maxLines: 2, overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12, color: starlight),
               ),
+              if (wide && s.invite != null) _joinId(s, busy),
             ],
           ),
         ),
@@ -1146,18 +1209,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       onSelected: (v) => _spaceAction(s, v),
       icon: const Icon(Icons.more_horiz_rounded, color: starlight),
       itemBuilder: (_) => [
+        if (s.invite != null) ...const [
+          PopupMenuItem(value: 'code', child: Text('复制加入 ID')),
+          PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
+        ],
         if (s.owner) ...[
-          if (s.invite != null) ...const [
-            PopupMenuItem(value: 'code', child: Text('复制邀请码')),
-            PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
-          ],
           const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
+          const PopupMenuItem(value: 'delete', child: Text('删除服务器',style:TextStyle(color:dreamCoral))),
         ] else
           const PopupMenuItem(value: 'leave', child: Text('退出服务器')),
       ],
     );
     final invite = OutlinedButton.icon(
-      onPressed: busy ? null : () => _spaceAction(s, 'code'),
+      onPressed: busy ? null : () => _spaceAction(s, 'link'),
       icon: const Icon(Icons.person_add_alt_rounded, size: 17),
       label: const Text('邀请好友'),
       style: OutlinedButton.styleFrom(
@@ -1167,7 +1231,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ),
     );
     final talk = FilledButton.icon(
-      onPressed: busy ? null : () => lobby.voice(s),
+      onPressed: busy ? null : () => _talk(s),
       icon: const SoundGlyph(size: 16),
       label: const Text('加入语音'),
       style: FilledButton.styleFrom(
@@ -1186,7 +1250,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 Expanded(child: details),
                 channels,
                 const SizedBox(width: 10),
-                if (s.owner && s.invite != null) ...[
+                if (s.invite != null) ...[
                   invite,
                   const SizedBox(width: 12),
                 ],
@@ -1204,10 +1268,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     menu,
                   ],
                 ),
-                const SizedBox(height: 14),
+                if (s.invite != null) Align(
+                  alignment: Alignment.centerLeft,
+                  child: _joinId(s, busy),
+                ),
+                const SizedBox(height: 12),
                 Row(
                   children: [
-                    if (s.owner && s.invite != null) ...[
+                    if (s.invite != null) ...[
                       Expanded(child: invite),
                       const SizedBox(width: 10),
                     ],
@@ -1218,6 +1286,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
     );
   }
+
+  Widget _joinId(Space space, bool busy) => Padding(
+    padding: const EdgeInsets.only(top: 7),
+    child: Tooltip(
+      message: '复制加入 ID',
+      child: Material(
+        color: const Color(0xFF183A43),
+        borderRadius: BorderRadius.circular(8),
+        child: InkWell(
+          key: ValueKey('join-id-${space.id}'),
+          onTap: busy ? null : () => _copy(space.invite!, '加入 ID'),
+          borderRadius: BorderRadius.circular(8),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 10),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              const Text('加入 ID', style: TextStyle(color: Color(0xFFB2DED9), fontSize: 12)),
+              const SizedBox(width: 9),
+              Flexible(child: FittedBox(fit: BoxFit.scaleDown,child: Text(space.invite!,
+                style: const TextStyle(fontFeatures:[FontFeature.tabularFigures()], fontWeight: FontWeight.w800, letterSpacing: .7, color: dreamMint, fontSize: 14)))),
+              const SizedBox(width: 9),
+              const Icon(Icons.copy_rounded, size: 15, color: dreamMint),
+            ]),
+          ),
+        ),
+      ),
+    ),
+  );
 }
 
 class _EntryDialog extends StatefulWidget {
@@ -1229,11 +1324,12 @@ class _EntryDialog extends StatefulWidget {
     required this.secret,
     required this.paste,
     this.private = false,
+    this.serverPassword = false,
     this.hint,
   });
   final String action, label, fieldKey, initial;
   final String? hint;
-  final bool secret, paste, private;
+  final bool secret, paste, private, serverPassword;
   @override
   State<_EntryDialog> createState() => _EntryDialogState();
 }
@@ -1241,11 +1337,13 @@ class _EntryDialog extends StatefulWidget {
 class _EntryDialogState extends State<_EntryDialog> {
   late final _value = TextEditingController(text: widget.initial);
   final _secret = TextEditingController();
+  final _password = TextEditingController();
   bool _missing = false;
   @override
   void dispose() {
     _value.dispose();
     _secret.dispose();
+    _password.dispose();
     super.dispose();
   }
 
@@ -1254,7 +1352,7 @@ class _EntryDialogState extends State<_EntryDialog> {
       setState(() => _missing = true);
       return;
     }
-    Navigator.pop(context, (_value.text.trim(), _secret.text));
+    Navigator.pop(context, (_value.text.trim(), _secret.text, _password.text));
   }
 
   @override
@@ -1274,7 +1372,9 @@ class _EntryDialogState extends State<_EntryDialog> {
             enableIMEPersonalizedLearning: !widget.private,
             controller: _value,
             autofocus: true,
-            onSubmitted: widget.secret ? null : (_) => _submit(),
+            textInputAction: widget.secret || widget.serverPassword
+                ? TextInputAction.next : TextInputAction.done,
+            onSubmitted: widget.secret || widget.serverPassword ? null : (_) => _submit(),
             decoration: InputDecoration(
               labelText: widget.label,
               hintText: widget.hint,
@@ -1304,8 +1404,28 @@ class _EntryDialogState extends State<_EntryDialog> {
             TextField(
               controller: _secret,
               obscureText: true,
-              onSubmitted: (_) => _submit(),
+              textInputAction: widget.serverPassword ? TextInputAction.next : TextInputAction.done,
+              onSubmitted: widget.serverPassword ? null : (_) => _submit(),
               decoration: const InputDecoration(labelText: '创建口令'),
+            ),
+          ],
+          if (widget.serverPassword) ...[
+            const SizedBox(height: 14),
+            TextField(
+              key: const Key('server_password_field'),
+              controller: _password,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
+              maxLength: 64,
+              onSubmitted: (_) => _submit(),
+              decoration: InputDecoration(
+                labelText: '服务器密码（选填）',
+                hintText: widget.paste ? '未加密的服务器请留空' : '留空即可凭邀请加入',
+                counterText: '',
+                prefixIcon: const Icon(Icons.lock_outline_rounded),
+              ),
             ),
           ],
         ],

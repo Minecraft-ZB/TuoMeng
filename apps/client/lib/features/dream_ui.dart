@@ -61,7 +61,7 @@ class DreamAvatar extends StatelessWidget {
     ];
     final tint = speaking ? dreamMint : colors[name.hashCode % colors.length];
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 170),
+      duration: Duration(milliseconds: speaking ? 35 : 150),
       width: size,
       height: size,
       alignment: Alignment.center,

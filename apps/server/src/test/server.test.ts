@@ -202,6 +202,134 @@ test('HTTP legacy owner retains their space through renewal and recovery on anot
   assert.equal((await list(other.body.token)).status, 200);
 });
 
+test('two logged-in devices transfer a single voice presence without revoking either account', async t => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+  const post = (path: string, token?: string, body: object = {}) =>
+    jsonRequest(server.baseUrl, 'POST', '/api/v1/' + path, { body, headers: token ? bearer(token) : {} });
+  const get = (path: string, token: string) =>
+    jsonRequest(server.baseUrl, 'GET', '/api/v1/' + path, { headers: bearer(token) });
+  const desktop = (await post('auth/local', undefined, { nickname: '切换设备' })).body.token;
+  const { id } = (await post('spaces', desktop, { name: '小队' })).body;
+  const { recoveryCode } = (await post('auth/recovery', desktop)).body;
+  const phone = (await post('auth/recover', undefined, { recoveryCode })).body.token;
+  assert.notEqual(desktop, phone);
+  const base = 'spaces/' + id;
+  const old = (await post(base + '/voice', desktop)).body;
+  const room = 'rooms/' + old.roomId;
+  const next = (await post(base + '/voice', phone)).body;
+  assert.equal(old.roomId, next.roomId);
+  assert.notEqual(old.participantId, next.participantId);
+  assert.equal(server.fakeLiveKit.calls.filter(c =>
+    c.action === 'removeParticipant' && c.participantId === old.participantId).length, 1);
+  for (const result of [
+    await post('sessions/renew', old.sessionToken),
+    await post(room + '/leave', old.sessionToken),
+    await get(room + '/state', old.sessionToken),
+  ]) {
+    assert.equal(result.status, 409);
+    assert.equal(result.body.error.code, 'VOICE_REPLACED');
+    assert.equal(result.body.error.retryable, false);
+  }
+  const refreshed = await post('sessions/renew', next.sessionToken);
+  assert.equal(refreshed.status, 200);
+  const state = (await get(room + '/state', refreshed.body.sessionToken)).body;
+  assert.deepEqual(state.members.map((m: {participantId: string}) => m.participantId), [next.participantId]);
+  for (const token of [desktop, phone]) {
+    const view = await get(base, token);
+    assert.equal(view.body.channels[0].voiceCount, 1);
+    assert.equal(view.body.members[0].participantId, next.participantId);
+  }
+  const last = await post(base + '/voice', desktop);
+  assert.equal(last.status, 200);
+  assert.equal((await post(room + '/leave', next.sessionToken)).body.error.code, 'VOICE_REPLACED');
+  assert.equal((await get(room + '/state', last.body.sessionToken)).body.members.length, 1);
+});
+
+test('HTTP protected space, unlock, roles, members, channel and owner-confirmed removal', async t => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+  const post = (path: string, body: object, token?: string) =>
+    jsonRequest(server.baseUrl, 'POST', '/api/v1/' + path, { body, headers: token ? bearer(token) : {} });
+  const get = (path: string, token: string) =>
+    jsonRequest(server.baseUrl, 'GET', '/api/v1/' + path, { headers: bearer(token) });
+  const host = (await post('auth/local', { nickname: '房主' })).body.token;
+  const other = (await post('auth/local', { nickname: '新成员' })).body;
+  const pass = crypto.randomUUID();
+  const { id, inviteCode, locked } = (await post('spaces', { name: '队伍', password: pass }, host)).body;
+  assert.equal(locked, true);
+  const base = 'spaces/' + id;
+  assert.equal((await post('spaces/join', { inviteCode }, other.token)).body.error.code, 'ROOM_LOCKED');
+  assert.equal((await post('spaces/join', { inviteCode, password: '错误' }, other.token)).status, 403);
+  assert.equal((await get(base, other.token)).status, 404);
+  assert.equal((await post('spaces/join', { inviteCode, password: pass }, other.token)).status, 200);
+  const settings = await post(base + '/settings', { inviteRole: 'admin', roles: ['指挥'] }, host);
+  assert.notEqual(settings.body.joinId, inviteCode);
+  assert.equal((await get(base, other.token)).body.joinId, undefined);
+  const result = await post(base + '/channels', {
+    name: '战术', action: 'create', kind: 'text', password: pass, access: 'roles', roles: ['指挥'],
+  }, host);
+  assert.equal(result.status, 200);
+  const channelId = result.body.channels.find((channel: { name: string }) => channel.name === '战术').id;
+  assert.equal(JSON.stringify(result.body).includes(pass), false);
+  assert.equal(JSON.stringify(result.body).includes('scrypt'), false);
+  const unlock = () => post(base + '/channels', { channelId, action: 'unlock', password: pass }, other.token);
+  assert.equal((await unlock()).status, 403);
+  const member = await post(base + '/members', { action: 'roles', userId: other.user.id, roles: ['指挥'] }, host);
+  assert.equal(member.status, 200);
+  const messages = base + '/channels/' + channelId + '/messages';
+  assert.equal((await get(messages, other.token)).status, 403);
+  assert.equal((await unlock()).status, 200);
+  assert.equal((await post(messages, { text: '内容' }, other.token)).status, 201);
+  assert.equal((await post(base + '/voice', { channelId }, other.token)).status, 400);
+  assert.equal((await post(base + '/delete', { confirmName: '队伍' }, other.token)).status, 403);
+  assert.equal((await post(base + '/delete', { confirmName: '错字' }, host)).status, 400);
+  assert.equal((await get(messages, host)).body.messages.length, 1);
+  assert.deepEqual((await post(base + '/delete', { confirmName: '队伍' }, host)).body, { ok: true });
+  assert.equal((await get(base, host)).status, 404);
+  assert.equal((await get(messages, other.token)).status, 404);
+});
+
+test('HTTP automatic moves are conditional on the original active voice seat and exact pending destination', async t => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+  const post = (path: string, body: object, token?: string) =>
+    jsonRequest(server.baseUrl, 'POST', '/api/v1/' + path, { body, headers: token ? bearer(token) : {} });
+  const owner = (await post('auth/local', { nickname: '调动' })).body.token;
+  const desktop = (await post('auth/local', { nickname: '两端' })).body;
+  const { recoveryCode } = (await post('auth/recovery', {}, desktop.token)).body;
+  const phone = (await post('auth/recover', { recoveryCode })).body.token;
+  const { id, inviteCode } = (await post('spaces', { name: '换频道' }, owner)).body;
+  const base = 'spaces/' + id;
+  await post('spaces/join', { inviteCode }, desktop.token);
+  const detail = await post(base + '/channels', { action: 'create', name: '目标' }, owner);
+  const channelId = detail.body.channels[1].id;
+  const move = () => post(base + '/members', { userId: desktop.user.id, action: 'move', channelId }, owner);
+  const voice = (token: string, payload: object = {}) => post(base + '/voice', payload, token);
+  const first = (await voice(desktop.token)).body;
+  const request = { channelId, moved: true, expectedParticipantId: first.participantId };
+  assert.equal((await voice(desktop.token, request)).status, 400);
+  assert.equal((await move()).status, 200);
+  for (const invalid of [
+    { channelId, moved: true }, { channelId, expectedParticipantId: first.participantId },
+    { ...request, moved: false }, { ...request, channelId: 'default' },
+  ]) {
+    assert.equal((await voice(desktop.token, invalid)).status, 400);
+  }
+  const second = (await voice(phone)).body;
+  assert.equal((await move()).status, 200);
+  const late = await voice(desktop.token, request);
+  assert.equal(late.status, 409);
+  assert.equal(late.body.error.code, 'VOICE_REPLACED');
+  assert.equal((await post('sessions/renew', {}, second.sessionToken)).status, 200);
+  const valid = { ...request, expectedParticipantId: second.participantId };
+  const moved = await voice(phone, valid);
+  assert.equal(moved.status, 200);
+  assert.equal(moved.body.channelId, channelId);
+  assert.equal((await voice(phone, valid)).body.error.code, 'VOICE_REPLACED');
+  assert.equal((await post('sessions/renew', {}, moved.body.sessionToken)).status, 200);
+});
+
 test('HTTP local lobby: nickname, private spaces, shared voice call, leave and sign out', async t => {
   const createSecret = crypto.randomUUID();
   const server = await startTestServer({ roomCreateSecret: createSecret, publicBaseUrl: 'https://voice.example.org' });
@@ -242,7 +370,8 @@ test('HTTP local lobby: nickname, private spaces, shared voice call, leave and s
     headers: member, body: { inviteCode },
   });
   assert.equal(joined.status, 200);
-  assert.deepEqual(joined.body, { id, name, role: 'member', memberCount: 2 });
+  assert.deepEqual(joined.body, { id, name, role: 'member', memberCount: 2, totalMembers: 2,
+    inviteRole: 'member', locked: false, joinId: inviteCode });
   const host = await jsonRequest(baseUrl, 'POST', path + '/voice', { headers: owner });
   const call = await jsonRequest(baseUrl, 'POST', path + '/voice', { headers: member });
   assert.equal(host.status, 200);
@@ -296,7 +425,11 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   const initial = await get(base, member.headers);
   assert.equal(initial.body.selfId, member.id);
   assert.equal(initial.body.inviteCode, undefined);
-  assert.deepEqual(initial.body.channels, [{ id: 'default', name: '大厅', isDefault: true, voiceCount: 0 }]);
+  assert.equal(initial.body.joinId, inviteCode);
+  assert.deepEqual(initial.body.channels.map((c: { kind: string }) => c.kind), ['voice', 'text']);
+  assert.deepEqual(initial.body.channels[0], { id: 'default', name: '大厅', isDefault: true, voiceCount: 0,
+    kind: 'voice', access: 'member', roles: [], writeAccess: 'member', writeRoles: [],
+    allowed: true, canWrite: true, locked: false, unlocked: true });
   assert.equal((await get(base, outside.headers)).status, 404);
   const promote = await post(base + '/members', { action: 'admin', userId: mod.id, enabled: true }, owner.headers);
   assert.equal(promote.status, 200);

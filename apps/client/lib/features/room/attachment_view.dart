@@ -1,3 +1,5 @@
+import 'dart:async';
+import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math' as math;
@@ -35,6 +37,58 @@ String _fileName(String name) {
   return base;
 }
 
+// Private channel images are never put into Flutter's global image cache.
+// Even a tiny compressed file can describe a very large bitmap.
+Future<({ui.Image image, bool animated})> _firstFrame(
+  Uint8List data,
+  int edge,
+) async {
+  ui.ImmutableBuffer? buffer;
+  ui.ImageDescriptor? descriptor;
+  ui.Codec? codec;
+  try {
+    buffer = await ui.ImmutableBuffer.fromUint8List(data);
+    descriptor = await ui.ImageDescriptor.encoded(buffer);
+    final w = descriptor.width, h = descriptor.height;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || w * h > 16777216) {
+      throw const FormatException('图片尺寸过大，无法在这里预览。');
+    }
+    final scale = math.min(1.0, edge / math.max(w, h));
+    codec = await descriptor.instantiateCodec(
+      targetWidth: math.max(1, (w * scale).round()),
+      targetHeight: math.max(1, (h * scale).round()),
+    );
+    final frame = await codec.getNextFrame();
+    return (image: frame.image, animated: codec.frameCount > 1);
+  } finally {
+    codec?.dispose();
+    descriptor?.dispose();
+    buffer?.dispose();
+  }
+}
+
+// Limit both authenticated transfers and simultaneous image decodes. Queued
+// tiles are checked again after scrolling, a channel switch or revocation.
+class _ImageQueue {
+  static final _queue = Queue<Future<void> Function()>();
+  static int _running = 0;
+  static void add(Future<void> Function() work) {
+    _queue.add(work);
+    _next();
+  }
+
+  static void _next() {
+    if (_running >= 2 || _queue.isEmpty) return;
+    _running++;
+    unawaited(
+      _queue.removeFirst()().whenComplete(() {
+        _running--;
+        _next();
+      }),
+    );
+  }
+}
+
 class SharedFileTile extends StatefulWidget {
   const SharedFileTile({
     super.key,
@@ -54,6 +108,48 @@ class SharedFileTile extends StatefulWidget {
 class _SharedFileTileState extends State<SharedFileTile> {
   bool _busy = false, _saved = false;
   String? _error;
+  ui.Image? _thumb;
+  bool _unavailable = false;
+  int _request = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadImage();
+  }
+
+  void _loadImage() {
+    final revision = ++_request;
+    _thumb?.dispose();
+    _thumb = null;
+    _unavailable = false;
+    final source = widget;
+    if (!source.file.image) return;
+    _ImageQueue.add(() async {
+      if (!mounted || revision != _request) return;
+      try {
+        final data = await source.client.download(source.channel, source.file);
+        if (!mounted || revision != _request) return;
+        final decoded = await _firstFrame(data, 768);
+        if (!mounted || revision != _request) {
+          decoded.image.dispose();
+          return;
+        }
+        setState(() => _thumb = decoded.image);
+      } catch (_) {
+        if (mounted && revision == _request) {
+          setState(() => _unavailable = true);
+        }
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _request++;
+    _thumb?.dispose();
+    super.dispose();
+  }
 
   bool _sameFile(SharedFileTile other) =>
       mounted &&
@@ -65,6 +161,7 @@ class _SharedFileTileState extends State<SharedFileTile> {
   void didUpdateWidget(SharedFileTile oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!_sameFile(oldWidget)) {
+      _loadImage();
       _busy = _saved = false;
       _error = null;
     }
@@ -99,6 +196,12 @@ class _SharedFileTileState extends State<SharedFileTile> {
       if (_sameFile(source)) _saved = true;
     } catch (e) {
       if (_sameFile(source)) {
+        if (e is ApiException && [401, 403, 404].contains(e.statusCode)) {
+          _request++;
+          _thumb?.dispose();
+          _thumb = null;
+          _unavailable = true;
+        }
         _error = switch (e) {
           ApiException(statusCode: 401 || 403 || 404) => '当前无法访问此附件。',
           FileSystemException() => '无法写入，请换个位置保存。',
@@ -147,6 +250,50 @@ class _SharedFileTileState extends State<SharedFileTile> {
         mainAxisSize: MainAxisSize.min,
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (file.image) ...[
+            if (_unavailable)
+              TextButton.icon(
+                onPressed: () => setState(_loadImage),
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('图片加载失败，点此重试'),
+              )
+            else if (_thumb == null)
+              const SizedBox(
+                height: 106,
+                child: Center(
+                  child: SizedBox.square(
+                    dimension: 22,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                ),
+              )
+            else
+              Semantics(
+                button: true,
+                label: '放大图片 $name',
+                child: InkWell(
+                  onTap: _busy ? null : () => _open(preview: true),
+                  borderRadius: BorderRadius.circular(8),
+                  child: ClipRRect(
+                    borderRadius: BorderRadius.circular(8),
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        maxWidth: 372,
+                        maxHeight: 242,
+                      ),
+                      child: RawImage(
+                        key: ValueKey('inline-${file.id}'),
+                        image: _thumb,
+                        fit: BoxFit.contain,
+                        width: _thumb!.width.toDouble(),
+                        height: _thumb!.height.toDouble(),
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            const SizedBox(height: 8),
+          ],
           Row(
             children: [
               Icon(icon, color: dreamLilac, size: 24),
@@ -268,42 +415,20 @@ class _PreviewState extends State<_Preview> {
   }
 
   Future<void> _decodeImage() async {
-    ui.ImmutableBuffer? buffer;
-    ui.ImageDescriptor? descriptor;
-    ui.Codec? codec;
     try {
-      buffer = await ui.ImmutableBuffer.fromUint8List(widget.data);
-      descriptor = await ui.ImageDescriptor.encoded(buffer);
-      if (!mounted) return;
-      final w = descriptor.width, h = descriptor.height;
-      if (w <= 0 || h <= 0 || w > 8192 || h > 8192 || w * h > 16777216) {
-        setState(() => _error = '图片尺寸过大，无法在这里预览。');
-        return;
-      }
-      // Do not put private attachments in Flutter's global image cache.
-      // Decode just one frame, capped at 2048 pixels on the longer edge.
-      final scale = math.min(1.0, 2048 / math.max(w, h));
-      codec = await descriptor.instantiateCodec(
-        targetWidth: math.max(1, (w * scale).round()),
-        targetHeight: math.max(1, (h * scale).round()),
-      );
-      if (!mounted) return;
-      final animated = codec.frameCount > 1;
-      final frame = await codec.getNextFrame();
+      final decoded = await _firstFrame(widget.data, 2048);
       if (!mounted) {
-        frame.image.dispose();
+        decoded.image.dispose();
         return;
       }
       setState(() {
-        _animated = animated;
-        _image = frame.image;
+        _animated = decoded.animated;
+        _image = decoded.image;
       });
+    } on FormatException catch (e) {
+      if (mounted) setState(() => _error = e.message);
     } catch (_) {
       if (mounted) setState(() => _error = '无法读取这张图片。');
-    } finally {
-      codec?.dispose();
-      descriptor?.dispose();
-      buffer?.dispose();
     }
   }
 

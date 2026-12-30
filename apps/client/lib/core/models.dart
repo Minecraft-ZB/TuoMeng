@@ -10,7 +10,10 @@ enum VoiceInputMode {
 enum VoiceQuality {
   economy('省流', 24),
   standard('标准', 48),
-  high('高清', 96);
+  high('高清', 96),
+  enhanced('高清+', 128),
+  ultra('超清', 192),
+  maximum('最高', 320);
 
   const VoiceQuality(this.label, this.kbps);
   final String label;
@@ -26,6 +29,7 @@ enum ApiErrorCode {
   forbiddenHostOnly('FORBIDDEN_HOST_ONLY'),
   roomLocked('ROOM_LOCKED'),
   participantKicked('PARTICIPANT_KICKED'),
+  voiceReplaced('VOICE_REPLACED'),
   roomNotFound('ROOM_NOT_FOUND'),
   inviteInvalidOrRevoked('INVITE_INVALID_OR_REVOKED'),
   roomFull('ROOM_FULL'),
@@ -60,6 +64,7 @@ enum ApiErrorCode {
       ApiErrorCode.forbiddenHostOnly => '只有房主才能执行这项管理操作',
       ApiErrorCode.roomLocked => '房间已被房主锁定，暂时无法加入新成员',
       ApiErrorCode.participantKicked => '你已被房主移出该房间，无法再次加入',
+      ApiErrorCode.voiceReplaced => '你的账号已在另一台设备加入语音，此设备已退出通话。',
       ApiErrorCode.roomNotFound => '房间不存在或已关闭',
       ApiErrorCode.inviteInvalidOrRevoked => '邀请码无效或已被房主撤销',
       ApiErrorCode.roomFull => '房间人数已满，请稍后再试或新建房间',

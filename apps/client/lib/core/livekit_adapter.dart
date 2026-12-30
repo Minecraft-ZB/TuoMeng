@@ -6,6 +6,7 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 
 import 'direct_voice.dart';
 import 'livekit_microphone.dart';
+import 'local_voice_activity.dart';
 import 'models.dart';
 import 'rtc_network_metrics.dart';
 
@@ -133,6 +134,31 @@ class RealLiveKitAdapter
         !track.muted &&
         track.mediaStreamTrack.enabled &&
         track.sender != null;
+  }
+
+  /// Read only the already-published local sender. A switched input or a
+  /// queued mute invalidates the sample even if the SDK returns it later.
+  Future<double?> localMicrophoneLevel() async {
+    final room = _room;
+    if (room == null || !isMicrophoneLive) return null;
+    final local = room.localParticipant!;
+    final track = local
+        .getTrackPublicationBySource(lk.TrackSource.microphone)
+        ?.track;
+    final sender = track?.sender;
+    final trackId = track?.mediaStreamTrack.id;
+    if (sender == null || trackId == null) return null;
+    final reports = await sender.getStats();
+    final current = local
+        .getTrackPublicationBySource(lk.TrackSource.microphone)
+        ?.track;
+    if (!_current(room) ||
+        !isMicrophoneLive ||
+        !identical(current?.sender, sender) ||
+        current?.mediaStreamTrack.id != trackId) {
+      return null;
+    }
+    return microphoneLevel(reports, trackId);
   }
 
   bool _canPublish(lk.Room room, lk.LocalParticipant local) {

@@ -390,7 +390,7 @@ class _RoomPageState extends State<RoomPage> {
       builder: (context, _) {
         if (ctrl.session == null) return const SizedBox.shrink();
         final notice = ctrl.errorMessage ?? ctrl.statusMessage;
-        return Scaffold(
+        final page = Scaffold(
           backgroundColor: nightBase,
           body: SafeArea(
             child: LayoutBuilder(
@@ -519,6 +519,37 @@ class _RoomPageState extends State<RoomPage> {
                 );
               },
             ),
+          ),
+        );
+        final lobby = widget.lobby;
+        if (lobby == null || !ctrl.isSpaceCall) return page;
+        // Tie the notice to this room's lifetime. A disconnect removes it
+        // immediately and can never leave a dialog over the next room.
+        return ListenableBuilder(
+          listenable: lobby,
+          child: page,
+          builder: (context, child) => Stack(
+            fit: StackFit.expand,
+            children: [
+              child!,
+              if (lobby.firstVoiceMuted &&
+                  ctrl.connectionPhase == RoomConnectionPhase.connected) ...[
+                const ModalBarrier(dismissible: false, color: Color(0xb3070d1c)),
+                AlertDialog(
+                  key: const Key('first_voice_notice'),
+                  scrollable: true,
+                  icon: const Icon(Icons.mic_off_rounded, size: 38, color: dreamMint),
+                  title: const Text('首次进服，已为你闭麦'),
+                  content: Text('你已进入「${lobby.activeSpace?.name ?? '服务器'}」。现在可以听到大家说话，其他人听不到你。准备好后，点下方的麦克风按钮解除静音。'),
+                  actions: [
+                    FilledButton(
+                      onPressed: lobby.acknowledgeFirstVoice,
+                      child: const Text('知道了，保持闭麦'),
+                    ),
+                  ],
+                ),
+              ],
+            ],
           ),
         );
       },
@@ -752,7 +783,7 @@ class _MemberCard extends StatelessWidget {
       ],
     );
     return AnimatedContainer(
-      duration: const Duration(milliseconds: 170),
+      duration: Duration(milliseconds: speaking ? 35 : 150),
       decoration: BoxDecoration(
         gradient: LinearGradient(
           begin: Alignment.topLeft,

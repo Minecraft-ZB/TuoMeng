@@ -264,7 +264,7 @@ class _ChannelChatState extends State<ChannelChat> {
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
-            if (!small)
+            if (!small && widget.title.isNotEmpty)
               Padding(
                 padding: const EdgeInsets.fromLTRB(15, 14, 12, 3),
                 child: Text(
@@ -281,7 +281,7 @@ class _ChannelChatState extends State<ChannelChat> {
               Padding(
                 padding: EdgeInsets.fromLTRB(14, small ? 3 : 0, 10, 6),
                 child: const Text(
-                  '长期保存 · 新加入的成员也能看到历史',
+                  '长期保存 · 有频道权限的新老成员均可查看历史',
                   style: TextStyle(color: starlight, fontSize: 11),
                 ),
               ),
@@ -303,6 +303,13 @@ class _ChannelChatState extends State<ChannelChat> {
                       controller: _scroll,
                       reverse: true,
                       key: const Key('channel_history'),
+                      findChildIndexCallback: (key) {
+                        if (key is! ValueKey<int>) return null;
+                        final index = messages.indexWhere(
+                          (m) => m.id == key.value,
+                        );
+                        return index < 0 ? null : messages.length - index - 1;
+                      },
                       padding: const EdgeInsets.symmetric(vertical: 5),
                       itemCount: messages.length + (_more ? 1 : 0),
                       itemBuilder: (context, i) => i == messages.length

@@ -570,9 +570,17 @@ void main() {
     );
   }
 
+  for (final guest in [false,true]) {
   testWidgets(
-    'login without an address, create a space, join voice and retain membership',
+    guest ? 'protected invitation, first voice visit starts muted, next visit is recognized'
+          : 'login without an address, create a space, join voice and retain membership',
     (tester) async {
+      // The fake desktop has no native audio runner to answer asynchronous
+      // playback reference requests after a fast back-to-back reconnect.
+      const audio = MethodChannel('tuomeng/windows_audio');
+      final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(audio, (call) async => false);
+      addTearDown(() => messenger.setMockMethodCallHandler(audio, null));
       tester.view.physicalSize = const Size(1200, 820);
       tester.view.devicePixelRatio = 1.0;
       addTearDown(tester.view.resetPhysicalSize);
@@ -597,12 +605,13 @@ void main() {
               },
             );
         const user = {'nickname': '艾丽丝', 'id': 'user-A'};
-        const space = {
+        final space = {
           'id': 'space-a',
           'name': '周五开黑车队',
-          'role': 'owner',
+          'role': guest ? 'member' : 'owner',
           'memberCount': 1,
-          'inviteCode': 'TS-TEST-0001',
+          if (guest) 'joinId': 'TS-TEST-0001' else 'inviteCode': 'TS-TEST-0001',
+          'locked': guest,
         };
         if (request.url.path == '/api/v1/auth/options') {
           return jsonResp({
@@ -621,6 +630,10 @@ void main() {
               ? jsonResp({'user': user, 'spaces': []}, 200)
               : jsonResp(space, 201);
         }
+        if (request.url.path == '/api/v1/spaces/join') {
+          expect(jsonDecode(request.body), {'inviteCode':'TS-TEST-0001', 'password':'demo guest'});
+          return jsonResp(space, 200);
+        }
         if (request.url.path == '/api/v1/spaces/space-a') {
           return jsonResp({
             ...space,
@@ -636,7 +649,7 @@ void main() {
             'members': [
               {
                 ...user,
-                'role': 'owner',
+                'role': guest ? 'member' : 'owner',
                 'participantId': 'p_alice',
                 'channelId': 'default',
               },
@@ -741,18 +754,39 @@ void main() {
       await tester.enterText(find.byKey(const Key('nickname_field')), '艾丽丝');
       await tester.tap(find.byKey(const Key('local_login')));
       await tester.pumpAndSettle();
-      await tester.tap(find.byKey(const Key('create_room_button')));
+      await tester.tap(find.byKey(Key(guest ? 'join_room_button':'create_room_button')));
       await tester.pumpAndSettle();
       await tester.enterText(
-        find.byKey(const Key('room_name_field')),
-        '周五开黑车队',
+        find.byKey(Key(guest ? 'invite_code_field':'room_name_field')),
+        guest ? 'TS-TEST-0001':'周五开黑车队',
       );
+      if(guest) await tester.enterText(find.byKey(const Key('server_password_field')), 'demo guest');
       await tester.tap(find.byKey(const Key('confirm_entry')));
       await tester.pumpAndSettle();
       expect(roomController.isInRoom, isFalse);
       expect(bridge.deviceQueries, 0);
+      expect(find.text('TS-TEST-0001'), findsOneWidget);
       await tester.tap(find.text('加入语音'));
       await tester.pumpAndSettle();
+      if (guest) {
+        expect(find.byKey(const Key('first_voice_notice')), findsOneWidget);
+        expect(roomController.isManualMuted, isTrue);
+        expect(roomController.isMicActivelyPublishing, isFalse);
+        await roomController.toggleMute();
+        expect(roomController.isManualMuted, isTrue);
+        await tester.tap(find.text('知道了，保持闭麦'));
+        await tester.pumpAndSettle();
+        expect(roomController.isManualMuted, isTrue);
+        await tester.tap(find.byKey(const Key('leave_room_button')));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('加入语音'));
+        await tester.pumpAndSettle();
+        expect(find.byKey(const Key('first_voice_notice')), findsNothing);
+        expect(roomController.isInRoom, isTrue);
+        await roomController.leaveRoom();
+        await tester.pumpAndSettle();
+        return;
+      }
       expect(bridge.deviceQueries, 1);
       expect(roomController.inputDevices.single.id, 'test-mic');
       expect(find.text('更换邀请码'), findsNothing);
@@ -825,6 +859,7 @@ void main() {
       expect(find.text('我的服务器'), findsOneWidget);
     },
   );
+  }
 
   testWidgets(
     'SettingsPage renders AEC/NS/AGC toggles and Windows global PTT presets',

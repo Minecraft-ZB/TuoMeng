@@ -76,7 +76,7 @@ void main() {
       ),
     );
     expect(tester.takeException(), isNull);
-    expect(client.downloads, 0);
+    expect(client.downloads, file.image ? 1 : 0);
   }
 
   // File writes and ui.Codec run off the widget test's fake clock. Let
@@ -193,20 +193,48 @@ void main() {
   Uint8List gif() =>
       base64Decode('R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==');
 
-  testWidgets('an image opens in a zoomable viewer only on request', (
+  testWidgets('images load automatically and enlarge only on request', (
     tester,
   ) async {
     // Even a 4097 x 1 canvas scales to a non-zero height.
     await mount(tester, '图.gif', 'image/gif', gif()..[7] = 0x10);
+    await settleNative(tester);
+    expect(find.byType(InteractiveViewer), findsNothing);
+    final thumb = tester
+        .widget<RawImage>(find.byKey(const ValueKey('inline-file-1')))
+        .image!;
+    expect((thumb.width, thumb.height), (768, 1));
+    expect(client.downloads, 1);
     await preview(tester);
     expect(find.byType(InteractiveViewer), findsOneWidget);
-    final image = tester.widget<RawImage>(find.byType(RawImage)).image!;
+    final image = tester
+        .widget<RawImage>(
+          find.descendant(
+            of: find.byType(InteractiveViewer),
+            matching: find.byType(RawImage),
+          ),
+        )
+        .image!;
     expect((image.width, image.height), (2048, 1));
-    expect(client.downloads, 1);
+    expect(client.downloads, 2);
     await tester.tap(find.byType(CloseButton));
     await tester.pumpAndSettle();
     expect(find.byType(InteractiveViewer), findsNothing);
   });
+
+  testWidgets(
+    'blocked inline viewer removes the image on the next permission check',
+    (tester) async {
+      await mount(tester, '图.gif', 'image/gif', gif());
+      await settleNative(tester);
+      expect(find.byKey(const ValueKey('inline-file-1')), findsOneWidget);
+      client.blocked = true;
+      await preview(tester);
+      expect(find.byKey(const ValueKey('inline-file-1')), findsNothing);
+      expect(find.text('当前无法访问此附件。'), findsOneWidget);
+      expect(find.byType(InteractiveViewer), findsNothing);
+    },
+  );
 
   testWidgets('a compressed GIF with an oversized canvas is not decoded', (
     tester,

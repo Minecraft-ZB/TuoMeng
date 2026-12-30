@@ -121,11 +121,13 @@ export class Lobby {
     }
     if (post && path === '/spaces') {
       const secret = req.headers['x-create-secret'];
-      const name = (await readJsonBody(req)).name;
-      return sendJson(res, 201, this.spaces.create(actor, name, typeof secret === 'string' ? secret : undefined));
+      const { name, password } = await readJsonBody(req);
+      return sendJson(res, 201, await this.spaces.createWithPassword(this.identities.authenticate(token), name,
+        typeof secret === 'string' ? secret : undefined, password));
     }
     if (post && path === '/spaces/join') {
-      return sendJson(res, 200, this.spaces.join(actor, (await readJsonBody(req)).inviteCode));
+      const { inviteCode, password } = await readJsonBody(req);
+      return sendJson(res, 200, await this.spaces.joinWithPassword(this.identities.authenticate(token), inviteCode, password));
     }
     const details = /^\/spaces\/([a-f0-9-]+)$/.exec(path);
     if (req.method === 'GET' && details) {
@@ -165,12 +167,17 @@ export class Lobby {
         }
       }
     }
-    const action = /^\/spaces\/([a-f0-9-]+)\/(voice|rotate|leave|channels|members)$/.exec(path);
+    const action = /^\/spaces\/([a-f0-9-]+)\/(voice|rotate|leave|channels|members|settings|delete)$/.exec(path);
     if (post && action) {
       const id = action[1]!;
       const body = await readJsonBody(req);
       const current = this.identities.authenticate(token);
-      if (action[2] === 'voice') return sendJson(res, 200, await this.spaces.voice(current, id, ctx, body.channelId));
+      if (action[2] === 'settings') return sendJson(res, 200, await this.spaces.settings(current, id, body));
+      if (action[2] === 'delete') return sendJson(res, 200, await this.spaces.deleteSpace(current, id, body.confirmName));
+      if (action[2] === 'voice') {
+        return sendJson(res, 200, await this.spaces.voice(current, id, ctx, body.channelId,
+          { expectedParticipantId: body.expectedParticipantId, moved: body.moved }));
+      }
       if (action[2] === 'channels') return sendJson(res, 200, await this.spaces.changeChannel(current, id, body));
       if (action[2] === 'members') return sendJson(res, 200, await this.spaces.changeMember(current, id, body));
       if (action[2] === 'rotate') return sendJson(res, 200, this.spaces.rotate(current, id));

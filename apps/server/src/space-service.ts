@@ -5,6 +5,7 @@ import { Errors } from './errors.js';
 import type { RequestEndpointContext, RoomJoinResult, RoomService } from './room-service.js';
 import { generateInviteCode, timingSafeStringEqual } from './security.js';
 import { SpaceChat } from './space-chat.js';
+import { permits, SpacePolicy, type SpaceRole } from './space-policy.js';
 
 export type Actor = { id: string; nickname: string };
 export interface Space {
@@ -12,6 +13,10 @@ export interface Space {
   name: string;
   role: 'owner' | 'admin' | 'member';
   inviteCode?: string;
+  joinId?: string;
+  inviteRole: SpaceRole;
+  locked: boolean;
+  totalMembers: number;
   memberCount: number;
 }
 
@@ -22,6 +27,7 @@ type Action = Record<string, unknown>;
 // pending moves always belong to a particular live RoomService participant.
 export class SpaceService {
   private readonly pending = new Map<string, Promise<void>>();
+  private readonly policy: SpacePolicy;
   public readonly chat: SpaceChat;
 
   constructor(
@@ -73,10 +79,12 @@ export class SpaceService {
     `);
     this.chat = new SpaceChat(db, (actor, spaceId, channelId, write) => {
       const member = this.requireMember(spaceId, actor.id);
-      this.requireChannel(spaceId, channelId);
-      if (write && member.text_muted) throw Errors.forbiddenHostOnly('你已被文字禁言，不能发送消息或附件');
-      return { textMuted: Boolean(member.text_muted) };
+      const channel = this.authorizeChannel(spaceId, channelId, actor.id, member.role as SpaceRole);
+      const textMuted = Boolean(member.text_muted) || !channel.canWrite;
+      if (write && textMuted) throw Errors.forbiddenHostOnly('你没有权限在该频道发送消息或附件');
+      return { textMuted };
     });
+    this.policy = new SpacePolicy(db);
     rooms.onSpaceMute = async (spaceId, host, target, muted) => {
       await this.changeMember({ id: host.clientId, nickname: host.nickname }, spaceId,
         { action: 'voiceMute', userId: target.clientId, enabled: muted });
@@ -89,16 +97,22 @@ export class SpaceService {
 
   private lookup(actor: Actor, spaceId?: string): Space[] {
     const rows = this.db.prepare(`
-      SELECT s.id, s.name, m.role, s.invite_code,
+      SELECT s.id, s.name, m.role, s.invite_code, a.invite_role, a.password_digest IS NOT NULL AS locked,
+             (SELECT count(*) FROM space_visitors WHERE space_id = s.id) AS visitor_count,
              (SELECT count(*) FROM space_roster WHERE space_id = s.id AND blocked = 0) AS member_count
       FROM space_roster m JOIN spaces s ON s.id = m.space_id
+      JOIN space_settings a ON a.space_id = s.id
       WHERE m.actor_id = ? AND m.blocked = 0 AND (? IS NULL OR m.space_id = ?) ORDER BY m.joined
     `).all(actor.id, spaceId ?? null, spaceId ?? null);
     return rows.map(row => ({
       id: String(row.id),
       name: String(row.name),
       memberCount: Number(row.member_count),
+      totalMembers: Number(row.visitor_count),
+      locked: !!row.locked,
+      inviteRole: row.invite_role as SpaceRole,
       role: row.role as Space['role'],
+      ...(permits(row.role as SpaceRole, row.invite_role as SpaceRole, [], []) ? { joinId: String(row.invite_code) } : {}),
       ...(row.role === 'owner' ? { inviteCode: String(row.invite_code) } : {}),
     }));
   }
@@ -126,14 +140,26 @@ export class SpaceService {
     return { id, name: String(row.name) };
   }
 
+  private authorizeChannel(spaceId: string, id: unknown, actorId: string, role: SpaceRole, voice = false) {
+    const channel = this.requireChannel(spaceId, id);
+    const status = this.policy.status(spaceId, channel.id, actorId, role);
+    if (voice && status.kind === 'text') throw Errors.invalidInput('文字频道不支持语音通话');
+    if (!status.allowed) throw Errors.forbiddenHostOnly('你的身份不能进入此频道');
+    if (!status.unlocked) throw Errors.roomLocked('请先输入频道密码');
+    return { ...channel, ...status };
+  }
+
   public details(actor: Actor, spaceId: string) {
     const space = this.requireSpace(actor, spaceId);
     const online = this.rooms.spaceVoices(spaceId);
     const counts = new Map<string, number>();
     for (const { channelId } of online.values()) counts.set(channelId, (counts.get(channelId) ?? 0) + 1);
-    const channels = this.db.prepare('SELECT id, name FROM space_channels WHERE space_id = ? ORDER BY rowid')
+    const channels = this.db.prepare(`SELECT c.id, c.name FROM space_channels c
+        LEFT JOIN channel_settings p ON p.space_id = c.space_id AND p.channel_id = c.id
+        WHERE c.space_id = ? ORDER BY coalesce(p.kind, 'voice') = 'text', c.rowid`)
       .all(spaceId).map(row => ({
         id: String(row.id), name: String(row.name),
+        ...this.policy.status(spaceId, String(row.id), actor.id, space.role),
         isDefault: row.id === DEFAULT_CHANNEL, voiceCount: counts.get(String(row.id)) ?? 0,
       }));
     const members = this.db.prepare(`
@@ -142,10 +168,17 @@ export class SpaceService {
       ORDER BY r.blocked, r.joined
     `).all(spaceId, space.role).map(row => ({
       id: String(row.actor_id), nickname: String(row.nickname ?? '梦友'), role: row.role as Space['role'],
+      roles: this.policy.roles(spaceId, String(row.actor_id)),
       voiceMuted: !!row.voice_muted, textMuted: !!row.text_muted, blocked: !!row.blocked,
       ...online.get(String(row.actor_id)),
     }));
-    return { ...space, selfId: actor.id, channels, members };
+    const formerMembers = space.role === 'member' ? [] : this.db.prepare(`
+      SELECT v.actor_id, u.nickname FROM space_visitors v
+      LEFT JOIN identity_users u ON u.id = v.actor_id
+      LEFT JOIN space_members m ON m.space_id = v.space_id AND m.actor_id = v.actor_id
+      WHERE v.space_id = ? AND m.actor_id IS NULL ORDER BY v.rowid
+    `).all(spaceId).map(row => ({ id: String(row.actor_id), nickname: String(row.nickname ?? '梦友') }));
+    return { ...space, selfId: actor.id, channels, members, roles: this.policy.roles(spaceId), formerMembers };
   }
 
   private newInvite(previous?: string): string {
@@ -158,6 +191,16 @@ export class SpaceService {
   }
 
   public create(actor: Actor, name: unknown, createSecret?: string): Space {
+    return this.insertSpace(actor, name, createSecret, null);
+  }
+
+  public async createWithPassword(actor: Actor, name: unknown, secret: string | undefined, password: unknown) {
+    this.validateCreation(name, secret);
+    const digest = password === undefined ? null : await this.policy.passwords.encode(actor.id, password);
+    return this.insertSpace(actor, name, secret, digest);
+  }
+
+  private validateCreation(name: unknown, createSecret?: string): asserts name is string {
     if (this.config.roomCreateSecret &&
         (typeof createSecret !== 'string' ||
           !timingSafeStringEqual(createSecret, this.config.roomCreateSecret))) {
@@ -167,29 +210,53 @@ export class SpaceService {
         /[\u0000-\u001f\u007f]/.test(name)) {
       throw Errors.invalidInput('服务器名称需为 1～40 个字符，且不能包含控制字符');
     }
+  }
+
+  private insertSpace(actor: Actor, name: unknown, secret: string | undefined, digest: string | null) {
+    this.validateCreation(name, secret);
     const id = randomUUID();
-    this.db.exec('BEGIN IMMEDIATE');
-    try {
+    this.policy.atomic(() => {
       this.db.prepare('INSERT INTO spaces (id, name, owner_id, invite_code) VALUES (?, ?, ?, ?)')
         .run(id, name.trim(), actor.id, this.newInvite());
       this.db.prepare('INSERT INTO space_members (space_id, actor_id) VALUES (?, ?)').run(id, actor.id);
       this.db.prepare("INSERT INTO space_channels (space_id, id, name) VALUES (?, 'default', '大厅')").run(id);
-      this.db.exec('COMMIT');
-    } catch (error) {
-      this.db.exec('ROLLBACK');
-      throw error;
-    }
+      this.policy.initialize(id, 'member', digest);
+    });
     return this.requireSpace(actor, id);
   }
 
   public join(actor: Actor, inviteCode: unknown): Space {
+    const { id, digest, existing } = this.invited(actor, inviteCode);
+    if (!existing && digest) throw Errors.roomLocked('请输入服务器密码');
+    return this.insertMember(actor, id);
+  }
+
+  private invited(actor: Actor, inviteCode: unknown) {
     if (typeof inviteCode !== 'string' || !inviteCode.trim()) {
       throw Errors.invalidInput('请输入服务器邀请码');
     }
-    const space = this.db.prepare('SELECT id FROM spaces WHERE invite_code = ?')
+    const space = this.db.prepare(`SELECT s.id, a.password_digest FROM spaces s
+      JOIN space_settings a ON a.space_id = s.id WHERE s.invite_code = ?`)
       .get(inviteCode.trim().toUpperCase());
     if (!space) throw Errors.inviteInvalidOrRevoked('服务器邀请码无效或已更换');
     const id = String(space.id);
+    const existing = this.db.prepare('SELECT blocked FROM space_roster WHERE space_id = ? AND actor_id = ?')
+      .get(id, actor.id);
+    if (existing?.blocked) throw Errors.participantKicked('你已被此服务器拉黑');
+    return { id, digest: space.password_digest as string | null, existing: !!existing };
+  }
+
+  public async joinWithPassword(actor: Actor, inviteCode: unknown, password: unknown) {
+    const { id, digest, existing } = this.invited(actor, inviteCode);
+    if (!existing && digest) {
+      await this.policy.passwords.verify(actor.id, password, digest, '服务器');
+      const current = this.invited(actor, inviteCode);
+      if (id !== current.id || digest !== current.digest) throw Errors.roomLocked('服务器密码已更改，请重新输入');
+    }
+    return this.insertMember(actor, id);
+  }
+
+  private insertMember(actor: Actor, id: string) {
     this.db.prepare('INSERT OR IGNORE INTO space_members (space_id, actor_id) VALUES (?, ?)')
       .run(id, actor.id);
     return this.requireSpace(actor, id);
@@ -214,13 +281,61 @@ export class SpaceService {
     this.rooms.leaveSpaceVoice(spaceId, actor.id);
   }
 
+  public settings(actor: Actor, spaceId: string, body: Action) {
+    return this.serialize(spaceId, async () => {
+      const space = this.requireSpace(actor, spaceId);
+      if (space.role !== 'owner') throw Errors.forbiddenHostOnly('只有房主可以修改服务器设置');
+      const digest = body.password === undefined ? undefined : await this.policy.passwords.encode(actor.id, body.password);
+      this.policy.atomic(() => {
+        this.policy.change(spaceId, body, digest);
+        // Narrowing invitation rights also invalidates any previously copied ID.
+        if ((space.inviteRole === 'member' && body.inviteRole === 'admin') ||
+            (space.inviteRole !== 'owner' && body.inviteRole === 'owner')) this.rotate(actor, spaceId);
+      });
+      return this.details(actor, spaceId);
+    });
+  }
+
+  public deleteSpace(actor: Actor, spaceId: string, confirmName: unknown) {
+    return this.serialize(spaceId, async () => {
+      const space = this.requireSpace(actor, spaceId);
+      if (space.role !== 'owner') throw Errors.forbiddenHostOnly('只有房主可以删除服务器');
+      if (space.name !== confirmName) throw Errors.invalidInput('请输入完整、准确的服务器名称');
+      if (this.rooms.spaceVoices(spaceId).size) {
+        throw Errors.invalidInput('还有成员在语音中，请等所有人离开通话后再删除');
+      }
+      this.db.prepare('DELETE FROM spaces WHERE id = ? AND owner_id = ?').run(spaceId, actor.id);
+      return { ok: true };
+    });
+  }
+
+  private async unlock(actor: Actor, spaceId: string, body: Action) {
+    const { id } = this.requireChannel(spaceId, body.channelId);
+    const member = this.requireMember(spaceId, actor.id);
+    const state = this.policy.status(spaceId, id, actor.id, member.role as SpaceRole);
+    if (!state.allowed) throw Errors.forbiddenHostOnly('你的身份不能进入此频道');
+    const { digest } = this.policy.channel(spaceId, id);
+    if (!state.unlocked && digest) {
+      await this.policy.passwords.verify(actor.id, body.password, digest, '频道');
+      const current = this.requireMember(spaceId, actor.id);
+      if (!this.policy.status(spaceId, id, actor.id, current.role as SpaceRole).allowed) {
+        throw Errors.forbiddenHostOnly('你的身份不能进入此频道');
+      }
+      this.policy.unlock(spaceId, id, actor.id);
+    }
+    return this.details(actor, spaceId);
+  }
+
   public changeChannel(actor: Actor, spaceId: string, body: Action) {
     return this.serialize(spaceId, async () => {
-      const { role } = this.requireMember(spaceId, actor.id);
+      const role = this.requireMember(spaceId, actor.id).role as SpaceRole;
+      if (body.action === 'unlock') return this.unlock(actor, spaceId, body);
       if (role === 'member') throw Errors.forbiddenHostOnly('只有房主或管理员可以调整频道');
-      const { action, name } = body;
+      const { action } = body;
+      const current = action === 'create' ? null : this.authorizeChannel(spaceId, body.channelId, actor.id, role);
+      if (current && !current.canWrite) throw Errors.forbiddenHostOnly('不能修改无发言权限的频道');
       if (action === 'delete') {
-        const { id } = this.requireChannel(spaceId, body.channelId);
+        const { id } = current!;
         if (id === DEFAULT_CHANNEL) throw Errors.invalidInput('默认频道不能删除');
         for (const voice of this.rooms.spaceVoices(spaceId).values()) {
           if (voice.channelId === id || voice.pendingChannelId === id) {
@@ -234,23 +349,35 @@ export class SpaceService {
           if (body.confirmHistory !== true) throw Errors.invalidInput('请确认一并删除频道内的聊天记录和文件');
         }
         this.db.prepare('DELETE FROM space_channels WHERE space_id = ? AND id = ?').run(spaceId, id);
-      } else if (action === 'create' || action === 'rename') {
+      } else if (action === 'create' || action === 'rename' || action === 'settings') {
+        const name = body.name === undefined && action === 'settings' ? current?.name : body.name;
         if (typeof name !== 'string' || !name.trim() || [...name.trim()].length > 40 ||
             /[\u0000-\u001f\u007f]/.test(name)) {
           throw Errors.invalidInput('频道名需为 1～40 个字，且不能包含控制字符');
         }
-        const id = action === 'create' ? randomUUID() : this.requireChannel(spaceId, body.channelId).id;
+        const id = current?.id ?? randomUUID();
         const existing = this.db.prepare('SELECT id FROM space_channels WHERE space_id = ? AND name = ? COLLATE NOCASE')
           .get(spaceId, name.trim());
         if (existing && existing.id !== id) throw Errors.invalidInput('同名频道已存在');
-        if (action === 'create') {
-          this.db.prepare('INSERT INTO space_channels (space_id, id, name) VALUES (?, ?, ?)')
-            .run(spaceId, id, name.trim());
-        } else {
-          this.db.prepare('UPDATE space_channels SET name = ? WHERE space_id = ? AND id = ?')
-            .run(name.trim(), spaceId, id);
-          this.rooms.renameChannel(spaceId, id, name.trim());
+        const digest = body.password === undefined ? undefined : await this.policy.passwords.encode(actor.id, body.password);
+        if (this.requireMember(spaceId, actor.id).role !== role) throw Errors.forbiddenHostOnly();
+        const policy = this.policy.prepareChannel(spaceId, id, body, digest);
+        if (role !== 'owner' && (policy.access === 'owner' || policy.writeAccess === 'owner')) {
+          throw Errors.forbiddenHostOnly('只有房主可以配置房主专属权限');
         }
+        this.policy.atomic(() => {
+          if (action === 'create') {
+            this.db.prepare('INSERT INTO space_channels (space_id, id, name) VALUES (?, ?, ?)')
+              .run(spaceId, id, name.trim());
+          } else {
+            this.db.prepare('UPDATE space_channels SET name = ? WHERE space_id = ? AND id = ?')
+              .run(name.trim(), spaceId, id);
+          }
+          this.policy.saveChannel(spaceId, id, policy, digest !== undefined);
+          if (digest) this.policy.unlock(spaceId, id, actor.id);
+        });
+        this.rooms.renameChannel(spaceId, id, name.trim());
+        if (action === 'settings' || action === 'rename') await this.reconcileCalls(spaceId);
       } else throw Errors.invalidInput('频道操作无效');
       return this.details(actor, spaceId);
     });
@@ -268,8 +395,13 @@ export class SpaceService {
       }
       if (target.blocked && action !== 'block') throw Errors.invalidInput('请先解除拉黑');
       if (action === 'move') {
-        const channel = this.requireChannel(spaceId, body.channelId);
+        const channel = this.authorizeChannel(spaceId, body.channelId, userId, target.role as SpaceRole, true);
+        this.authorizeChannel(spaceId, channel.id, actor.id, role as SpaceRole, true);
         this.rooms.requestMove(spaceId, userId, channel.id);
+      } else if (action === 'roles') {
+        if (role !== 'owner') throw Errors.forbiddenHostOnly('只有房主可以分配身份');
+        this.policy.assign(spaceId, userId, body.roles);
+        await this.reconcileCalls(spaceId, userId);
       } else {
         if (typeof enabled !== 'boolean') throw Errors.invalidInput('请指定启用或关闭');
         if (action !== 'admin' && action !== 'voiceMute' && action !== 'textMute' && action !== 'block') {
@@ -285,13 +417,35 @@ export class SpaceService {
           'admin = excluded.admin, voice_muted = excluded.voice_muted, ' +
           'text_muted = excluded.text_muted, blocked = excluded.blocked',
         ).run(spaceId, userId, Number(admin), Number(voice), Number(text), Number(blocked));
-        if (blocked) await this.rooms.blockSpaceVoice(spaceId, userId);
-        if (action === 'voiceMute' || action === 'textMute') {
-          await this.rooms.updateSpaceMute(spaceId, userId, voice, text);
-        }
+        if (blocked) {
+          this.policy.forget(spaceId, userId);
+          await this.rooms.blockSpaceVoice(spaceId, userId);
+        } else await this.reconcileCalls(spaceId, userId);
       }
       return this.details(actor, spaceId);
     });
+  }
+
+  private async reconcileCalls(spaceId: string, targetId?: string) {
+    const live = this.rooms.spaceVoices(spaceId);
+    const updated = await Promise.allSettled(Array.from(live, async ([id, voice]) => {
+      if (targetId && id !== targetId) return;
+      const member = this.requireMember(spaceId, id);
+      const state = (channelId: string) => this.policy.status(spaceId, channelId, id, member.role as SpaceRole);
+      const current = state(voice.channelId);
+      if (!current.allowed || !current.unlocked) {
+        await this.rooms.blockSpaceVoice(spaceId, id);
+        return;
+      }
+      if (voice.pendingChannelId) {
+        const next = state(voice.pendingChannelId);
+        if (!next.allowed || !next.unlocked) this.rooms.requestMove(spaceId, id, voice.channelId);
+      }
+      await this.rooms.updateSpaceMute(spaceId, id, !!member.voice_muted || !current.canWrite,
+        !!member.text_muted || !current.canWrite);
+    }));
+    const failed = updated.find(r => r.status === 'rejected');
+    if (failed) throw failed.reason;
   }
 
   private async serialize<T>(spaceId: string, task: () => Promise<T>): Promise<T> {
@@ -307,16 +461,33 @@ export class SpaceService {
   }
 
   public voice(actor: Actor, spaceId: string, ctx: RequestEndpointContext,
-    channelId: unknown = DEFAULT_CHANNEL): Promise<RoomJoinResult> {
+    channelId: unknown = DEFAULT_CHANNEL,
+    transfer: { moved?: unknown; expectedParticipantId?: unknown } = {}): Promise<RoomJoinResult> {
     return this.serialize(spaceId, async () => {
       const member = this.requireMember(spaceId, actor.id);
-      const channel = this.requireChannel(spaceId, channelId);
+      // A delayed server-directed move must never reclaim an account's call
+      // after an explicit join from another device. Check the source and the
+      // intended destination inside the same admission queue as normal joins.
+      const { moved, expectedParticipantId } = transfer;
+      if (moved !== undefined || expectedParticipantId !== undefined) {
+        if (moved !== true || typeof expectedParticipantId !== 'string' || !expectedParticipantId) {
+          throw Errors.invalidInput('自动转移需要指定原通话成员');
+        }
+        const source = this.rooms.spaceVoices(spaceId).get(actor.id);
+        if (source?.participantId !== expectedParticipantId) throw Errors.voiceReplaced();
+        if (!source.pendingChannelId || source.pendingChannelId !== channelId) {
+          throw Errors.invalidInput('频道调动已经更改或取消');
+        }
+      }
+      const channel = this.authorizeChannel(spaceId, channelId, actor.id, member.role as SpaceRole, true);
       const session = await this.rooms.enterSpaceVoice({
         spaceId, channelId: channel.id, owner: member.role === 'owner',
-        voiceMuted: !!member.voice_muted, textMuted: !!member.text_muted,
+        voiceMuted: !!member.voice_muted || !channel.canWrite, textMuted: !!member.text_muted || !channel.canWrite,
       }, channel.name, actor, ctx);
       try {
-        this.requireMember(spaceId, actor.id);
+        const current = this.requireMember(spaceId, actor.id);
+        const now = this.authorizeChannel(spaceId, channelId, actor.id, current.role as SpaceRole, true);
+        if (now.canWrite !== channel.canWrite) throw Errors.roomLocked('频道权限刚刚改变，请重新加入');
       } catch (error) {
         this.rooms.leaveSpaceVoice(spaceId, actor.id);
         throw error;

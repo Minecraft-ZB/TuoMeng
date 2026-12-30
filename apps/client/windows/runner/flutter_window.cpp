@@ -66,6 +66,19 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
         *enabled, id ? *id : std::string{})));
     return;
   }
+  if (call.method_name() == "enableMicrophoneActivity") {
+    const auto* enabled = std::get_if<bool>(call.arguments());
+    if (!enabled) {
+      result->Error("audio_meter", "Expected enabled flag");
+      return;
+    }
+    result->Success(Value(EnableMicrophoneActivity(*enabled)));
+    return;
+  }
+  if (call.method_name() == "takeMicrophoneActivity") {
+    result->Success(Value(TakeMicrophoneActivity()));
+    return;
+  }
   if (call.method_name() == "setMicrophoneGain") {
     const auto* percent = std::get_if<int32_t>(call.arguments());
     if (!percent || *percent < 0 || *percent > 200) {
