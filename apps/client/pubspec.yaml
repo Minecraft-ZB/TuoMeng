@@ -1,0 +1,39 @@
+name: tuomeng
+description: "托梦（TuoMeng）开源低延迟多端语音聊天软件"
+publish_to: 'none'
+
+version: 0.1.0+1
+
+environment:
+  sdk: ">=3.10.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  cupertino_icons: ^1.0.8
+  livekit_client: ^2.4.0
+  flutter_webrtc: ">=0.12.0 <2.0.0"
+  http: ^1.3.0
+  shared_preferences: ^2.5.0
+  cryptography: ^2.7.0
+  crypto: ^3.0.6
+  path_provider: ^2.1.5
+  path: ^1.9.1
+  uuid: ^4.5.1
+  permission_handler: ">=11.3.0 <14.0.0"
+  package_info_plus: ">=8.0.0 <11.0.0"
+  window_manager: ">=0.4.3 <0.8.0"
+  tray_manager: ">=0.3.2 <0.10.0"
+  win32: ">=5.10.0 <7.0.0"
+  ffi: ^2.1.3
+  collection: ^1.19.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true
+  assets:
+    - assets/icons/

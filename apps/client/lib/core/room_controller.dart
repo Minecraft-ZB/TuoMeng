@@ -1,0 +1,1417 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:uuid/uuid.dart';
+
+import '../platform/platform_bridge.dart';
+import 'api_client.dart';
+import 'livekit_adapter.dart';
+import 'mic_policy.dart';
+import 'models.dart';
+import 'profile_store.dart';
+
+/// 托梦语音房间与会话核心控制器。
+///
+/// 职责：
+/// - 管理 profile 持久化配置、建房/进房/续期/断网重连、房主管控；
+/// - 协调真实 LiveKit 通话与 `PlatformBridge` 后台保活/权限/设备/全局 PTT/托盘；
+/// - 严格通过 [VoiceAudioPolicy] 保障“手动静音最高优先级”铁律；
+/// - 维护内存态临时房间聊天（最多 100 条，绝不落盘）与成员状态同步。
+class VoiceRoomController extends ChangeNotifier {
+  VoiceRoomController({
+    required PlatformBridge platformBridge,
+    required ProfileStore profileStore,
+    required TuoMengApiClient apiClient,
+    required LiveKitAdapter liveKitAdapter,
+    Uuid? uuid,
+  })  : _bridge = platformBridge,
+        _profileStore = profileStore,
+        _api = apiClient,
+        _liveKit = liveKitAdapter,
+        _uuid = uuid ?? const Uuid();
+
+  final PlatformBridge _bridge;
+  final ProfileStore _profileStore;
+  final TuoMengApiClient _api;
+  final LiveKitAdapter _liveKit;
+  final Uuid _uuid;
+
+  final VoiceAudioPolicy _policy = VoiceAudioPolicy();
+
+  UserProfileSettings _settings =
+      const UserProfileSettings(clientId: 'initializing');
+  bool _initialized = false;
+  bool _busy = false;
+  String? _statusMessage;
+  String? _errorMessage;
+
+  ServerHealth? _lastHealth;
+  MicPermissionState _micPermission = MicPermissionState.denied;
+  List<PlatformAudioDevice> _audioDevices = const <PlatformAudioDevice>[];
+  AudioOutputRoute _currentOutputRoute = AudioOutputRoute.unknown;
+
+  RoomSessionData? _session;
+  RoomServerSnapshot? _serverSnapshot;
+  RoomConnectionPhase _connectionPhase = RoomConnectionPhase.idle;
+  NetworkMetricsSnapshot _networkMetrics = const NetworkMetricsSnapshot();
+
+  final Set<String> _activeSpeakers = <String>{};
+  final Map<String, LiveKitRemoteParticipantSnapshot> _liveKitRemotes =
+      <String, LiveKitRemoteParticipantSnapshot>{};
+  final Map<String, MemberStateSyncPayload> _remotePeerStates =
+      <String, MemberStateSyncPayload>{};
+  final Map<String, double> _memberVolumes = <String, double>{};
+  final List<ChatMessage> _chatMessages = <ChatMessage>[];
+
+  Timer? _pttReleaseTimer;
+  Timer? _sessionRenewTimer;
+  Timer? _statePollTimer;
+  bool _reconnectingSession = false;
+  bool _disposed = false;
+
+  final List<StreamSubscription<dynamic>> _subscriptions =
+      <StreamSubscription<dynamic>>[];
+
+  PlatformBridge get bridge => _bridge;
+  UserProfileSettings get settings => _settings;
+  bool get initialized => _initialized;
+  bool get isBusy => _busy;
+  String? get statusMessage => _statusMessage;
+  String? get errorMessage => _errorMessage;
+  ServerHealth? get lastHealth => _lastHealth;
+  MicPermissionState get micPermission => _micPermission;
+  List<PlatformAudioDevice> get audioDevices => _audioDevices;
+  AudioOutputRoute get currentOutputRoute => _currentOutputRoute;
+
+  RoomSessionData? get session => _session;
+  RoomServerSnapshot? get serverSnapshot => _serverSnapshot;
+  RoomConnectionPhase get connectionPhase => _connectionPhase;
+  NetworkMetricsSnapshot get networkMetrics => _networkMetrics;
+
+  bool get isInRoom => _session != null;
+  bool get isInActiveCall =>
+      _session != null && _connectionPhase != RoomConnectionPhase.idle;
+  bool get isHost => _session?.isHost == true;
+  bool get isRoomLocked =>
+      _serverSnapshot?.isLocked ?? _session?.isLocked ?? false;
+  bool get isInviteActive =>
+      _serverSnapshot?.inviteActive ?? (_session?.inviteCode != null);
+
+  bool get isManualMuted => _policy.manualMuted;
+  bool get isDeafened => _policy.deafened;
+  bool get isHostMuted => _policy.hostMuted;
+  bool get isInterruptedBySystem => _policy.interruptedBySystem;
+  VoiceInputMode get inputMode => _policy.inputMode;
+  bool get isPttTransmitting => _policy.pttTransmitting;
+  bool get isMicActivelyPublishing => _policy.shouldPublishMicrophone;
+  List<ChatMessage> get chatMessages => List<ChatMessage>.unmodifiable(_chatMessages);
+
+  List<PlatformAudioDevice> get inputDevices => _audioDevices
+      .where((d) => d.kind == AudioDeviceKind.input)
+      .toList(growable: false);
+
+  List<PlatformAudioDevice> get outputDevices => _audioDevices
+      .where((d) => d.kind == AudioDeviceKind.output)
+      .toList(growable: false);
+
+  /// 供房间页面直接渲染的完整成员列表（自己在最前，房主优先）。
+  List<RoomMemberView> get members {
+    final currentSession = _session;
+    if (currentSession == null) {
+      return const <RoomMemberView>[];
+    }
+
+    final map = <String, RoomMemberView>{};
+
+    // 1. 先载入服务端权威成员列表（角色、硬禁麦、昵称）
+    final serverMembers = _serverSnapshot?.members ?? const <ServerRoomMember>[];
+    for (final m in serverMembers) {
+      final isLocal = m.participantId == currentSession.participantId;
+      final lkRemote = _liveKitRemotes[m.participantId];
+      final peerState = _remotePeerStates[m.participantId];
+      map[m.participantId] = RoomMemberView(
+        participantId: m.participantId,
+        nickname: m.nickname,
+        role: m.role,
+        isLocal: isLocal,
+        isSpeaking: _activeSpeakers.contains(m.participantId),
+        isMuted: isLocal
+            ? !_policy.shouldPublishMicrophone
+            : (peerState?.muted ?? lkRemote?.isMuted ?? false),
+        isHostMuted: isLocal ? _policy.hostMuted : m.isHostMuted,
+        isDeafened: isLocal ? _policy.deafened : (peerState?.deafened ?? false),
+        inputMode: isLocal
+            ? _policy.inputMode
+            : (peerState?.inputMode ?? VoiceInputMode.vad),
+        volume: _memberVolumes[m.participantId] ?? 1.0,
+        isLiveKitConnected: isLocal || lkRemote != null,
+      );
+    }
+
+    // 2. 兜底确保本地成员一定存在
+    map.putIfAbsent(
+      currentSession.participantId,
+      () => RoomMemberView(
+        participantId: currentSession.participantId,
+        nickname: currentSession.nickname,
+        role: currentSession.role,
+        isLocal: true,
+        isSpeaking: _activeSpeakers.contains(currentSession.participantId),
+        isMuted: !_policy.shouldPublishMicrophone,
+        isHostMuted: _policy.hostMuted,
+        isDeafened: _policy.deafened,
+        inputMode: _policy.inputMode,
+        volume: 1.0,
+        isLiveKitConnected: true,
+      ),
+    );
+
+    // 3. 补齐 LiveKit 已连入但尚未轮询到的远端成员
+    for (final entry in _liveKitRemotes.entries) {
+      final remote = entry.value;
+      if (!map.containsKey(remote.identity)) {
+        final peerState = _remotePeerStates[remote.identity];
+        map[remote.identity] = RoomMemberView(
+          participantId: remote.identity,
+          nickname: remote.name,
+          role: 'member',
+          isLocal: false,
+          isSpeaking:
+              remote.isSpeaking || _activeSpeakers.contains(remote.identity),
+          isMuted: peerState?.muted ?? remote.isMuted,
+          isHostMuted: false,
+          isDeafened: peerState?.deafened ?? false,
+          inputMode: peerState?.inputMode ?? VoiceInputMode.vad,
+          volume: _memberVolumes[remote.identity] ?? 1.0,
+          isLiveKitConnected: true,
+        );
+      }
+    }
+
+    final list = map.values.toList();
+    list.sort((a, b) {
+      if (a.isLocal != b.isLocal) {
+        return a.isLocal ? -1 : 1;
+      }
+      if (a.isHost != b.isHost) {
+        return a.isHost ? -1 : 1;
+      }
+      return a.nickname.compareTo(b.nickname);
+    });
+    return list;
+  }
+
+  /// 初始化平台桥接、加载 profile 配置并绑定事件流。
+  Future<void> initialize() async {
+    if (_initialized) {
+      return;
+    }
+    await _bridge.initialize();
+    await _bridge.initializeDesktopWindow(title: '托梦');
+
+    _settings = await _profileStore.load();
+    _policy.setInputMode(_settings.inputMode);
+
+    await refreshMicrophonePermission();
+    await refreshAudioDevices();
+
+    _bindPlatformEvents();
+    _bindLiveKitEvents();
+
+    await _syncDesktopTray();
+    _initialized = true;
+    _safeNotify();
+  }
+
+  void _bindPlatformEvents() {
+    _subscriptions.add(
+      _bridge.lifecycleEvents.listen((event) {
+        unawaited(_handlePlatformLifecycleEvent(event));
+      }),
+    );
+    _subscriptions.add(
+      _bridge.pttEvents.listen((event) {
+        unawaited(_handlePttKeyEvent(event));
+      }),
+    );
+    _subscriptions.add(
+      _bridge.trayActions.listen((action) {
+        unawaited(_handleTrayAction(action));
+      }),
+    );
+  }
+
+  void _bindLiveKitEvents() {
+    _subscriptions.add(
+      _liveKit.activeSpeakersStream.listen((ids) {
+        _activeSpeakers
+          ..clear()
+          ..addAll(ids);
+        _safeNotify();
+      }),
+    );
+    _subscriptions.add(
+      _liveKit.remoteParticipantsStream.listen((list) {
+        _liveKitRemotes
+          ..clear()
+          ..addEntries(list.map((p) => MapEntry(p.identity, p)));
+        _safeNotify();
+      }),
+    );
+    _subscriptions.add(
+      _liveKit.dataMessagesStream.listen(_handleIncomingDataMessage),
+    );
+    _subscriptions.add(
+      _liveKit.networkMetricsStream.listen((metrics) {
+        _networkMetrics = metrics;
+        _safeNotify();
+      }),
+    );
+    _subscriptions.add(
+      _liveKit.localHostMutedStream.listen((hostMuted) {
+        unawaited(_handleLocalHostMutedChanged(hostMuted));
+      }),
+    );
+    _subscriptions.add(
+      _liveKit.connectionPhaseStream.listen((phase) {
+        final wasReconnecting =
+            _connectionPhase == RoomConnectionPhase.reconnecting;
+        _connectionPhase = phase;
+        if (wasReconnecting && phase == RoomConnectionPhase.connected) {
+          unawaited(_handleLiveKitReconnected());
+        }
+        _safeNotify();
+      }),
+    );
+    _subscriptions.add(
+      _liveKit.disconnectedStream.listen((info) {
+        unawaited(_handleUnexpectedLiveKitDisconnect(info));
+      }),
+    );
+  }
+
+  void clearMessages() {
+    _errorMessage = null;
+    _statusMessage = null;
+    _safeNotify();
+  }
+
+  Future<void> refreshMicrophonePermission() async {
+    try {
+      _micPermission = await _bridge.checkMicrophonePermission();
+    } catch (_) {
+      _micPermission = MicPermissionState.unsupported;
+    }
+    _safeNotify();
+  }
+
+  Future<MicPermissionState> requestMicrophonePermission() async {
+    _micPermission = await _bridge.requestMicrophonePermission();
+    _safeNotify();
+    return _micPermission;
+  }
+
+  Future<bool> openSystemAppSettings() => _bridge.openAppSettings();
+
+  Future<void> refreshAudioDevices() async {
+    try {
+      _audioDevices = await _bridge.listAudioDevices();
+      _currentOutputRoute = await _bridge.getCurrentAudioOutputRoute();
+    } catch (_) {
+      // 忽略单次枚举失败，不阻塞主流程。
+    }
+    _safeNotify();
+  }
+
+  /// 更新并持久化服务器地址、昵称等基础配置。
+  Future<void> updateConnectionPrefs({
+    String? serverUrl,
+    String? nickname,
+    String? lastRoomName,
+  }) async {
+    final normalizedServer = serverUrl == null
+        ? _settings.serverUrl
+        : (InviteLinkParser.normalizeServerUrl(serverUrl) ?? serverUrl.trim());
+    _settings = _settings.copyWith(
+      serverUrl: normalizedServer,
+      nickname: nickname ?? _settings.nickname,
+      lastRoomName: lastRoomName ?? _settings.lastRoomName,
+    );
+    await _profileStore.save(_settings);
+    _safeNotify();
+  }
+
+  /// 粘贴邀请链接后自动解析并持久化服务器地址，返回提取出的邀请码。
+  Future<InviteLinkPayload?> applyInviteLink(String rawInput) async {
+    final parsed = InviteLinkParser.parse(rawInput);
+    if (parsed == null) {
+      return null;
+    }
+    if (parsed.serverUrl != null && parsed.serverUrl!.isNotEmpty) {
+      _settings = _settings.copyWith(serverUrl: parsed.serverUrl);
+      await _profileStore.save(_settings);
+      _statusMessage = '已从邀请链接自动填入服务器地址与邀请码';
+      _errorMessage = null;
+      _safeNotify();
+    }
+    return parsed;
+  }
+
+  /// 检测服务端 `/healthz`。
+  Future<ServerHealth?> testServerConnection(String rawServerUrl) async {
+    final normalized = InviteLinkParser.normalizeServerUrl(rawServerUrl);
+    if (normalized == null) {
+      _errorMessage = '服务器地址无效，请输入如 http://127.0.0.1:8780 或 https://voice.example.com';
+      _safeNotify();
+      return null;
+    }
+    _busy = true;
+    _errorMessage = null;
+    _statusMessage = null;
+    _safeNotify();
+
+    try {
+      final health = await _api.checkHealth(normalized);
+      _lastHealth = health;
+      _settings = _settings.copyWith(serverUrl: normalized);
+      await _profileStore.save(_settings);
+      _statusMessage = health.livekitReady
+          ? '服务器连接正常（版本 ${health.version}，LiveKit 就绪）'
+          : '服务器已连通（版本 ${health.version}，等待语音内核就绪）';
+      return health;
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      return null;
+    } finally {
+      _busy = false;
+      _safeNotify();
+    }
+  }
+
+  Future<bool> _ensureMicPermissionBeforeJoin() async {
+    var state = await _bridge.checkMicrophonePermission();
+    if (state != MicPermissionState.granted) {
+      state = await _bridge.requestMicrophonePermission();
+    }
+    _micPermission = state;
+    if (state == MicPermissionState.granted ||
+        state == MicPermissionState.unsupported) {
+      return true;
+    }
+    _errorMessage = state == MicPermissionState.permanentlyDenied
+        ? '麦克风权限已被系统永久拒绝，请前往系统设置开启后再进入语音房'
+        : '需要麦克风权限才能进入语音房通话';
+    _safeNotify();
+    return false;
+  }
+
+  /// 创建私有语音房并连入 LiveKit。
+  Future<bool> createRoom({
+    required String serverUrl,
+    required String nickname,
+    String? roomName,
+    String? createSecret,
+  }) async {
+    final normalizedServer = InviteLinkParser.normalizeServerUrl(serverUrl);
+    final trimmedNick = nickname.trim();
+    if (normalizedServer == null) {
+      _errorMessage = '请先填写合法的服务器地址（http:// 或 https://）';
+      _safeNotify();
+      return false;
+    }
+    if (trimmedNick.isEmpty || trimmedNick.length > 24) {
+      _errorMessage = '昵称长度需在 1～24 个字符之间';
+      _safeNotify();
+      return false;
+    }
+    if (!await _ensureMicPermissionBeforeJoin()) {
+      return false;
+    }
+
+    _busy = true;
+    _errorMessage = null;
+    _statusMessage = null;
+    _safeNotify();
+
+    try {
+      final effectiveRoomName =
+          (roomName ?? '').trim().isEmpty ? '托梦小队' : roomName!.trim();
+      _settings = _settings.copyWith(
+        serverUrl: normalizedServer,
+        nickname: trimmedNick,
+        lastRoomName: effectiveRoomName,
+      );
+      await _profileStore.save(_settings);
+
+      final session = await _api.createRoom(
+        serverUrl: normalizedServer,
+        nickname: trimmedNick,
+        clientId: _settings.clientId,
+        roomName: effectiveRoomName,
+        createSecret: createSecret,
+      );
+      await _enterRoomWithSession(session);
+      return true;
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      return false;
+    } catch (e) {
+      _errorMessage = '建立语音连接失败：$e';
+      return false;
+    } finally {
+      _busy = false;
+      _safeNotify();
+    }
+  }
+
+  /// 使用邀请码加入语音房并连入 LiveKit。
+  Future<bool> joinRoom({
+    required String serverUrl,
+    required String inviteCode,
+    required String nickname,
+  }) async {
+    final normalizedServer = InviteLinkParser.normalizeServerUrl(serverUrl);
+    final trimmedNick = nickname.trim();
+    final trimmedCode = inviteCode.trim();
+    if (normalizedServer == null) {
+      _errorMessage = '请先填写合法的服务器地址（http:// 或 https://）';
+      _safeNotify();
+      return false;
+    }
+    if (trimmedCode.isEmpty) {
+      _errorMessage = '请输入或粘贴邀请码';
+      _safeNotify();
+      return false;
+    }
+    if (trimmedNick.isEmpty || trimmedNick.length > 24) {
+      _errorMessage = '昵称长度需在 1～24 个字符之间';
+      _safeNotify();
+      return false;
+    }
+    if (!await _ensureMicPermissionBeforeJoin()) {
+      return false;
+    }
+
+    _busy = true;
+    _errorMessage = null;
+    _statusMessage = null;
+    _safeNotify();
+
+    try {
+      _settings = _settings.copyWith(
+        serverUrl: normalizedServer,
+        nickname: trimmedNick,
+      );
+      await _profileStore.save(_settings);
+
+      final session = await _api.joinRoom(
+        serverUrl: normalizedServer,
+        inviteCode: trimmedCode,
+        nickname: trimmedNick,
+        clientId: _settings.clientId,
+      );
+      await _enterRoomWithSession(session);
+      return true;
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      return false;
+    } catch (e) {
+      _errorMessage = '加入语音房失败：$e';
+      return false;
+    } finally {
+      _busy = false;
+      _safeNotify();
+    }
+  }
+
+  Future<void> _enterRoomWithSession(RoomSessionData session) async {
+    _session = session;
+    _serverSnapshot = null;
+    _chatMessages.clear();
+    _activeSpeakers.clear();
+    _liveKitRemotes.clear();
+    _remotePeerStates.clear();
+    _networkMetrics = const NetworkMetricsSnapshot();
+
+    _policy.resetForLeave();
+    _policy.setInputMode(_settings.inputMode);
+    _policy.setHostMuted(session.isHostMuted);
+
+    await _liveKit.connect(
+      url: session.livekitUrl,
+      token: session.livekitToken,
+      audioProcessing: _settings.audioProcessing,
+      initialMicEnabled: _policy.shouldPublishMicrophone,
+      inputDeviceId: _settings.selectedInputDeviceId,
+      outputDeviceId: _settings.selectedOutputDeviceId,
+    );
+
+    _connectionPhase = RoomConnectionPhase.connected;
+
+    // 启用后台通话保活、Windows 全局 PTT（如处于 PTT 模式）与托盘状态同步。
+    await _bridge.startCallBackgroundSession(_buildNotificationConfig());
+    await _configureGlobalPttIfSupported();
+    await _syncDesktopTray();
+    await _broadcastLocalState();
+
+    // 启动房间状态同步与会话续期定时任务。
+    _scheduleSessionRenewal(session);
+    _startRoomStatePolling();
+    unawaited(refreshRoomState());
+  }
+
+  /// 主动离开房间并释放媒体连接与后台通话保活。
+  Future<void> leaveRoom({String? notice}) async {
+    final current = _session;
+    _cancelTimers();
+    _session = null;
+    _serverSnapshot = null;
+    _connectionPhase = RoomConnectionPhase.idle;
+    _activeSpeakers.clear();
+    _liveKitRemotes.clear();
+    _remotePeerStates.clear();
+    _chatMessages.clear();
+    _networkMetrics = const NetworkMetricsSnapshot();
+    _policy.resetForLeave();
+
+    if (_bridge.supportsGlobalPtt) {
+      await _bridge.configureGlobalPtt(
+        enabled: false,
+        binding: _settings.pttKeyBinding,
+      );
+    }
+
+    await _liveKit.disconnect();
+    await _bridge.stopCallBackgroundSession();
+    await _syncDesktopTray();
+
+    if (current != null && _settings.serverUrl.isNotEmpty) {
+      try {
+        await _api.leaveRoom(
+          serverUrl: _settings.serverUrl,
+          roomId: current.roomId,
+          sessionToken: current.sessionToken,
+        );
+      } catch (_) {
+        // 离房通知失败不影响本地立即退出。
+      }
+    }
+
+    if (notice != null && notice.isNotEmpty) {
+      _statusMessage = notice;
+    }
+    _safeNotify();
+  }
+
+  /// 切换手动静音（最高优先级）。
+  Future<void> toggleMute() async {
+    _pttReleaseTimer?.cancel();
+    _policy.toggleManualMuted();
+    await _applyMicPolicyToLiveKit();
+    await _syncBackgroundAndTray();
+    await _broadcastLocalState();
+    _safeNotify();
+  }
+
+  Future<void> setManualMuted(bool muted) async {
+    _pttReleaseTimer?.cancel();
+    _policy.setManualMuted(muted);
+    await _applyMicPolicyToLiveKit();
+    await _syncBackgroundAndTray();
+    await _broadcastLocalState();
+    _safeNotify();
+  }
+
+  /// 切换闭耳（屏蔽所有远端声音 + 暂停发麦，但不覆写用户的手动静音意图）。
+  Future<void> toggleDeafen() async {
+    _pttReleaseTimer?.cancel();
+    _policy.toggleDeafened();
+    await _applyMicPolicyToLiveKit();
+    await _applyRemoteVolumesToLiveKit();
+    await _syncBackgroundAndTray();
+    await _broadcastLocalState();
+    _safeNotify();
+  }
+
+  /// 切换自由麦（VAD）与按键说话（PTT）。
+  Future<void> setInputMode(VoiceInputMode mode) async {
+    _pttReleaseTimer?.cancel();
+    _policy.setInputMode(mode);
+    _settings = _settings.copyWith(inputMode: mode);
+    await _profileStore.save(_settings);
+    await _configureGlobalPttIfSupported();
+    if (isInRoom) {
+      await _applyMicPolicyToLiveKit();
+      await _broadcastLocalState();
+    }
+    _safeNotify();
+  }
+
+  /// 手动按住/松开界面上的“按住说话”按钮（移动端与桌面兜底共用，带 180ms 松手延尾）。
+  Future<void> setManualPttHeld(bool pressed) async {
+    await _handlePttKeyEvent(
+      PttKeyEvent(
+        pressed: pressed,
+        virtualKeyCode: _settings.pttVirtualKeyCode,
+        timestamp: DateTime.now(),
+      ),
+    );
+  }
+
+  /// 配置 Windows 全局 PTT 热键与松手延尾。
+  Future<void> setPttBinding(PttKeyBinding binding) async {
+    _settings = _settings.copyWith(pttVirtualKeyCode: binding.virtualKeyCode);
+    await _profileStore.save(_settings);
+    await _configureGlobalPttIfSupported();
+    _safeNotify();
+  }
+
+  /// 独立开关 AEC / NS / AGC（若当前处于正常开麦状态则平滑重启采集轨道，若已静音绝不开麦）。
+  Future<void> updateAudioProcessing(AudioProcessingSettings next) async {
+    _settings = _settings.copyWith(audioProcessing: next);
+    await _profileStore.save(_settings);
+    if (isInRoom) {
+      await _applyMicPolicyToLiveKit(
+        forceRestartTrack: _policy.shouldPublishMicrophone,
+      );
+    }
+    _safeNotify();
+  }
+
+  /// 调节单个远端成员音量（0.0 ~ 1.0，即 0% ~ 100%）。
+  Future<void> setMemberVolume(String participantId, double volume) async {
+    final clamped = volume.clamp(0.0, 1.0);
+    _memberVolumes[participantId] = clamped;
+    await _applyRemoteVolumesToLiveKit();
+    _safeNotify();
+  }
+
+  /// 切换桌面音频输入设备（严禁破坏手动静音状态）。
+  Future<void> selectInputDevice(String deviceId) async {
+    final ok = await _bridge.selectAudioInputDevice(deviceId);
+    if (!ok) {
+      return;
+    }
+    _settings = _settings.copyWith(selectedInputDeviceId: deviceId);
+    await _profileStore.save(_settings);
+    await refreshAudioDevices();
+    if (isInRoom) {
+      await _applyMicPolicyToLiveKit(
+        forceRestartTrack: _policy.shouldPublishMicrophone,
+      );
+    }
+    _safeNotify();
+  }
+
+  /// 切换桌面音频输出设备（严禁破坏手动静音状态）。
+  Future<void> selectOutputDevice(String deviceId) async {
+    final ok = await _bridge.selectAudioOutputDevice(deviceId);
+    if (!ok) {
+      return;
+    }
+    _settings = _settings.copyWith(selectedOutputDeviceId: deviceId);
+    await _profileStore.save(_settings);
+    await refreshAudioDevices();
+    _safeNotify();
+  }
+
+  /// 切换移动端输出路由（蓝牙 / 扬声器 / 听筒；严禁破坏手动静音状态）。
+  Future<void> selectAudioOutputRoute(AudioOutputRoute route) async {
+    final ok = await _bridge.setAudioOutputRoute(route);
+    if (ok) {
+      _currentOutputRoute = route;
+      _settings = _settings.copyWith(preferredOutputRoute: route);
+      await _profileStore.save(_settings);
+      _policy.onAudioRouteChanged();
+      if (isInRoom) {
+        await _applyMicPolicyToLiveKit();
+      }
+      _safeNotify();
+    }
+  }
+
+  /// 更新“自动检查更新 / 空闲自动更新”偏好。
+  Future<void> updateAutoUpdatePrefs({
+    bool? autoCheckUpdates,
+    bool? autoUpdateWhenIdle,
+    int? dismissedUpdateBuild,
+  }) async {
+    _settings = _settings.copyWith(
+      autoCheckUpdates: autoCheckUpdates,
+      autoUpdateWhenIdle: autoUpdateWhenIdle,
+      dismissedUpdateBuild: dismissedUpdateBuild,
+    );
+    await _profileStore.save(_settings);
+    _safeNotify();
+  }
+
+  /// 发送房间临时文字聊天（Topic: `tuomeng.chat`，仅内存保留 100 条）。
+  Future<bool> sendChatMessage(String rawText) async {
+    final current = _session;
+    if (current == null) {
+      return false;
+    }
+    final trimmed = rawText.trim();
+    if (trimmed.isEmpty) {
+      return false;
+    }
+    final clipped = trimmed.length > ChatMessage.maxLength
+        ? trimmed.substring(0, ChatMessage.maxLength)
+        : trimmed;
+    final message = ChatMessage(
+      id: _uuid.v4(),
+      senderId: current.participantId,
+      senderName: current.nickname,
+      text: clipped,
+      sentAtMs: DateTime.now().millisecondsSinceEpoch,
+      isLocal: true,
+    );
+    _appendChatMessage(message);
+    _safeNotify();
+    try {
+      await _liveKit.publishData(
+        topic: ChatMessage.topic,
+        payload: message.encodeBytes(),
+        reliable: true,
+      );
+      return true;
+    } catch (_) {
+      _errorMessage = '消息发送失败，请检查网络连接';
+      _safeNotify();
+      return false;
+    }
+  }
+
+  // ==================== 房主管控操作 ====================
+
+  Future<void> toggleRoomLock() async {
+    final current = _session;
+    if (current == null || !current.isHost) {
+      return;
+    }
+    try {
+      final nextLocked = await _api.setRoomLocked(
+        serverUrl: _settings.serverUrl,
+        roomId: current.roomId,
+        sessionToken: current.sessionToken,
+        locked: !isRoomLocked,
+      );
+      _session = current.copyWith(isLocked: nextLocked);
+      _statusMessage = nextLocked ? '已锁定房间，新成员暂不可加入' : '已解锁房间';
+      await refreshRoomState();
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      _safeNotify();
+    }
+  }
+
+  Future<void> rotateInviteCode() async {
+    final current = _session;
+    if (current == null || !current.isHost) {
+      return;
+    }
+    try {
+      final rotated = await _api.rotateInvite(
+        serverUrl: _settings.serverUrl,
+        roomId: current.roomId,
+        sessionToken: current.sessionToken,
+      );
+      _session = current.copyWith(
+        inviteCode: rotated.inviteCode,
+        inviteLink: rotated.inviteLink,
+      );
+      _statusMessage = '已更换新邀请码，旧邀请码立刻失效';
+      await refreshRoomState();
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      _safeNotify();
+    }
+  }
+
+  Future<void> revokeInviteCode() async {
+    final current = _session;
+    if (current == null || !current.isHost) {
+      return;
+    }
+    try {
+      await _api.revokeInvite(
+        serverUrl: _settings.serverUrl,
+        roomId: current.roomId,
+        sessionToken: current.sessionToken,
+      );
+      _session = current.copyWith(
+        clearInviteCode: true,
+        clearInviteLink: true,
+      );
+      _statusMessage = '已撤销邀请码，房内现有成员不受影响';
+      await refreshRoomState();
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      _safeNotify();
+    }
+  }
+
+  Future<void> kickMember(String targetParticipantId) async {
+    final current = _session;
+    if (current == null || !current.isHost) {
+      return;
+    }
+    try {
+      await _api.kickParticipant(
+        serverUrl: _settings.serverUrl,
+        roomId: current.roomId,
+        sessionToken: current.sessionToken,
+        targetParticipantId: targetParticipantId,
+      );
+      _statusMessage = '已将成员移出房间并拉黑本房';
+      await refreshRoomState();
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      _safeNotify();
+    }
+  }
+
+  Future<void> setMemberHostMuted(
+    String targetParticipantId,
+    bool muted,
+  ) async {
+    final current = _session;
+    if (current == null || !current.isHost) {
+      return;
+    }
+    try {
+      await _api.setParticipantHostMuted(
+        serverUrl: _settings.serverUrl,
+        roomId: current.roomId,
+        sessionToken: current.sessionToken,
+        targetParticipantId: targetParticipantId,
+        muted: muted,
+      );
+      _statusMessage = muted ? '已由服务端禁止该成员发言' : '已解除该成员服务端禁麦';
+      await refreshRoomState();
+    } on ApiException catch (e) {
+      _errorMessage = e.displayMessage;
+      _safeNotify();
+    }
+  }
+
+  /// 刷新服务端房间权威状态（角色顺延、锁房、禁麦、邀请状态）。
+  Future<void> refreshRoomState() async {
+    final current = _session;
+    if (current == null || _settings.serverUrl.isEmpty) {
+      return;
+    }
+    try {
+      final snapshot = await _api.getRoomState(
+        serverUrl: _settings.serverUrl,
+        roomId: current.roomId,
+        sessionToken: current.sessionToken,
+      );
+      _serverSnapshot = snapshot;
+      final selfInServer = snapshot.members
+          .where((m) => m.participantId == current.participantId)
+          .firstOrNull;
+      if (selfInServer != null) {
+        final nextInviteCode = snapshot.inviteActive
+            ? (snapshot.inviteCode ?? current.inviteCode)
+            : null;
+        final nextInviteLink = snapshot.inviteActive && nextInviteCode != null
+            ? (current.inviteCode == nextInviteCode &&
+                    current.inviteLink != null
+                ? current.inviteLink
+                : _buildInviteLink(_settings.serverUrl, nextInviteCode))
+            : null;
+        _session = current.copyWith(
+          roomName: snapshot.roomName,
+          role: selfInServer.role,
+          isLocked: snapshot.isLocked,
+          isHostMuted: selfInServer.isHostMuted,
+          inviteCode: nextInviteCode,
+          clearInviteCode: !snapshot.inviteActive,
+          inviteLink: nextInviteLink,
+          clearInviteLink: !snapshot.inviteActive,
+        );
+        if (_policy.hostMuted != selfInServer.isHostMuted) {
+          await _handleLocalHostMutedChanged(selfInServer.isHostMuted);
+        }
+      }
+      _safeNotify();
+    } on ApiException catch (e) {
+      if (e.code == ApiErrorCode.participantKicked ||
+          e.code == ApiErrorCode.roomNotFound ||
+          e.code == ApiErrorCode.unauthorized) {
+        await leaveRoom(notice: e.displayMessage);
+      }
+    } catch (_) {
+      // 轮询瞬时失败不中断通话。
+    }
+  }
+
+  // ==================== 内部事件与重连处理 ====================
+
+  Future<void> _handlePttKeyEvent(PttKeyEvent event) async {
+    if (!isInRoom || _policy.inputMode != VoiceInputMode.ptt) {
+      return;
+    }
+    if (event.isErrorSafeMute) {
+      _pttReleaseTimer?.cancel();
+      _policy.triggerSafeMute();
+      await _applyMicPolicyToLiveKit();
+      await _syncBackgroundAndTray();
+      await _broadcastLocalState();
+      _errorMessage = event.errorMessage ?? '按键说话监听异常，已自动安全静音防止误开麦';
+      _safeNotify();
+      return;
+    }
+
+    if (event.pressed) {
+      _pttReleaseTimer?.cancel();
+      if (!_policy.pttTransmitting) {
+        _policy.setPttTransmitting(true);
+        await _applyMicPolicyToLiveKit();
+        _safeNotify();
+      }
+    } else {
+      _pttReleaseTimer?.cancel();
+      final delayMs = _settings.pttReleaseDelayMs;
+      if (delayMs <= 0) {
+        _policy.setPttTransmitting(false);
+        await _applyMicPolicyToLiveKit();
+        _safeNotify();
+      } else {
+        _pttReleaseTimer = Timer(Duration(milliseconds: delayMs), () {
+          if (_disposed) {
+            return;
+          }
+          _policy.setPttTransmitting(false);
+          unawaited(_applyMicPolicyToLiveKit());
+          _safeNotify();
+        });
+      }
+    }
+  }
+
+  Future<void> _handlePlatformLifecycleEvent(CallLifecycleEvent event) async {
+    switch (event.type) {
+      case CallLifecycleEventType.audioInterruptionBegan:
+      case CallLifecycleEventType.phoneCallStarted:
+        _pttReleaseTimer?.cancel();
+        _policy.onSystemInterruptionBegan();
+        if (isInRoom) {
+          await _applyMicPolicyToLiveKit();
+          await _applyRemoteVolumesToLiveKit();
+          await _syncBackgroundAndTray();
+        }
+        _safeNotify();
+
+      case CallLifecycleEventType.audioInterruptionEnded:
+      case CallLifecycleEventType.phoneCallEnded:
+        // 关键铁律：中断结束绝不清除 manualMuted！
+        _policy.onSystemInterruptionEnded();
+        if (isInRoom && event.shouldResumeAudio) {
+          await _applyMicPolicyToLiveKit();
+          await _applyRemoteVolumesToLiveKit();
+          await _syncBackgroundAndTray();
+        }
+        _safeNotify();
+
+      case CallLifecycleEventType.audioRouteChanged:
+        // 关键铁律：换耳机/切蓝牙绝不清除 manualMuted！
+        _policy.onAudioRouteChanged();
+        if (event.activeRoute != null) {
+          _currentOutputRoute = event.activeRoute!;
+        }
+        await refreshAudioDevices();
+        if (isInRoom) {
+          await _applyMicPolicyToLiveKit();
+          await _applyRemoteVolumesToLiveKit();
+        }
+        _safeNotify();
+
+      case CallLifecycleEventType.audioDeviceLost:
+        // 输入设备丢失自动触发安全静音，防止切到其他麦误开麦。
+        _pttReleaseTimer?.cancel();
+        _policy.triggerSafeMute();
+        await refreshAudioDevices();
+        if (isInRoom) {
+          await _applyMicPolicyToLiveKit();
+          await _syncBackgroundAndTray();
+          await _broadcastLocalState();
+          _statusMessage = event.reason ?? '检测到麦克风设备断开，已自动安全静音';
+        }
+        _safeNotify();
+
+      case CallLifecycleEventType.notificationToggleMute:
+        if (isInRoom) {
+          await toggleMute();
+        }
+
+      case CallLifecycleEventType.notificationToggleDeafen:
+        if (isInRoom) {
+          await toggleDeafen();
+        }
+
+      case CallLifecycleEventType.notificationLeaveRoom:
+        if (isInRoom) {
+          await leaveRoom(notice: '已从系统通知栏退出房间');
+        }
+
+      case CallLifecycleEventType.appEnteredBackground:
+      case CallLifecycleEventType.appResumed:
+        if (isInRoom) {
+          await _syncBackgroundAndTray();
+        }
+    }
+  }
+
+  Future<void> _handleTrayAction(TrayActionType action) async {
+    switch (action) {
+      case TrayActionType.toggleMute:
+        await toggleMute();
+      case TrayActionType.toggleDeafen:
+        await toggleDeafen();
+      case TrayActionType.showWindow:
+      case TrayActionType.quitApp:
+        break;
+    }
+  }
+
+  Future<void> _handleLocalHostMutedChanged(bool hostMuted) async {
+    _policy.setHostMuted(hostMuted);
+    if (_session != null) {
+      _session = _session!.copyWith(isHostMuted: hostMuted);
+    }
+    await _applyMicPolicyToLiveKit();
+    await _syncBackgroundAndTray();
+    if (hostMuted) {
+      _statusMessage = '房主已禁止你发言';
+    }
+    _safeNotify();
+  }
+
+  Future<void> _handleLiveKitReconnected() async {
+    // 关键铁律：LiveKit 内置重连恢复后，严禁自动取消用户的手动静音！
+    _policy.onReconnected();
+    await _applyMicPolicyToLiveKit();
+    await _applyRemoteVolumesToLiveKit();
+    await _broadcastLocalState();
+    await _syncBackgroundAndTray();
+    unawaited(refreshRoomState());
+    _safeNotify();
+  }
+
+  Future<void> _handleUnexpectedLiveKitDisconnect(
+    LiveKitDisconnectInfo info,
+  ) async {
+    final current = _session;
+    if (current == null || _reconnectingSession) {
+      return;
+    }
+    if (info.isKicked) {
+      await leaveRoom(notice: '你已被房主移出房间');
+      return;
+    }
+    if (info.isRoomDeleted) {
+      await leaveRoom(notice: '房间已关闭');
+      return;
+    }
+
+    _reconnectingSession = true;
+    _connectionPhase = RoomConnectionPhase.reconnecting;
+    _statusMessage = '网络波动，正在续期凭证并尝试自动重连...';
+    await _syncBackgroundAndTray();
+    _safeNotify();
+
+    try {
+      const delays = <Duration>[
+        Duration(seconds: 1),
+        Duration(seconds: 3),
+        Duration(seconds: 6),
+      ];
+      for (final delay in delays) {
+        if (_session == null || _disposed) {
+          return;
+        }
+        await Future<void>.delayed(delay);
+        final active = _session;
+        if (active == null || _disposed) {
+          return;
+        }
+        try {
+          final renewed = await _api.renewSession(
+            serverUrl: _settings.serverUrl,
+            sessionToken: active.sessionToken,
+            fallbackNickname: active.nickname,
+          );
+          _session = active.copyWith(
+            roomName: renewed.roomName,
+            role: renewed.role,
+            isLocked: renewed.isLocked,
+            isHostMuted: renewed.isHostMuted,
+            sessionToken: renewed.sessionToken,
+            sessionExpiresAt: renewed.sessionExpiresAt,
+            livekitUrl: renewed.livekitUrl,
+            livekitToken: renewed.livekitToken,
+          );
+          // 关键铁律：重连后严格保留用户手动静音状态！
+          _policy.onReconnected(serverHostMuted: renewed.isHostMuted);
+
+          await _liveKit.connect(
+            url: renewed.livekitUrl,
+            token: renewed.livekitToken,
+            audioProcessing: _settings.audioProcessing,
+            initialMicEnabled: _policy.shouldPublishMicrophone,
+            inputDeviceId: _settings.selectedInputDeviceId,
+            outputDeviceId: _settings.selectedOutputDeviceId,
+          );
+          await _applyRemoteVolumesToLiveKit();
+          await _broadcastLocalState();
+          _scheduleSessionRenewal(_session!);
+          _connectionPhase = RoomConnectionPhase.connected;
+          _statusMessage = '网络已恢复并重新接入语音房';
+          await _syncBackgroundAndTray();
+          unawaited(refreshRoomState());
+          _safeNotify();
+          return;
+        } on ApiException catch (e) {
+          if (e.code == ApiErrorCode.participantKicked ||
+              e.code == ApiErrorCode.roomNotFound ||
+              e.code == ApiErrorCode.unauthorized) {
+            await leaveRoom(notice: e.displayMessage);
+            return;
+          }
+        } catch (_) {
+          // 继续下一次退避重连尝试。
+        }
+      }
+
+      _connectionPhase = RoomConnectionPhase.disconnected;
+      _errorMessage = '重连语音服务失败，请点击离开或检查网络后重新加入';
+      await _syncBackgroundAndTray();
+      _safeNotify();
+    } finally {
+      _reconnectingSession = false;
+    }
+  }
+
+  void _handleIncomingDataMessage(LiveKitDataMessage msg) {
+    final current = _session;
+    if (current == null) {
+      return;
+    }
+    if (msg.topic == ChatMessage.topic) {
+      final parsed = ChatMessage.tryDecodeBytes(
+        msg.data,
+        localParticipantId: current.participantId,
+      );
+      if (parsed != null) {
+        _appendChatMessage(parsed);
+        _safeNotify();
+      }
+      return;
+    }
+    if (msg.topic == MemberStateSyncPayload.topic) {
+      final state = MemberStateSyncPayload.tryDecodeBytes(msg.data);
+      if (state != null && state.senderId != current.participantId) {
+        _remotePeerStates[state.senderId] = state;
+        _safeNotify();
+      }
+    }
+  }
+
+  void _appendChatMessage(ChatMessage msg) {
+    if (_chatMessages.any((m) => m.id == msg.id)) {
+      return;
+    }
+    _chatMessages.add(msg);
+    if (_chatMessages.length > ChatMessage.maxMemoryMessages) {
+      _chatMessages.removeRange(
+        0,
+        _chatMessages.length - ChatMessage.maxMemoryMessages,
+      );
+    }
+  }
+
+  Future<void> _applyMicPolicyToLiveKit({
+    bool forceRestartTrack = false,
+  }) async {
+    if (!isInRoom) {
+      return;
+    }
+    try {
+      await _liveKit.setMicrophoneEnabled(
+        _policy.shouldPublishMicrophone,
+        audioProcessing: _settings.audioProcessing,
+        inputDeviceId: _settings.selectedInputDeviceId,
+        forceRestartTrack: forceRestartTrack,
+      );
+    } catch (_) {
+      // 避免音轨瞬时状态错误抛出未捕获异常。
+    }
+  }
+
+  Future<void> _applyRemoteVolumesToLiveKit() async {
+    if (!isInRoom) {
+      return;
+    }
+    await _liveKit.applyRemoteVolumes(
+      participantVolumes: _memberVolumes,
+      deafened: _policy.shouldSilenceRemoteAudio,
+    );
+  }
+
+  Future<void> _broadcastLocalState() async {
+    final current = _session;
+    if (current == null || _connectionPhase != RoomConnectionPhase.connected) {
+      return;
+    }
+    final payload = MemberStateSyncPayload(
+      senderId: current.participantId,
+      muted: _policy.manualMuted || _policy.deafened || _policy.hostMuted,
+      deafened: _policy.deafened,
+      inputMode: _policy.inputMode,
+    );
+    try {
+      await _liveKit.publishData(
+        topic: MemberStateSyncPayload.topic,
+        payload: payload.encodeBytes(),
+        reliable: true,
+      );
+    } catch (_) {}
+  }
+
+  Future<void> _configureGlobalPttIfSupported() async {
+    if (!_bridge.supportsGlobalPtt) {
+      return;
+    }
+    await _bridge.configureGlobalPtt(
+      enabled: isInRoom && _policy.inputMode == VoiceInputMode.ptt,
+      binding: _settings.pttKeyBinding,
+    );
+  }
+
+  CallSessionNotificationConfig _buildNotificationConfig() {
+    final current = _session;
+    final statusText = switch (_connectionPhase) {
+      RoomConnectionPhase.connected => _policy.deafened
+          ? '已闭耳'
+          : (_policy.manualMuted || _policy.hostMuted ? '已静音' : '语音通话中'),
+      RoomConnectionPhase.reconnecting => '正在重连...',
+      RoomConnectionPhase.connecting => '正在连接...',
+      _ => '通话已断开',
+    };
+    return CallSessionNotificationConfig(
+      roomName: current?.roomName ?? '托梦小队',
+      statusText: statusText,
+      isMuted: _policy.manualMuted || _policy.hostMuted,
+      isDeafened: _policy.deafened,
+      memberCount: members.isEmpty ? 1 : members.length,
+    );
+  }
+
+  Future<void> _syncBackgroundAndTray() async {
+    if (isInRoom) {
+      await _bridge.updateCallBackgroundSession(_buildNotificationConfig());
+    }
+    await _syncDesktopTray();
+  }
+
+  Future<void> _syncDesktopTray() async {
+    if (!_bridge.supportsTray) {
+      return;
+    }
+    await _bridge.syncTrayState(
+      inRoom: isInRoom,
+      isMuted: _policy.manualMuted || _policy.hostMuted,
+      isDeafened: _policy.deafened,
+      roomName: _session?.roomName,
+    );
+  }
+
+  void _scheduleSessionRenewal(RoomSessionData session) {
+    _sessionRenewTimer?.cancel();
+    final remaining = session.sessionExpiresAt.difference(DateTime.now().toUtc());
+    final renewAfter = remaining > const Duration(minutes: 2)
+        ? remaining - const Duration(minutes: 2)
+        : const Duration(seconds: 30);
+    _sessionRenewTimer = Timer(renewAfter, () {
+      unawaited(_performBackgroundSessionRenew());
+    });
+  }
+
+  Future<void> _performBackgroundSessionRenew() async {
+    final current = _session;
+    if (current == null || _disposed || _settings.serverUrl.isEmpty) {
+      return;
+    }
+    try {
+      final renewed = await _api.renewSession(
+        serverUrl: _settings.serverUrl,
+        sessionToken: current.sessionToken,
+        fallbackNickname: current.nickname,
+      );
+      _session = current.copyWith(
+        roomName: renewed.roomName,
+        role: renewed.role,
+        isLocked: renewed.isLocked,
+        isHostMuted: renewed.isHostMuted,
+        sessionToken: renewed.sessionToken,
+        sessionExpiresAt: renewed.sessionExpiresAt,
+        livekitUrl: renewed.livekitUrl,
+        livekitToken: renewed.livekitToken,
+      );
+      _scheduleSessionRenewal(_session!);
+    } on ApiException catch (e) {
+      if (e.code == ApiErrorCode.participantKicked ||
+          e.code == ApiErrorCode.roomNotFound ||
+          e.code == ApiErrorCode.unauthorized) {
+        await leaveRoom(notice: e.displayMessage);
+      }
+    } catch (_) {
+      // 下次重连或定时重试。
+    }
+  }
+
+  void _startRoomStatePolling() {
+    _statePollTimer?.cancel();
+    _statePollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+      if (!_disposed && isInRoom) {
+        unawaited(refreshRoomState());
+      }
+    });
+  }
+
+  void _cancelTimers() {
+    _pttReleaseTimer?.cancel();
+    _pttReleaseTimer = null;
+    _sessionRenewTimer?.cancel();
+    _sessionRenewTimer = null;
+    _statePollTimer?.cancel();
+    _statePollTimer = null;
+  }
+
+  String _buildInviteLink(String serverUrl, String code) {
+    final encodedServer = Uri.encodeQueryComponent(serverUrl);
+    final encodedCode = Uri.encodeQueryComponent(code);
+    return 'tuomeng://join?server=$encodedServer&code=$encodedCode';
+  }
+
+  void _safeNotify() {
+    if (!_disposed) {
+      notifyListeners();
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _cancelTimers();
+    for (final sub in _subscriptions) {
+      unawaited(sub.cancel());
+    }
+    _subscriptions.clear();
+    unawaited(_liveKit.dispose());
+    _api.close();
+    super.dispose();
+  }
+}

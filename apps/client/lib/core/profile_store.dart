@@ -1,0 +1,262 @@
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:path/path.dart' as p;
+import 'package:shared_preferences/shared_preferences.dart';
+import 'package:uuid/uuid.dart';
+
+import '../platform/platform_bridge.dart';
+import 'models.dart';
+
+/// 按 `--profile=<name>` 隔离的本地配置模型。
+///
+/// 严禁硬编码任何私人服务器地址或密钥；默认 `serverUrl` 为空。
+class UserProfileSettings {
+  const UserProfileSettings({
+    required this.clientId,
+    this.serverUrl = '',
+    this.nickname = '',
+    this.lastRoomName = '托梦小队',
+    this.inputMode = VoiceInputMode.vad,
+    this.pttVirtualKeyCode = 0x56,
+    this.pttReleaseDelayMs = 180,
+    this.audioProcessing = const AudioProcessingSettings(),
+    this.selectedInputDeviceId,
+    this.selectedOutputDeviceId,
+    this.preferredOutputRoute = AudioOutputRoute.unknown,
+    this.autoCheckUpdates = true,
+    this.autoUpdateWhenIdle = false,
+    this.dismissedUpdateBuild = 0,
+  });
+
+  final String clientId;
+  final String serverUrl;
+  final String nickname;
+  final String lastRoomName;
+  final VoiceInputMode inputMode;
+  final int pttVirtualKeyCode;
+  final int pttReleaseDelayMs;
+  final AudioProcessingSettings audioProcessing;
+  final String? selectedInputDeviceId;
+  final String? selectedOutputDeviceId;
+  final AudioOutputRoute preferredOutputRoute;
+  final bool autoCheckUpdates;
+  final bool autoUpdateWhenIdle;
+  final int dismissedUpdateBuild;
+
+  PttKeyBinding get pttKeyBinding =>
+      PttKeyBinding.fromVirtualKeyCode(pttVirtualKeyCode);
+
+  UserProfileSettings copyWith({
+    String? clientId,
+    String? serverUrl,
+    String? nickname,
+    String? lastRoomName,
+    VoiceInputMode? inputMode,
+    int? pttVirtualKeyCode,
+    int? pttReleaseDelayMs,
+    AudioProcessingSettings? audioProcessing,
+    String? selectedInputDeviceId,
+    bool clearSelectedInputDevice = false,
+    String? selectedOutputDeviceId,
+    bool clearSelectedOutputDevice = false,
+    AudioOutputRoute? preferredOutputRoute,
+    bool? autoCheckUpdates,
+    bool? autoUpdateWhenIdle,
+    int? dismissedUpdateBuild,
+  }) {
+    return UserProfileSettings(
+      clientId: clientId ?? this.clientId,
+      serverUrl: serverUrl ?? this.serverUrl,
+      nickname: nickname ?? this.nickname,
+      lastRoomName: lastRoomName ?? this.lastRoomName,
+      inputMode: inputMode ?? this.inputMode,
+      pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
+      pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
+      audioProcessing: audioProcessing ?? this.audioProcessing,
+      selectedInputDeviceId: clearSelectedInputDevice
+          ? null
+          : (selectedInputDeviceId ?? this.selectedInputDeviceId),
+      selectedOutputDeviceId: clearSelectedOutputDevice
+          ? null
+          : (selectedOutputDeviceId ?? this.selectedOutputDeviceId),
+      preferredOutputRoute: preferredOutputRoute ?? this.preferredOutputRoute,
+      autoCheckUpdates: autoCheckUpdates ?? this.autoCheckUpdates,
+      autoUpdateWhenIdle: autoUpdateWhenIdle ?? this.autoUpdateWhenIdle,
+      dismissedUpdateBuild: dismissedUpdateBuild ?? this.dismissedUpdateBuild,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'clientId': clientId,
+        'serverUrl': serverUrl,
+        'nickname': nickname,
+        'lastRoomName': lastRoomName,
+        'inputMode': inputMode.name,
+        'pttVirtualKeyCode': pttVirtualKeyCode,
+        'pttReleaseDelayMs': pttReleaseDelayMs,
+        'audioProcessing': audioProcessing.toJson(),
+        'selectedInputDeviceId': selectedInputDeviceId,
+        'selectedOutputDeviceId': selectedOutputDeviceId,
+        'preferredOutputRoute': preferredOutputRoute.name,
+        'autoCheckUpdates': autoCheckUpdates,
+        'autoUpdateWhenIdle': autoUpdateWhenIdle,
+        'dismissedUpdateBuild': dismissedUpdateBuild,
+      };
+
+  static UserProfileSettings fromJson(
+    Map<String, dynamic> json, {
+    required String fallbackClientId,
+  }) {
+    final modeRaw = (json['inputMode'] ?? 'vad').toString();
+    final routeRaw = (json['preferredOutputRoute'] ?? 'unknown').toString();
+    final rawClientId = (json['clientId'] ?? '').toString().trim();
+    return UserProfileSettings(
+      clientId: rawClientId.isNotEmpty ? rawClientId : fallbackClientId,
+      serverUrl: (json['serverUrl'] ?? '').toString(),
+      nickname: (json['nickname'] ?? '').toString(),
+      lastRoomName: (json['lastRoomName'] ?? '托梦小队').toString(),
+      inputMode: modeRaw == 'ptt' ? VoiceInputMode.ptt : VoiceInputMode.vad,
+      pttVirtualKeyCode: (json['pttVirtualKeyCode'] as num?)?.toInt() ??
+          PttKeyBinding.defaultBinding.virtualKeyCode,
+      pttReleaseDelayMs:
+          ((json['pttReleaseDelayMs'] as num?)?.toInt() ?? 180).clamp(0, 1000),
+      audioProcessing: AudioProcessingSettings.fromJson(
+        json['audioProcessing'] is Map<String, dynamic>
+            ? json['audioProcessing'] as Map<String, dynamic>
+            : null,
+      ),
+      selectedInputDeviceId: json['selectedInputDeviceId']?.toString(),
+      selectedOutputDeviceId: json['selectedOutputDeviceId']?.toString(),
+      preferredOutputRoute: AudioOutputRoute.values.firstWhere(
+        (e) => e.name == routeRaw,
+        orElse: () => AudioOutputRoute.unknown,
+      ),
+      autoCheckUpdates: json['autoCheckUpdates'] != false,
+      autoUpdateWhenIdle: json['autoUpdateWhenIdle'] == true,
+      dismissedUpdateBuild:
+          (json['dismissedUpdateBuild'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+/// 配置文件存取接口（便于单测与双开隔离）。
+abstract class ProfileStore {
+  Future<UserProfileSettings> load();
+  Future<void> save(UserProfileSettings settings);
+}
+
+/// 优先按 `--profile=<name>` 独立目录落盘 JSON（避免 Windows 双开抢写同一个 SharedPreferences 文件），
+/// 若目录不可用则自动降级到带 profile 前缀的 SharedPreferences。
+class FileBackedProfileStore implements ProfileStore {
+  FileBackedProfileStore({
+    required PlatformBridge bridge,
+    Uuid? uuid,
+  })  : _bridge = bridge,
+        _uuid = uuid ?? const Uuid();
+
+  final PlatformBridge _bridge;
+  final Uuid _uuid;
+
+  String get _prefsKey => '${_bridge.preferencesKeyPrefix}tuomeng_profile_v1';
+
+  Future<File?> _resolveProfileFile() async {
+    try {
+      final dirPath = await _bridge.getProfileStorageDirectory();
+      if (dirPath.trim().isEmpty) {
+        return null;
+      }
+      final dir = Directory(dirPath);
+      if (!await dir.exists()) {
+        await dir.create(recursive: true);
+      }
+      return File(p.join(dir.path, 'profile_settings.json'));
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
+  Future<UserProfileSettings> load() async {
+    final fallbackId = _uuid.v4();
+    final file = await _resolveProfileFile();
+    if (file != null && await file.exists()) {
+      try {
+        final raw = await file.readAsString();
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          return UserProfileSettings.fromJson(
+            decoded,
+            fallbackClientId: fallbackId,
+          );
+        }
+      } catch (_) {
+        // 文件损坏时继续尝试 SharedPreferences 或初始化默认配置。
+      }
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final raw = prefs.getString(_prefsKey);
+      if (raw != null && raw.isNotEmpty) {
+        final decoded = jsonDecode(raw);
+        if (decoded is Map<String, dynamic>) {
+          final loaded = UserProfileSettings.fromJson(
+            decoded,
+            fallbackClientId: fallbackId,
+          );
+          await save(loaded);
+          return loaded;
+        }
+      }
+    } catch (_) {
+      // 无关紧要，返回新生成的隔离身份配置。
+    }
+
+    final initial = UserProfileSettings(clientId: fallbackId);
+    await save(initial);
+    return initial;
+  }
+
+  @override
+  Future<void> save(UserProfileSettings settings) async {
+    final encoded = jsonEncode(settings.toJson());
+    final file = await _resolveProfileFile();
+    if (file != null) {
+      try {
+        final tmpFile = File('${file.path}.tmp');
+        await tmpFile.writeAsString(encoded, flush: true);
+        if (await file.exists()) {
+          await file.delete();
+        }
+        await tmpFile.rename(file.path);
+        return;
+      } catch (_) {
+        // 退回到 SharedPreferences。
+      }
+    }
+
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      await prefs.setString(_prefsKey, encoded);
+    } catch (_) {
+      // 测试环境或只读环境静默忽略。
+    }
+  }
+}
+
+/// 内存态配置存储（用于自动化单测与 Widget 测试）。
+class InMemoryProfileStore implements ProfileStore {
+  InMemoryProfileStore([UserProfileSettings? initial])
+      : _current = initial ?? const UserProfileSettings(clientId: 'test-client-1');
+
+  UserProfileSettings _current;
+
+  @override
+  Future<UserProfileSettings> load() async => _current;
+
+  @override
+  Future<void> save(UserProfileSettings settings) async {
+    _current = settings;
+  }
+}

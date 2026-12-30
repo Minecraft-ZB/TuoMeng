@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">托梦</string>
+    <string name="tuomeng_voice_channel_name">语音通话保活</string>
+    <string name="tuomeng_voice_channel_description">保持《托梦》在切到游戏、后台运行或锁屏时持续语音通话</string>
+    <string name="tuomeng_default_room_name">托梦小队</string>
+</resources>

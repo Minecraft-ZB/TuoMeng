@@ -1,0 +1,405 @@
+package io.github.minecraftzb.tuomeng
+
+import android.Manifest
+import android.content.ActivityNotFoundException
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import android.util.Log
+import androidx.core.app.ActivityCompat
+import androidx.core.content.ContextCompat
+import io.flutter.embedding.android.FlutterActivity
+import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
+import io.flutter.plugin.common.MethodCall
+import io.flutter.plugin.common.MethodChannel
+
+/**
+ * 《托梦》Android 主入口 Activity，统一挂载平台原生 MethodChannel / EventChannel：
+ * - 麦克风权限检查、请求、永久拒绝识别与跳系统设置页恢复；
+ * - 语音通话前台服务启停与锁屏/后台保活；
+ * - 通信音频焦点、来电打断监听与蓝牙/有线/听筒/扬声器切换；
+ * - Deep Link（tuomeng://join）邀请链接捕获；
+ * - 已验签 APK 的 FileProvider 系统覆盖安装拉起。
+ */
+class MainActivity : FlutterActivity() {
+
+    private lateinit var audioController: TuoMengAudioController
+    private lateinit var apkInstaller: TuoMengApkInstaller
+
+    private var methodChannel: MethodChannel? = null
+    private var eventChannel: EventChannel? = null
+    private var pendingMicPermissionResult: MethodChannel.Result? = null
+    private var pendingDeepLink: String? = null
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        captureDeepLinkFromIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        captureDeepLinkFromIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        TuoMengEventBridge.emitLifecycleEvent(
+            type = "appResumed",
+            reason = "activity_resumed",
+        )
+    }
+
+    override fun onStop() {
+        super.onStop()
+        TuoMengEventBridge.emitLifecycleEvent(
+            type = "appEnteredBackground",
+            reason = "activity_stopped",
+        )
+    }
+
+    override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
+        super.configureFlutterEngine(flutterEngine)
+
+        audioController = TuoMengAudioController(applicationContext)
+        audioController.startMonitoring()
+        apkInstaller = TuoMengApkInstaller(this)
+
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        eventChannel = EventChannel(messenger, EVENT_CHANNEL_NAME).apply {
+            setStreamHandler(TuoMengEventBridge)
+        }
+        methodChannel = MethodChannel(messenger, METHOD_CHANNEL_NAME).apply {
+            setMethodCallHandler(::handleMethodCall)
+        }
+    }
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        methodChannel?.setMethodCallHandler(null)
+        methodChannel = null
+        eventChannel?.setStreamHandler(null)
+        eventChannel = null
+        if (::audioController.isInitialized) {
+            audioController.stopMonitoring()
+        }
+        pendingMicPermissionResult?.success(evaluateMicrophonePermissionState())
+        pendingMicPermissionResult = null
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        when (requestCode) {
+            REQ_RECORD_AUDIO -> {
+                val pending = pendingMicPermissionResult
+                pendingMicPermissionResult = null
+                val granted = grantResults.isNotEmpty() &&
+                    grantResults[0] == PackageManager.PERMISSION_GRANTED
+                val state = if (granted) {
+                    "granted"
+                } else if (ActivityCompat.shouldShowRequestPermissionRationale(
+                        this,
+                        Manifest.permission.RECORD_AUDIO,
+                    )
+                ) {
+                    "denied"
+                } else {
+                    "permanentlyDenied"
+                }
+                pending?.success(state)
+            }
+
+            REQ_AUX_PERMISSIONS -> {
+                // 通知 / 蓝牙连接为可选增强权限，授权结果不阻断通话。
+                if (::audioController.isInitialized) {
+                    TuoMengEventBridge.emitLifecycleEvent(
+                        type = "audioRouteChanged",
+                        reason = "auxiliary_permission_updated",
+                        activeRoute = audioController.getCurrentAudioOutputRoute(),
+                    )
+                }
+            }
+        }
+    }
+
+    private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "checkMicrophonePermission" -> {
+                result.success(evaluateMicrophonePermissionState())
+            }
+
+            "requestMicrophonePermission" -> {
+                handleRequestMicrophonePermission(result)
+            }
+
+            "openAppSettings" -> {
+                result.success(openAppSettingsPage())
+            }
+
+            "startCallBackgroundSession" -> {
+                val roomName = call.argument<String>("roomName")?.trim().orEmpty()
+                val statusText = call.argument<String>("statusText")?.trim().orEmpty()
+                val isMuted = call.argument<Boolean>("isMuted") ?: false
+                val isDeafened = call.argument<Boolean>("isDeafened") ?: false
+                val memberCount = call.argument<Int>("memberCount") ?: 1
+
+                audioController.startCallSession()
+                maybeRequestAuxiliaryCallPermissions()
+
+                val started = TuoMengVoiceService.startOrUpdate(
+                    context = this,
+                    roomName = roomName,
+                    statusText = statusText,
+                    isMuted = isMuted,
+                    isDeafened = isDeafened,
+                    memberCount = memberCount,
+                )
+                result.success(started)
+            }
+
+            "updateCallBackgroundSession" -> {
+                val roomName = call.argument<String>("roomName")?.trim().orEmpty()
+                val statusText = call.argument<String>("statusText")?.trim().orEmpty()
+                val isMuted = call.argument<Boolean>("isMuted") ?: false
+                val isDeafened = call.argument<Boolean>("isDeafened") ?: false
+                val memberCount = call.argument<Int>("memberCount") ?: 1
+
+                val updated = TuoMengVoiceService.startOrUpdate(
+                    context = this,
+                    roomName = roomName,
+                    statusText = statusText,
+                    isMuted = isMuted,
+                    isDeafened = isDeafened,
+                    memberCount = memberCount,
+                )
+                result.success(updated)
+            }
+
+            "stopCallBackgroundSession" -> {
+                TuoMengVoiceService.stop(this)
+                audioController.stopCallSession()
+                result.success(true)
+            }
+
+            "isBackgroundCallActive" -> {
+                result.success(TuoMengVoiceService.isRunning)
+            }
+
+            "listAudioDevices" -> {
+                result.success(audioController.listAudioDevices())
+            }
+
+            "getCurrentAudioOutputRoute" -> {
+                result.success(audioController.getCurrentAudioOutputRoute())
+            }
+
+            "setAudioOutputRoute" -> {
+                val route = call.argument<String>("route").orEmpty()
+                if (route == TuoMengAudioController.ROUTE_BLUETOOTH) {
+                    maybeRequestBluetoothPermissionOnce()
+                }
+                result.success(audioController.setAudioOutputRoute(route))
+            }
+
+            "selectAudioOutputDevice" -> {
+                val deviceId = call.argument<String>("deviceId").orEmpty()
+                result.success(audioController.selectAudioOutputDevice(deviceId))
+            }
+
+            "installApk" -> {
+                val apkPath = call.argument<String>("apkPath")
+                result.success(apkInstaller.installVerifiedApk(apkPath))
+            }
+
+            "openExternalUrl" -> {
+                val url = call.argument<String>("url")
+                result.success(openExternalHttpUrl(url))
+            }
+
+            "getInitialDeepLink" -> {
+                result.success(pendingDeepLink)
+            }
+
+            "consumePendingDeepLink" -> {
+                val link = pendingDeepLink
+                pendingDeepLink = null
+                result.success(link)
+            }
+
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun permissionPrefs() =
+        getSharedPreferences(PREFS_PERMISSIONS, Context.MODE_PRIVATE)
+
+    private fun evaluateMicrophonePermissionState(): String {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return "granted"
+        }
+        val askedBefore = permissionPrefs().getBoolean(KEY_MIC_REQUESTED, false)
+        if (!askedBefore) {
+            return "denied"
+        }
+        return if (ActivityCompat.shouldShowRequestPermissionRationale(
+                this,
+                Manifest.permission.RECORD_AUDIO,
+            )
+        ) {
+            "denied"
+        } else {
+            "permanentlyDenied"
+        }
+    }
+
+    private fun handleRequestMicrophonePermission(result: MethodChannel.Result) {
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            result.success("granted")
+            return
+        }
+
+        // 防止重复并发请求挂起旧 Future
+        pendingMicPermissionResult?.success("denied")
+        pendingMicPermissionResult = result
+
+        permissionPrefs().edit().putBoolean(KEY_MIC_REQUESTED, true).apply()
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.RECORD_AUDIO),
+            REQ_RECORD_AUDIO,
+        )
+    }
+
+    private fun maybeRequestAuxiliaryCallPermissions() {
+        val toRequest = mutableListOf<String>()
+        val prefs = permissionPrefs()
+        val editor = prefs.edit()
+        var dirty = false
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean(KEY_NOTIF_REQUESTED, false)
+        ) {
+            toRequest.add(Manifest.permission.POST_NOTIFICATIONS)
+            editor.putBoolean(KEY_NOTIF_REQUESTED, true)
+            dirty = true
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) !=
+            PackageManager.PERMISSION_GRANTED &&
+            !prefs.getBoolean(KEY_BT_REQUESTED, false)
+        ) {
+            toRequest.add(Manifest.permission.BLUETOOTH_CONNECT)
+            editor.putBoolean(KEY_BT_REQUESTED, true)
+            dirty = true
+        }
+
+        if (dirty) {
+            editor.apply()
+        }
+        if (toRequest.isNotEmpty() && pendingMicPermissionResult == null) {
+            ActivityCompat.requestPermissions(this, toRequest.toTypedArray(), REQ_AUX_PERMISSIONS)
+        }
+    }
+
+    private fun maybeRequestBluetoothPermissionOnce() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.BLUETOOTH_CONNECT) ==
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return
+        }
+        val prefs = permissionPrefs()
+        if (prefs.getBoolean(KEY_BT_REQUESTED, false) || pendingMicPermissionResult != null) {
+            return
+        }
+        prefs.edit().putBoolean(KEY_BT_REQUESTED, true).apply()
+        ActivityCompat.requestPermissions(
+            this,
+            arrayOf(Manifest.permission.BLUETOOTH_CONNECT),
+            REQ_AUX_PERMISSIONS,
+        )
+    }
+
+    private fun openAppSettingsPage(): Boolean {
+        val intent = Intent(
+            Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+            Uri.fromParts("package", packageName, null),
+        ).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Failed to open app settings", e)
+            false
+        }
+    }
+
+    private fun openExternalHttpUrl(rawUrl: String?): Boolean {
+        val trimmed = rawUrl?.trim().orEmpty()
+        if (trimmed.isEmpty()) return false
+        val uri = try {
+            Uri.parse(trimmed)
+        } catch (_: RuntimeException) {
+            return false
+        }
+        val scheme = uri.scheme?.lowercase()
+        if (scheme != "http" && scheme != "https") {
+            return false
+        }
+        val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return try {
+            startActivity(intent)
+            true
+        } catch (e: ActivityNotFoundException) {
+            Log.w(TAG, "No activity available for external URL", e)
+            false
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Failed to open external URL", e)
+            false
+        }
+    }
+
+    private fun captureDeepLinkFromIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW) return
+        val data = intent.data ?: return
+        if (data.scheme.equals("tuomeng", ignoreCase = true) &&
+            data.host.equals("join", ignoreCase = true)
+        ) {
+            pendingDeepLink = data.toString()
+        }
+    }
+
+    companion object {
+        private const val TAG = "TuoMengMainActivity"
+        private const val METHOD_CHANNEL_NAME = "io.github.minecraftzb.tuomeng/platform"
+        private const val EVENT_CHANNEL_NAME = "io.github.minecraftzb.tuomeng/platform_events"
+
+        private const val PREFS_PERMISSIONS = "tuomeng_permission_state"
+        private const val KEY_MIC_REQUESTED = "mic_permission_requested"
+        private const val KEY_NOTIF_REQUESTED = "notif_permission_requested"
+        private const val KEY_BT_REQUESTED = "bt_permission_requested"
+
+        private const val REQ_RECORD_AUDIO = 41101
+        private const val REQ_AUX_PERMISSIONS = 41102
+    }
+}

@@ -1,0 +1,329 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:io';
+
+import 'package:http/http.dart' as http;
+
+import 'models.dart';
+
+/// 托梦房间、邀请、短期凭证与房主管控 HTTP API 客户端（严格对齐 `docs/protocol-v1.md` 第 3 节）。
+class TuoMengApiClient {
+  TuoMengApiClient({
+    http.Client? httpClient,
+    Duration timeout = const Duration(seconds: 12),
+  })  : _http = httpClient ?? http.Client(),
+        _ownsClient = httpClient == null,
+        _timeout = timeout;
+
+  final http.Client _http;
+  final bool _ownsClient;
+  final Duration _timeout;
+
+  void close() {
+    if (_ownsClient) {
+      _http.close();
+    }
+  }
+
+  Uri _buildUri(String serverUrl, String path) {
+    final normalized = InviteLinkParser.normalizeServerUrl(serverUrl);
+    if (normalized == null) {
+      throw const ApiException(
+        code: ApiErrorCode.invalidInput,
+        message: '服务器地址格式无效，请填写以 http:// 或 https:// 开头的地址',
+      );
+    }
+    return Uri.parse('$normalized$path');
+  }
+
+  Future<Map<String, dynamic>> _requestJson(
+    String method,
+    Uri uri, {
+    Map<String, String>? headers,
+    Map<String, Object?>? body,
+  }) async {
+    final mergedHeaders = <String, String>{
+      'Accept': 'application/json',
+      if (body != null) 'Content-Type': 'application/json; charset=utf-8',
+      ...?headers,
+    };
+
+    http.Response response;
+    try {
+      final encoded = body == null ? null : jsonEncode(body);
+      switch (method) {
+        case 'GET':
+          response = await _http.get(uri, headers: mergedHeaders).timeout(_timeout);
+        case 'POST':
+          response = await _http
+              .post(uri, headers: mergedHeaders, body: encoded)
+              .timeout(_timeout);
+        default:
+          throw UnsupportedError('Unsupported HTTP method: $method');
+      }
+    } on TimeoutException {
+      throw const ApiException(
+        code: ApiErrorCode.networkError,
+        message: '连接服务器超时，请检查网络或服务器状态',
+        retryable: true,
+      );
+    } on SocketException {
+      throw const ApiException(
+        code: ApiErrorCode.networkError,
+        message: '无法连接服务器，请检查地址是否正确以及服务是否已启动',
+        retryable: true,
+      );
+    } on http.ClientException catch (e) {
+      throw ApiException(
+        code: ApiErrorCode.networkError,
+        message: '网络请求失败：${e.message}',
+        retryable: true,
+      );
+    }
+
+    Map<String, dynamic> decoded = const <String, dynamic>{};
+    if (response.bodyBytes.isNotEmpty) {
+      try {
+        final parsed = jsonDecode(utf8.decode(response.bodyBytes));
+        if (parsed is Map<String, dynamic>) {
+          decoded = parsed;
+        }
+      } catch (_) {
+        // 非 JSON 响应继续走下方状态码映射。
+      }
+    }
+
+    if (response.statusCode >= 200 && response.statusCode < 300) {
+      return decoded;
+    }
+
+    throw parseErrorResponse(response.statusCode, decoded);
+  }
+
+  /// 将服务端非 2xx JSON 响应统一映射为 [ApiException]。
+  static ApiException parseErrorResponse(
+    int statusCode,
+    Map<String, dynamic> decoded,
+  ) {
+    final errObj = decoded['error'];
+    if (errObj is Map<String, dynamic>) {
+      final code = ApiErrorCode.fromWire(errObj['code']?.toString());
+      final serverMessage = (errObj['message'] ?? '').toString().trim();
+      final retryable = errObj['retryable'] == true ||
+          code == ApiErrorCode.livekitUnavailable ||
+          code == ApiErrorCode.internalError ||
+          code == ApiErrorCode.rateLimited;
+      return ApiException(
+        code: code,
+        message: serverMessage.isNotEmpty ? serverMessage : code.friendlyMessage,
+        statusCode: statusCode,
+        retryable: retryable,
+      );
+    }
+
+    final fallbackCode = switch (statusCode) {
+      400 => ApiErrorCode.invalidInput,
+      401 => ApiErrorCode.unauthorized,
+      403 => ApiErrorCode.forbiddenHostOnly,
+      404 => ApiErrorCode.roomNotFound,
+      409 => ApiErrorCode.roomFull,
+      429 => ApiErrorCode.rateLimited,
+      503 => ApiErrorCode.livekitUnavailable,
+      >= 500 => ApiErrorCode.internalError,
+      _ => ApiErrorCode.unknown,
+    };
+    return ApiException(
+      code: fallbackCode,
+      message: fallbackCode.friendlyMessage,
+      statusCode: statusCode,
+      retryable: statusCode >= 500 || statusCode == 429,
+    );
+  }
+
+  /// `GET /healthz`
+  Future<ServerHealth> checkHealth(String serverUrl) async {
+    final data = await _requestJson('GET', _buildUri(serverUrl, '/healthz'));
+    return ServerHealth.fromJson(data);
+  }
+
+  /// `POST /api/v1/rooms`
+  Future<RoomSessionData> createRoom({
+    required String serverUrl,
+    required String nickname,
+    required String clientId,
+    String? roomName,
+    String? createSecret,
+  }) async {
+    final headers = <String, String>{
+      if (createSecret != null && createSecret.trim().isNotEmpty)
+        'X-Create-Secret': createSecret.trim(),
+    };
+    final body = <String, Object?>{
+      'nickname': nickname.trim(),
+      'clientId': clientId,
+      if (roomName != null && roomName.trim().isNotEmpty)
+        'roomName': roomName.trim(),
+    };
+    final data = await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms'),
+      headers: headers,
+      body: body,
+    );
+    return RoomSessionData.fromJson(data, fallbackNickname: nickname.trim());
+  }
+
+  /// `POST /api/v1/rooms/join`
+  Future<RoomSessionData> joinRoom({
+    required String serverUrl,
+    required String inviteCode,
+    required String nickname,
+    required String clientId,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms/join'),
+      body: <String, Object?>{
+        'inviteCode': inviteCode.trim(),
+        'nickname': nickname.trim(),
+        'clientId': clientId,
+      },
+    );
+    return RoomSessionData.fromJson(data, fallbackNickname: nickname.trim());
+  }
+
+  /// `POST /api/v1/sessions/renew`
+  Future<RoomSessionData> renewSession({
+    required String serverUrl,
+    required String sessionToken,
+    required String fallbackNickname,
+  }) async {
+    final data = await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/sessions/renew'),
+      headers: <String, String>{
+        'Authorization': 'Bearer $sessionToken',
+      },
+    );
+    return RoomSessionData.fromJson(data, fallbackNickname: fallbackNickname);
+  }
+
+  /// `GET /api/v1/rooms/:roomId/state`
+  Future<RoomServerSnapshot> getRoomState({
+    required String serverUrl,
+    required String roomId,
+    required String sessionToken,
+  }) async {
+    final encodedRoom = Uri.encodeComponent(roomId);
+    final data = await _requestJson(
+      'GET',
+      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/state'),
+      headers: <String, String>{
+        'Authorization': 'Bearer $sessionToken',
+      },
+    );
+    return RoomServerSnapshot.fromJson(data);
+  }
+
+  /// `POST /api/v1/rooms/:roomId/leave`
+  Future<void> leaveRoom({
+    required String serverUrl,
+    required String roomId,
+    required String sessionToken,
+  }) async {
+    final encodedRoom = Uri.encodeComponent(roomId);
+    await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/leave'),
+      headers: <String, String>{
+        'Authorization': 'Bearer $sessionToken',
+      },
+    );
+  }
+
+  /// `POST /api/v1/rooms/:roomId/lock`
+  Future<bool> setRoomLocked({
+    required String serverUrl,
+    required String roomId,
+    required String sessionToken,
+    required bool locked,
+  }) async {
+    final encodedRoom = Uri.encodeComponent(roomId);
+    final data = await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/lock'),
+      headers: <String, String>{'Authorization': 'Bearer $sessionToken'},
+      body: <String, Object?>{'locked': locked},
+    );
+    return data['isLocked'] == true;
+  }
+
+  /// `POST /api/v1/rooms/:roomId/invite/rotate`
+  Future<({String inviteCode, String inviteLink})> rotateInvite({
+    required String serverUrl,
+    required String roomId,
+    required String sessionToken,
+  }) async {
+    final encodedRoom = Uri.encodeComponent(roomId);
+    final data = await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/invite/rotate'),
+      headers: <String, String>{'Authorization': 'Bearer $sessionToken'},
+    );
+    return (
+      inviteCode: (data['inviteCode'] ?? '').toString(),
+      inviteLink: (data['inviteLink'] ?? '').toString(),
+    );
+  }
+
+  /// `POST /api/v1/rooms/:roomId/invite/revoke`
+  Future<void> revokeInvite({
+    required String serverUrl,
+    required String roomId,
+    required String sessionToken,
+  }) async {
+    final encodedRoom = Uri.encodeComponent(roomId);
+    await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/invite/revoke'),
+      headers: <String, String>{'Authorization': 'Bearer $sessionToken'},
+    );
+  }
+
+  /// `POST /api/v1/rooms/:roomId/kick`
+  Future<void> kickParticipant({
+    required String serverUrl,
+    required String roomId,
+    required String sessionToken,
+    required String targetParticipantId,
+  }) async {
+    final encodedRoom = Uri.encodeComponent(roomId);
+    await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/kick'),
+      headers: <String, String>{'Authorization': 'Bearer $sessionToken'},
+      body: <String, Object?>{'targetParticipantId': targetParticipantId},
+    );
+  }
+
+  /// `POST /api/v1/rooms/:roomId/mute`
+  Future<bool> setParticipantHostMuted({
+    required String serverUrl,
+    required String roomId,
+    required String sessionToken,
+    required String targetParticipantId,
+    required bool muted,
+  }) async {
+    final encodedRoom = Uri.encodeComponent(roomId);
+    final data = await _requestJson(
+      'POST',
+      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/mute'),
+      headers: <String, String>{'Authorization': 'Bearer $sessionToken'},
+      body: <String, Object?>{
+        'targetParticipantId': targetParticipantId,
+        'muted': muted,
+      },
+    );
+    return data['isHostMuted'] == true;
+  }
+}

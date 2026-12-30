@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  严格限定 FileProvider 仅暴露应用私有存储下的更新安装包子目录，
+  供系统安装器通过临时读权限（FLAG_GRANT_READ_URI_PERMISSION）执行覆盖安装。
+-->
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <cache-path
+        name="tuomeng_updates_cache"
+        path="updates/" />
+    <files-path
+        name="tuomeng_updates_files"
+        path="updates/" />
+    <files-path
+        name="tuomeng_profile_updates"
+        path="profiles/" />
+    <external-files-path
+        name="tuomeng_external_updates"
+        path="updates/" />
+    <external-cache-path
+        name="tuomeng_external_cache_updates"
+        path="updates/" />
+</paths>
