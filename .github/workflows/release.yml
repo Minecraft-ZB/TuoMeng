@@ -248,7 +248,7 @@ jobs:
           if [ -n "$KS_B64" ]; then
             mkdir -p "$RUNNER_TEMP/android-signing"
             KS_PATH="$RUNNER_TEMP/android-signing/${CHANNEL}.jks"
-            printf '%s' "$KS_B64" | tr -d '\r\n \t' | base64 -d > "$KS_PATH"
+            printf '%s' "$KS_B64" | node packaging/updates/prepare-android-signing.mjs "$KS_PATH"
             echo "TUOMENG_ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
             echo "TUOMENG_ANDROID_STORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
             echo "TUOMENG_ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"

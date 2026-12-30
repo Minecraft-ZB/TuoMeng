@@ -200,7 +200,7 @@ jobs:
           if [ -n "$ANDROID_TEST_KEYSTORE_BASE64" ]; then
             mkdir -p "$RUNNER_TEMP/android-test-signing"
             KS_PATH="$RUNNER_TEMP/android-test-signing/test.jks"
-            printf '%s' "$ANDROID_TEST_KEYSTORE_BASE64" | tr -d '\r\n \t' | base64 -d > "$KS_PATH"
+            printf '%s' "$ANDROID_TEST_KEYSTORE_BASE64" | node packaging/updates/prepare-android-signing.mjs "$KS_PATH"
             echo "TUOMENG_ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
             echo "TUOMENG_ANDROID_STORE_PASSWORD=$ANDROID_TEST_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "TUOMENG_ANDROID_KEY_ALIAS=$ANDROID_TEST_KEY_ALIAS" >> "$GITHUB_ENV"

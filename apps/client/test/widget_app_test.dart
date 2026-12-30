@@ -125,6 +125,48 @@ class _WidgetDesktopBridge extends FallbackPlatformBridge {
 }
 
 void main() {
+  test('the private build opens on its service and never shares loopback', () {
+    const base = 'https://voice.example.com';
+    expect(
+      resolveService(
+        'https://old.example.com',
+        platform: 'android',
+        packaged: base,
+      ),
+      base,
+    );
+    expect(resolveService('', platform: 'ios', packaged: ''), isEmpty);
+    expect(resolveService(base, platform: 'ios', packaged: ''), base);
+    final bridge = _WidgetDesktopBridge();
+    final room = VoiceRoomController(
+      platformBridge: bridge,
+      profileStore: InMemoryProfileStore(),
+      apiClient: TuoMengApiClient(),
+      liveKitAdapter: _WidgetFakeLiveKit(),
+    );
+    final lobby = LobbyController(room, vault: _Vault())
+      ..endpoint = resolveService('', platform: 'windows', packaged: '');
+    addTearDown(() async {
+      lobby.dispose();
+      room.dispose();
+      await bridge.dispose();
+    });
+    final owned = Space.fromJson({
+      'id': 's1',
+      'role': 'owner',
+      'name': '小队',
+      'memberCount': 1,
+      'inviteCode': 'TS-TEST-0001',
+    });
+    expect(InviteLinkParser.parse(lobby.shareLink(owned))!.serverUrl, isNull);
+    lobby.inviteBaseUrl = base;
+    final shared = InviteLinkParser.parse(lobby.shareLink(owned))!;
+    expect(shared.inviteCode, owned.invite);
+    expect(shared.serverUrl, base);
+    expect(lobby.acceptsHost(shared.serverUrl), isTrue);
+    expect(lobby.endpoint, 'http://127.0.0.1:8780');
+  });
+
   const providers = {
     'qq': 'https://graph.qq.com/oauth2.0/authorize?state=example',
     'wechat':
