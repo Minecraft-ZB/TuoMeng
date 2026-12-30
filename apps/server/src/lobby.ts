@@ -7,7 +7,7 @@ import { Errors } from './errors.js';
 import { extractBearerToken, readJsonBody, sendJson } from './http-utils.js';
 import { IdentityService } from './identity-service.js';
 import type { RequestEndpointContext, RoomService } from './room-service.js';
-import { SlidingWindowRateLimiter } from './security.js';
+import { SlidingWindowRateLimiter, timingSafeStringEqual } from './security.js';
 import { SpaceService } from './space-service.js';
 
 // The browser receives a fixed result page. Only the initiating application
@@ -61,13 +61,15 @@ export class Lobby {
         return loginPage(res, false);
       }
     }
-    // Keep guest identities out of public and provider-enabled deployments.
-    const local = this.config.devMode && this.config.providers.length === 0;
+    // Official sign-in always supersedes guest or invitation-only sign-in.
+    const local = this.config.providers.length === 0 &&
+      (this.config.devMode || Boolean(this.config.betaPasscode));
     if (req.method === 'GET' && path === '/auth/options') {
       return sendJson(res, 200, {
         service: 'tuomeng-server', providers: this.config.providers.map(p => p.name),
         ...(this.config.publicBaseUrl ? { inviteBaseUrl: this.config.publicBaseUrl } : {}),
-        local, createSecretRequired: Boolean(this.config.roomCreateSecret),
+        local, ...(local && this.config.betaPasscode ? { beta: true } : {}),
+        createSecretRequired: Boolean(this.config.roomCreateSecret),
       });
     }
     if (post && ['/auth/local', '/auth/start', '/spaces', '/spaces/join'].includes(path)) {
@@ -83,7 +85,12 @@ export class Lobby {
     }
     if (post && path === '/auth/local') {
       if (!local) throw Errors.unauthorized('当前服务不支持本地试用');
-      return sendJson(res, 201, this.identities.local((await readJsonBody(req)).nickname));
+      const { nickname, betaCode } = await readJsonBody(req);
+      if (this.config.betaPasscode && (typeof betaCode !== 'string' ||
+          !timingSafeStringEqual(betaCode.trim(), this.config.betaPasscode))) {
+        throw Errors.unauthorized('请填写正确的内测邀请码');
+      }
+      return sendJson(res, 201, this.identities.local(nickname));
     }
 
     const token = extractBearerToken(req);

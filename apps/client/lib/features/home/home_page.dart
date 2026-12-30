@@ -29,6 +29,8 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   final _nickname = TextEditingController();
+  final _betaCode = TextEditingController();
+  String? _loginEndpoint;
   LobbyController get lobby => widget.lobby;
   VoiceRoomController get room => widget.controller;
   bool _loaded = false;
@@ -47,15 +49,35 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     lobby.removeListener(_onReady);
     WidgetsBinding.instance.removeObserver(this);
     _nickname.dispose();
+    _betaCode.dispose();
     super.dispose();
   }
 
   void _onReady() {
     if (!mounted || !room.initialized || lobby.busy) return;
+    if (_loginEndpoint != lobby.endpoint || lobby.savedName != null) {
+      _loginEndpoint = lobby.endpoint;
+      _betaCode.clear();
+    }
     if (!_loaded) {
       _loaded = true;
       _nickname.text = room.settings.nickname;
       _consumeLink();
+    }
+  }
+
+  Future<void> _loginWithNickname() =>
+      lobby.tryLocal(_nickname.text, betaCode: _betaCode.text);
+
+  Future<void> _pasteBetaCode() async {
+    final endpoint = lobby.endpoint;
+    final data = await Clipboard.getData(Clipboard.kTextPlain);
+    if (mounted &&
+        lobby.endpoint == endpoint &&
+        !lobby.busy &&
+        lobby.savedName == null &&
+        data?.text != null) {
+      _betaCode.text = data!.text!.trim();
     }
   }
 
@@ -202,7 +224,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       case 'logout':
         if (await _confirm(
               '退出登录？',
-              lobby.local ? '本地试用身份退出后无法凭同名找回。临时离开请直接关闭应用。' : '这台设备将不再记住本次登录。',
+              lobby.local ? '退出后无法用同一昵称找回账号。临时离开请直接关闭应用。' : '这台设备将不再记住本次登录。',
               '退出登录',
             ) &&
             mounted) {
@@ -382,7 +404,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         TextButton(onPressed: lobby.cancelLogin, child: const Text('取消登录')),
       ] else if (!lobby.ready) ...[
         if (!lobby.busy && room.initialized)
-          if (lobby.endpoint.isEmpty)
+          if (lobby.endpoint.isEmpty && !lobby.fixedService)
             const Text('首次使用，请导入好友分享的完整邀请链接。', textAlign: TextAlign.center)
           else
             OutlinedButton.icon(
@@ -408,8 +430,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             key: const Key('nickname_field'),
             controller: _nickname,
             maxLength: 24,
-            textInputAction: TextInputAction.done,
-            onSubmitted: (s) => lobby.tryLocal(s),
+            textInputAction: lobby.beta
+                ? TextInputAction.next
+                : TextInputAction.done,
+            onSubmitted: lobby.beta ? null : (_) => _loginWithNickname(),
             decoration: const InputDecoration(
               labelText: '昵称',
               hintText: '朋友怎么称呼你？',
@@ -418,18 +442,43 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
           const SizedBox(height: 12),
+          if (lobby.beta) ...[
+            TextField(
+              key: const Key('beta_code_field'),
+              controller: _betaCode,
+              obscureText: true,
+              autocorrect: false,
+              enableSuggestions: false,
+              enableIMEPersonalizedLearning: false,
+              textInputAction: TextInputAction.done,
+              onSubmitted: (_) => _loginWithNickname(),
+              decoration: InputDecoration(
+                labelText: '内测码',
+                hintText: '粘贴服主发来的内测码',
+                prefixIcon: const Icon(Icons.lock_outline),
+                suffixIcon: IconButton(
+                  tooltip: '粘贴内测码',
+                  icon: const Icon(Icons.content_paste),
+                  onPressed: lobby.busy ? null : _pasteBetaCode,
+                ),
+              ),
+            ),
+            const SizedBox(height: 12),
+          ],
           FilledButton(
             key: const Key('local_login'),
-            onPressed: lobby.busy ? null : () => lobby.tryLocal(_nickname.text),
+            onPressed: lobby.busy ? null : _loginWithNickname,
             style: FilledButton.styleFrom(
               minimumSize: const Size.fromHeight(50),
             ),
             child: const Text('进入托梦'),
           ),
           const SizedBox(height: 12),
-          const Text(
-            '本地试用 · 昵称仅供显示，登录在这台设备保留 30 天',
-            style: TextStyle(fontSize: 12, color: _subtle),
+          Text(
+            lobby.beta
+                ? '首次登录需要内测码，30 天内可在本机点头像进入。'
+                : '本地试用 · 昵称仅供显示，登录在这台设备保留 30 天',
+            style: const TextStyle(fontSize: 12, color: _subtle),
             textAlign: TextAlign.center,
           ),
         ],

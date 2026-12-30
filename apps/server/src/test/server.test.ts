@@ -248,6 +248,124 @@ test('HTTP production lobby with no configured provider does not enable local si
   assert.equal(local.body.error.code, 'UNAUTHORIZED');
 });
 
+function productionSettings(): NodeJS.ProcessEnv {
+  const media = crypto.randomUUID();
+  const session = crypto.randomUUID();
+  return {
+    TUOMENG_ALLOW_DEV_DEFAULTS: 'false',
+    TUOMENG_IDENTITY_DB: ':memory:',
+    LOG_REQUESTS: 'false',
+    LIVEKIT_API_KEY: crypto.randomUUID(),
+    LIVEKIT_API_SECRET: media,
+    SESSION_SIGNING_SECRET: session,
+  };
+}
+
+test('beta is opt-in; empty, truncated and placeholder codes fail configuration', () => {
+  const env = productionSettings();
+  assert.equal(loadConfig(env).betaPasscode, undefined);
+  for (const code of ['', '   ', crypto.randomUUID().slice(0, 11), 'replace-with-example']) {
+    assert.throws(() => loadConfig({ ...env, TUOMENG_BETA_PASSCODE: code }), ConfigError);
+  }
+  const min = crypto.randomUUID().slice(0, 12);
+  assert.ok(loadConfig({ ...env, TUOMENG_BETA_PASSCODE: min }).betaPasscode);
+});
+
+test('HTTP beta admits invited users without enabling development or legacy anonymous rooms', async t => {
+  const betaCode = crypto.randomUUID();
+  const server = await startTestServer(loadConfig({
+    ...productionSettings(),
+    TUOMENG_BETA_PASSCODE: betaCode,
+    UPDATES_DIR: path.join(os.tmpdir(), crypto.randomUUID()),
+  }));
+  t.after(() => server.close());
+  const { baseUrl } = server;
+  const health = await jsonRequest(baseUrl, 'GET', '/healthz');
+  assert.equal(health.status, 200);
+  assert.equal(health.body.devMode, false);
+  const updates = await jsonRequest(baseUrl, 'GET', '/api/v1/updates/manifest?channel=test');
+  assert.equal(updates.body.error.code, 'UPDATE_NOT_FOUND');
+  const options = await jsonRequest(baseUrl, 'GET', '/api/v1/auth/options');
+  assert.equal(options.status, 200);
+  assert.equal(options.body.beta, true);
+  assert.equal(options.body.local, true);
+  assert.equal(JSON.stringify(options.body).includes(betaCode), false);
+  for (const body of [{ nickname: '来客' }, { nickname: '来客', betaCode: crypto.randomUUID() }]) {
+    const denied = await jsonRequest(baseUrl, 'POST', '/api/v1/auth/local', { body });
+    assert.equal(denied.status, 401);
+    assert.equal(denied.body.error.code, 'UNAUTHORIZED');
+  }
+  for (const path of ['/api/v1/rooms', '/api/v1/rooms/join', '/api/v1/spaces', '/api/v1/spaces/join']) {
+    const anonymous = await jsonRequest(baseUrl, 'POST', path, {
+      body: { nickname: '来客', clientId: 'mock-user', name: '开黑', inviteCode: 'test' },
+    });
+    assert.equal(anonymous.status, 401);
+  }
+  assert.equal(server.fakeLiveKit.calls.length, 0);
+  const signIn = async (nickname: string) => {
+    const login = await jsonRequest(baseUrl, 'POST', '/api/v1/auth/local', { body: { nickname, betaCode } });
+    assert.equal(login.status, 201);
+    return bearer(login.body.token);
+  };
+  const owner = await signIn('一号');
+  const member = await signIn('二号');
+  const created = await jsonRequest(baseUrl, 'POST', '/api/v1/spaces', {
+    headers: owner, body: { name: '一起开黑' },
+  });
+  assert.equal(created.status, 201);
+  const joined = await jsonRequest(baseUrl, 'POST', '/api/v1/spaces/join', {
+    headers: member, body: { inviteCode: created.body.inviteCode },
+  });
+  assert.equal(joined.status, 200);
+  const route = '/api/v1/spaces/' + created.body.id + '/voice';
+  const host = await jsonRequest(baseUrl, 'POST', route, { headers: owner });
+  const voice = await jsonRequest(baseUrl, 'POST', route, { headers: member });
+  assert.equal(host.status, 200);
+  assert.equal(voice.status, 200);
+  assert.equal(host.body.roomId, voice.body.roomId);
+  const headers = bearer(voice.body.sessionToken);
+  const state = await jsonRequest(baseUrl, 'GET', '/api/v1/rooms/' + voice.body.roomId + '/state', { headers });
+  assert.equal(state.status, 200);
+  assert.equal(state.body.members.length, 2);
+  const renewed = await jsonRequest(baseUrl, 'POST', '/api/v1/sessions/renew', { headers });
+  assert.equal(renewed.status, 200);
+  assert.ok(renewed.body.livekitToken);
+  const left = await jsonRequest(baseUrl, 'POST', '/api/v1/rooms/' + voice.body.roomId + '/leave', { headers });
+  assert.equal(left.status, 200);
+});
+
+test('HTTP beta local sign-in shares the configured attempt limit', async t => {
+  const server = await startTestServer(loadConfig({
+    ...productionSettings(), TUOMENG_BETA_PASSCODE: crypto.randomUUID(), JOIN_RATE_LIMIT_MAX_ATTEMPTS: '1',
+  }));
+  t.after(() => server.close());
+  const tryLogin = () => jsonRequest(server.baseUrl, 'POST', '/api/v1/auth/local', {
+    body: { nickname: '小队员' },
+  });
+  assert.equal((await tryLogin()).status, 401);
+  const limited = await tryLogin();
+  assert.equal(limited.status, 429);
+  assert.ok(limited.headers.get('Retry-After'));
+});
+
+test('HTTP configured social sign-in supersedes beta admission', async t => {
+  const betaCode = crypto.randomUUID();
+  const server = await startTestServer(loadConfig({
+    ...productionSettings(), TUOMENG_BETA_PASSCODE: betaCode,
+    PUBLIC_BASE_URL: 'https://voice.example.com',
+    QQ_APP_ID: 'mock-app', QQ_APP_SECRET: crypto.randomUUID(),
+  }));
+  t.after(() => server.close());
+  const options = await jsonRequest(server.baseUrl, 'GET', '/api/v1/auth/options');
+  assert.deepEqual(options.body.providers, ['qq']);
+  assert.equal(options.body.local, false);
+  assert.equal(options.body.beta, undefined);
+  const login = await jsonRequest(server.baseUrl, 'POST', '/api/v1/auth/local', {
+    body: { nickname: '来客', betaCode },
+  });
+  assert.equal(login.status, 401);
+});
+
 for (const provider of ['qq', 'wechat'] as const) {
   test('HTTP ' + provider + ' mock: sign in, rename, create space and recover it after re-login', async t => {
     // Exercise the actual provider adapter but replace its network transport.

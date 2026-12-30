@@ -162,6 +162,13 @@ async function handleRequest(
     return lobby.handle(req, res, parsedUrl, ctx);
   }
 
+  // Beta participants enter voice through their persistent space. The two
+  // legacy routes accept anonymous identities and are disabled together.
+  if (config.betaPasscode && method === 'POST' &&
+      (pathname === '/api/v1/rooms' || pathname === '/api/v1/rooms/join')) {
+    throw Errors.unauthorized('请使用新版托梦登录后，从服务器列表进入语音');
+  }
+
   // 3. Create room (private invite only; GET /api/v1/rooms is intentionally unsupported)
   if (method === 'POST' && pathname === '/api/v1/rooms') {
     const body = await readJsonBody(req);

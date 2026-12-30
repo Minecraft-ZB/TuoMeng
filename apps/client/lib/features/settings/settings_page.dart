@@ -4,6 +4,7 @@ import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/update_service.dart';
 import '../../platform/platform_bridge.dart';
+import '../../platform/windows_platform.dart';
 import '../update/update_dialog.dart';
 
 /// 音频处理、PTT 热键、设备选择、权限与更新设置页。
@@ -174,22 +175,51 @@ class SettingsPage extends StatelessWidget {
               // 3. 音频设备与输出路由
               _SectionCard(
                 title: '音频设备与输出路由',
-                trailing: IconButton(
-                  tooltip: '刷新设备列表',
-                  onPressed: controller.refreshAudioDevices,
-                  icon: const Icon(Icons.refresh, size: 20),
-                ),
+                trailing: bridge.platformName == 'windows' &&
+                        controller.audioDevices.isEmpty
+                    ? TextButton(
+                        onPressed: controller.refreshAudioDevices,
+                        child: const Text('加载设备'),
+                      )
+                    : IconButton(
+                        tooltip: '刷新设备列表',
+                        onPressed: controller.refreshAudioDevices,
+                        icon: const Icon(Icons.refresh, size: 20),
+                      ),
                 child: Column(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: <Widget>[
+                    if (bridge.platformName == 'windows') ...[
+                      const Text(
+                        '看直播或游戏音量变小？Windows 声音 → 通信 → 不执行任何操作（影响所有通话软件）',
+                      ),
+                      TextButton.icon(
+                        icon: const Icon(Icons.open_in_new, size: 18),
+                        label: const Text('打开 Windows 通信设置'),
+                        onPressed: () async {
+                          final opened = await WindowsPlatformBridge
+                              .openCommunicationsSettings();
+                          if (!opened && context.mounted) {
+                            ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                content: Text('请手动打开控制面板 → 声音 → 通信'),
+                              ),
+                            );
+                          }
+                        },
+                      ),
+                      const SizedBox(height: 8),
+                    ],
                     if (bridge.supportsExplicitAudioDeviceSelection) ...<Widget>[
                       const Text('输入设备（麦克风）',
                           style: TextStyle(fontWeight: FontWeight.w600)),
                       const SizedBox(height: 6),
                       if (controller.inputDevices.isEmpty)
-                        const Text(
-                          '尚未枚举到独立麦克风列表（进入房间或连接耳机后点击刷新）',
-                          style: TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
+                        Text(
+                          bridge.platformName == 'windows'
+                              ? '默认使用系统设备。点击“加载设备”或加入语音后可切换。'
+                              : '尚未枚举到独立麦克风列表（进入房间或连接耳机后点击刷新）',
+                          style: const TextStyle(fontSize: 12, color: Color(0xFF94A3B8)),
                         )
                       else
                         DropdownButtonFormField<String>(

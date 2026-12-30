@@ -1,13 +1,33 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
+import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
 
 import 'models.dart';
 import 'room_controller.dart';
+
+/// Missing means a public build. An invalid file must never silently send a
+/// player to a historical service, so keep the installation locked on error.
+String? _portableService(String executable) {
+  final file = File(p.join(p.dirname(executable), 'tuomeng-endpoint.txt'));
+  try {
+    if (!file.existsSync()) return null;
+    if (file.lengthSync() > 2048) return '';
+    final lines = file.readAsLinesSync();
+    if (lines.length != 1) return '';
+    final raw = lines.single.trim();
+    if (RegExp(r'[\s\\]').hasMatch(raw)) return '';
+    final url = InviteLinkParser.normalizeServerUrl(raw);
+    return url != null && url.startsWith('https://') ? url : '';
+  } on Exception {
+    return '';
+  }
+}
 
 /// The login endpoint belongs to an installation, not to a voice space.
 /// Public builds may be bootstrapped with a host's invitation instead.
@@ -51,11 +71,14 @@ class LobbyController extends ChangeNotifier {
     this.room, {
     this.vault = const LoginVault(),
     this.browser,
+    this.executable,
     this.packaged = const String.fromEnvironment('TUOMENG_DEFAULT_SERVER'),
   });
   final VoiceRoomController room;
   final LoginVault vault;
   final String packaged;
+  final String? executable;
+  String? _portable;
   final Future<bool> Function(Uri uri)? browser;
 
   String endpoint = '';
@@ -82,6 +105,7 @@ class LobbyController extends ChangeNotifier {
   bool busy = false;
   bool ready = false;
   bool local = false;
+  bool beta = false;
   bool requiresSecret = false;
   Set<String> providers = {};
   List<Space> spaces = [];
@@ -93,7 +117,7 @@ class LobbyController extends ChangeNotifier {
   bool _disposed = false;
 
   bool get waiting => _poll != null;
-  bool get fixedService => packaged.trim().isNotEmpty;
+  bool get fixedService => packaged.trim().isNotEmpty || _portable != null;
   String get _key {
     final id = sha256.convert(
       utf8.encode('${room.bridge.profileId}\n$endpoint'),
@@ -127,11 +151,17 @@ class LobbyController extends ChangeNotifier {
   }
 
   Future<void> start() => _run(() async {
-    endpoint = resolveService(
-      room.settings.serverUrl,
-      platform: room.bridge.platformName,
-      packaged: packaged,
-    );
+    final platform = room.bridge.platformName;
+    if (platform == 'windows' && packaged.trim().isEmpty) {
+      _portable = _portableService(executable ?? Platform.resolvedExecutable);
+    }
+    endpoint =
+        _portable ??
+        resolveService(
+          room.settings.serverUrl,
+          platform: platform,
+          packaged: packaged,
+        );
     await _loadLogin();
   });
 
@@ -140,9 +170,13 @@ class LobbyController extends ChangeNotifier {
     inviteBaseUrl = null;
     providers = {};
     local = false;
+    beta = false;
     _token = null;
     savedName = null;
-    if (endpoint.isEmpty) return;
+    if (endpoint.isEmpty) {
+      if (fixedService) error = '托梦连接配置有误，请联系服主更新安装包。';
+      return;
+    }
     try {
       final saved = await vault.read(_key);
       if (saved != null) {
@@ -165,6 +199,7 @@ class LobbyController extends ChangeNotifier {
       );
     }
     local = data['local'] == true;
+    beta = local && data['beta'] == true;
     inviteBaseUrl = InviteLinkParser.normalizeServerUrl(
       data['inviteBaseUrl'] as String?,
     );
@@ -235,16 +270,28 @@ class LobbyController extends ChangeNotifier {
     }
   });
 
-  Future<void> tryLocal(String nickname) => _run(() async {
-    if (!local) return;
-    await _accept(
-      await room.api.lobby(
-        endpoint,
-        'auth/local',
-        body: {'nickname': nickname.trim()},
-      ),
-    );
-  });
+  Future<void> tryLocal(String nickname, {String betaCode = ''}) =>
+      _run(() async {
+        if (!local) return;
+        if (nickname.trim().isEmpty) {
+          error = '请填写昵称。';
+          return;
+        }
+        if (beta && betaCode.trim().isEmpty) {
+          error = '请填写内测码。';
+          return;
+        }
+        await _accept(
+          await room.api.lobby(
+            endpoint,
+            'auth/local',
+            body: {
+              'nickname': nickname.trim(),
+              if (beta) 'betaCode': betaCode.trim(),
+            },
+          ),
+        );
+      });
 
   Future<void> _accept(Map<String, dynamic> result) async {
     _token = result['token'] as String;
@@ -343,6 +390,10 @@ class LobbyController extends ChangeNotifier {
 
   Future<void> join(String raw) => _run(() async {
     final invite = InviteLinkParser.parse(raw);
+    if (beta && invite?.inviteCode.toUpperCase().startsWith('TM-') == true) {
+      error = '旧版 TM 邀请码已停用，请好友发一个 TS 开头的新邀请码。';
+      return;
+    }
     if (invite == null || !acceptsHost(invite.serverUrl)) {
       error = '邀请与当前服务不匹配，请确认发来的邀请。';
       return;

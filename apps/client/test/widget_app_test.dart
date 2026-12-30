@@ -1,10 +1,13 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:path/path.dart' as p;
 import 'package:tuomeng/app.dart';
 import 'package:tuomeng/core/api_client.dart';
 import 'package:tuomeng/core/livekit_adapter.dart';
@@ -13,6 +16,7 @@ import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/profile_store.dart';
 import 'package:tuomeng/core/room_controller.dart';
 import 'package:tuomeng/core/update_service.dart';
+import 'package:tuomeng/features/home/home_page.dart';
 import 'package:tuomeng/features/settings/settings_page.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
 
@@ -114,6 +118,25 @@ class _Vault extends LoginVault {
 class _WidgetDesktopBridge extends FallbackPlatformBridge {
   _WidgetDesktopBridge() : super(profileId: 'alice');
 
+  int deviceQueries = 0;
+
+  @override
+  Future<List<PlatformAudioDevice>> listAudioDevices() async {
+    deviceQueries++;
+    return const [
+      PlatformAudioDevice(
+        id: 'test-mic',
+        label: '测试麦克风',
+        kind: AudioDeviceKind.input,
+      ),
+      PlatformAudioDevice(
+        id: 'test-speaker',
+        label: '测试扬声器',
+        kind: AudioDeviceKind.output,
+      ),
+    ];
+  }
+
   @override
   String get platformName => 'windows';
 
@@ -125,6 +148,195 @@ class _WidgetDesktopBridge extends FallbackPlatformBridge {
 }
 
 void main() {
+  test(
+    'Windows uses the bundled HTTPS file ahead of saved preferences',
+    () async {
+      final folder = Directory.systemTemp.createTempSync('tuomeng-test-');
+      final file = File(p.join(folder.path, 'tuomeng-endpoint.txt'));
+      final requests = <Uri>[];
+      final httpClient = MockClient((request) async {
+        requests.add(request.url);
+        return http.Response(
+          '{"service":"tuomeng-server","providers":[]}',
+          200,
+        );
+      });
+      final bridge = _WidgetDesktopBridge();
+      const old = 'https://old.example.com';
+      final room = VoiceRoomController(
+        platformBridge: bridge,
+        profileStore: InMemoryProfileStore(
+          const UserProfileSettings(clientId: 'test', serverUrl: old),
+        ),
+        apiClient: TuoMengApiClient(httpClient: httpClient),
+        liveKitAdapter: _WidgetFakeLiveKit(),
+      );
+      addTearDown(() async {
+        room.dispose();
+        httpClient.close();
+        await bridge.dispose();
+        folder.deleteSync(recursive: true);
+      });
+      await room.initialize();
+      Future<LobbyController> open([String packaged = '']) async {
+        final lobby = LobbyController(
+          room,
+          packaged: packaged,
+          executable: p.join(folder.path, 'tuomeng.exe'),
+          vault: _Vault(),
+        );
+        addTearDown(lobby.dispose);
+        await lobby.start();
+        return lobby;
+      }
+
+      final plain = await open();
+      expect(plain.fixedService, isFalse);
+      expect(plain.endpoint, old);
+      expect(file.existsSync(), isFalse);
+      requests.clear();
+      for (final invalid in [
+        '',
+        'http://127.0.0.1:8780',
+        'https://user@voice.example.com',
+        'https://voice.example.com?foo=bar',
+        'https://voice.example.com\nhttps://other.example.com',
+      ]) {
+        file.writeAsStringSync(invalid);
+        final blocked = await open();
+        expect(blocked.fixedService, isTrue);
+        expect(blocked.ready, isFalse);
+        expect(blocked.error, contains('配置'));
+        expect(requests, isEmpty);
+      }
+
+      const config = 'https://voice.example.com/dreamlink/\r\n';
+      file.writeAsStringSync(config);
+      final bundled = await open();
+      expect(bundled.endpoint, 'https://voice.example.com/dreamlink');
+      expect(bundled.fixedService, isTrue);
+      expect(bundled.ready, isTrue);
+      await bundled.selectService(old);
+      expect(requests.single.path, '/dreamlink/api/v1/auth/options');
+      expect(requests.single.host, 'voice.example.com');
+      expect(room.settings.serverUrl, bundled.endpoint);
+      final compiled = await open('https://build.example.com');
+      expect(compiled.endpoint, 'https://build.example.com');
+      expect(requests.last.host, 'build.example.com');
+      expect(file.readAsStringSync(), config);
+    },
+  );
+
+  testWidgets(
+    'private beta requires a hidden code once and rejects old TM invites',
+    (tester) async {
+      const code = 'example-beta-value';
+      const user = {'nickname': '清风', 'id': 'test-user'};
+      final logins = <Object?>[];
+      final requests = <http.Request>[];
+      final client = MockClient((request) async {
+        requests.add(request);
+        http.Response json(Object body) =>
+            http.Response.bytes(utf8.encode(jsonEncode(body)), 200);
+        switch (request.url.path) {
+          case '/api/v1/auth/options':
+            return json({
+              'service': 'tuomeng-server',
+              'providers': [],
+              'local': true,
+              'beta': true,
+            });
+          case '/api/v1/auth/local':
+            logins.add(jsonDecode(request.body));
+            return json({'user': user, 'token': 'demo'});
+          case '/api/v1/spaces':
+            return json({'user': user, 'spaces': []});
+          default:
+            return http.Response('{}', 404);
+        }
+      });
+      final bridge = _WidgetDesktopBridge();
+      final vault = _Vault();
+      final room = VoiceRoomController(
+        platformBridge: bridge,
+        profileStore: InMemoryProfileStore(),
+        apiClient: TuoMengApiClient(httpClient: client),
+        liveKitAdapter: _WidgetFakeLiveKit(),
+      );
+      final updates = TuoMengUpdateService(
+        bridge: bridge,
+        isInActiveCall: () => false,
+        httpClient: client,
+      );
+      await room.initialize();
+      final messenger = tester.binding.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(SystemChannels.platform, (call) async {
+        if (call.method == 'Clipboard.getData') return {'text': '  $code  '};
+        return null;
+      });
+      addTearDown(() async {
+        messenger.setMockMethodCallHandler(SystemChannels.platform, null);
+        room.dispose();
+        updates.dispose();
+        client.close();
+        await bridge.dispose();
+      });
+      Future<LobbyController> open() async {
+        final lobby = LobbyController(
+          room,
+          packaged: 'https://voice.example.com',
+          vault: vault,
+        );
+        addTearDown(lobby.dispose);
+        await lobby.start();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: HomePage(
+              key: UniqueKey(),
+              controller: room,
+              lobby: lobby,
+              updateService: updates,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        return lobby;
+      }
+
+      final login = await open();
+      final field = find.byKey(const Key('beta_code_field'));
+      final submit = find.byKey(const Key('local_login'));
+      expect(tester.widget<TextField>(field).obscureText, isTrue);
+      expect(find.textContaining('本地试用'), findsNothing);
+      expect(find.text('使用好友邀请'), findsNothing);
+      await tester.enterText(find.byKey(const Key('nickname_field')), '清风');
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(login.error, contains('请填写内测码'));
+      expect(logins, isEmpty);
+      await tester.tap(find.byTooltip('粘贴内测码'));
+      await tester.pumpAndSettle();
+      expect(tester.widget<TextField>(field).controller!.text, code);
+      await tester.tap(submit);
+      await tester.pumpAndSettle();
+      expect(logins.single, {'nickname': '清风', 'betaCode': code});
+      expect(login.signedIn, isTrue);
+      expect(vault.values.values.single, isNot(contains(code)));
+      expect(jsonEncode(room.settings.toJson()), isNot(contains(code)));
+      final returning = await open();
+      expect(field, findsNothing);
+      await tester.tap(find.byKey(const Key('resume_login')));
+      await tester.pumpAndSettle();
+      expect(logins, hasLength(1));
+      expect(returning.signedIn, isTrue);
+      expect(requests.last.headers['authorization'], 'Bearer demo');
+      final before = requests.length;
+      await returning.join('TM-TEST-0001');
+      expect(returning.error, contains('TS'));
+      expect(requests, hasLength(before));
+    },
+  );
+
   test('the private build opens on its service and never shares loopback', () {
     const base = 'https://voice.example.com';
     expect(
@@ -326,6 +538,7 @@ void main() {
           }, 200);
         }
         if (request.url.path == '/api/v1/auth/local') {
+          expect(jsonDecode(request.body), {'nickname': '艾丽丝'});
           return jsonResp({'user': user, 'token': 'demo'}, 201);
         }
         if (request.url.path == '/api/v1/spaces') {
@@ -410,7 +623,9 @@ void main() {
       expect(find.text('Profile: alice'), findsOneWidget);
 
       expect(find.byKey(const Key('server_url_field')), findsNothing);
+      expect(find.byKey(const Key('beta_code_field')), findsNothing);
       expect(roomController.settings.serverUrl, 'http://127.0.0.1:8780');
+      expect(bridge.deviceQueries, 0);
 
       // 输入昵称并切换到建房页创建房间
       await tester.enterText(find.byKey(const Key('nickname_field')), '艾丽丝');
@@ -425,8 +640,11 @@ void main() {
       await tester.tap(find.byKey(const Key('confirm_entry')));
       await tester.pumpAndSettle();
       expect(roomController.isInRoom, isFalse);
+      expect(bridge.deviceQueries, 0);
       await tester.tap(find.text('加入语音'));
       await tester.pumpAndSettle();
+      expect(bridge.deviceQueries, 1);
+      expect(roomController.inputDevices.single.id, 'test-mic');
       expect(find.text('更换邀请码'), findsNothing);
 
       // 验证进入语音房间 UI
@@ -514,6 +732,24 @@ void main() {
       await tester.tap(find.text('自动增益（AGC）'));
       await tester.pumpAndSettle();
       expect(roomController.settings.audioProcessing.autoGainControl, isFalse);
+
+      // Only explicit device selection or a voice call may start Windows audio.
+      final load = find.text('加载设备');
+      await tester.scrollUntilVisible(
+        load,
+        250,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('影响所有通话软件'), findsOneWidget);
+      expect(find.text('打开 Windows 通信设置'), findsOneWidget);
+      expect(bridge.deviceQueries, 0);
+      await tester.tap(load);
+      await tester.pumpAndSettle();
+      expect(bridge.deviceQueries, 1);
+      expect(roomController.inputDevices.single.label, '测试麦克风');
+      expect(roomController.outputDevices.single.label, '测试扬声器');
+      expect(find.byTooltip('刷新设备列表'), findsOneWidget);
     },
   );
 }

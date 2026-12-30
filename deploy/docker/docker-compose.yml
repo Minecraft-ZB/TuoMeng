@@ -45,6 +45,7 @@ services:
       SESSION_SIGNING_SECRET: "${SESSION_SIGNING_SECRET:?SESSION_SIGNING_SECRET is required}"
       PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
       TUOMENG_IDENTITY_DB: "/data/accounts/identity.sqlite"
+      TUOMENG_BETA_PASSCODE:
       QQ_APP_ID: "${QQ_APP_ID:-}"
       QQ_APP_SECRET: "${QQ_APP_SECRET:-}"
       WECHAT_APP_ID: "${WECHAT_APP_ID:-}"

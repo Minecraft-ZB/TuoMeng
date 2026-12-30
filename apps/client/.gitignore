@@ -33,6 +33,9 @@ migrate_working_dir/
 /build/
 /coverage/
 
+# Private Windows endpoint is supplied only alongside a deployed executable.
+tuomeng-endpoint.txt
+
 # Symbolication related
 app.*.symbols
 

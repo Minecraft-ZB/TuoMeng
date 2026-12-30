@@ -218,7 +218,9 @@ class VoiceRoomController extends ChangeNotifier {
     _policy.setInputMode(_settings.inputMode);
 
     await refreshMicrophonePermission();
-    await refreshAudioDevices();
+    // Windows starts the WebRTC audio engine on the first device query.
+    // Keep the login screen and the lobby independent of voice chat.
+    if (_bridge.platformName != 'windows') await refreshAudioDevices();
 
     _bindPlatformEvents();
     _bindLiveKitEvents();
@@ -560,6 +562,7 @@ class VoiceRoomController extends ChangeNotifier {
       );
     }
 
+    if (_bridge.platformName == 'windows') await refreshAudioDevices();
     _session = session;
     _serverSnapshot = null;
     _chatMessages.clear();

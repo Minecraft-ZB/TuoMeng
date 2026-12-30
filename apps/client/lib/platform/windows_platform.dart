@@ -96,10 +96,11 @@ class WindowsPlatformBridge extends PlatformBridge
   Stream<TrayActionType> get trayActions => _trayController.stream;
 
   @override
-  Future<void> initialize() async {
-    if (!Platform.isWindows) {
-      return;
-    }
+  Future<void> initialize() async {}
+
+  // Even accessing Hardware.instance to subscribe starts WebRTC device
+  // enumeration. Wait until the user requests devices or joins voice.
+  void _listenForAudioDeviceChanges() {
     _deviceChangeSub ??= lk.Hardware.instance.onDeviceChange.stream.listen(
       (devices) {
         final inputStillExists = _selectedInputDeviceId == null ||
@@ -395,6 +396,25 @@ class WindowsPlatformBridge extends PlatformBridge
     }
   }
 
+  /// Opens the Communications tab without changing a Windows setting.
+  static Future<bool> openCommunicationsSettings() async {
+    if (!Platform.isWindows) return false;
+    final windows = Platform.environment['SystemRoot'];
+    if (windows == null || windows.isEmpty) return false;
+    final system = p.join(windows, 'System32');
+    try {
+      await Process.start(
+        p.join(system, 'control.exe'),
+        const ['mmsys.cpl,,3'],
+        workingDirectory: system,
+        mode: ProcessStartMode.detached,
+      );
+      return true;
+    } on ProcessException {
+      return false;
+    }
+  }
+
   @override
   Future<void> startCallBackgroundSession(
     CallSessionNotificationConfig config,
@@ -434,6 +454,7 @@ class WindowsPlatformBridge extends PlatformBridge
       return const <PlatformAudioDevice>[];
     }
     try {
+      _listenForAudioDeviceChanges();
       final devices = await lk.Hardware.instance.enumerateDevices();
       final result = <PlatformAudioDevice>[];
       for (final d in devices) {

@@ -25,6 +25,7 @@ export class ConfigError extends Error {
 export interface ServerConfig {
   identityDb: string;
   providers: SocialProvider[];
+  betaPasscode?: string;
   host: string;
   port: number;
   serverVersion: string;
@@ -185,6 +186,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
 
   const publicBaseUrl = (env.PUBLIC_BASE_URL?.trim() ?? '').replace(/\/+$/, '');
   const roomCreateSecret = env.ROOM_CREATE_SECRET?.trim() ?? '';
+  // Omitting this variable keeps the legacy deployment mode. An explicitly
+  // configured but invalid value must not silently enable anonymous rooms.
+  const betaPasscode = env.TUOMENG_BETA_PASSCODE?.trim();
+  if (betaPasscode !== undefined && ([...betaPasscode].length < 12 ||
+      /\s/.test(betaPasscode) || isInsecureProdSecret(betaPasscode))) {
+    throw new ConfigError('TUOMENG_BETA_PASSCODE 需要至少 12 个字符的随机邀请码，不能含空白或占位值');
+  }
   const maxMembersPerRoom = parsePositiveInt(
     env.MAX_MEMBERS_PER_ROOM,
     20,
@@ -247,9 +255,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   return {
     host,
     port,
-    serverVersion: env.SERVER_VERSION?.trim() || '0.2.0',
+    serverVersion: env.SERVER_VERSION?.trim() || '0.2.1',
     identityDb: env.TUOMENG_IDENTITY_DB?.trim() || path.resolve('data/identity.sqlite'),
     providers: configuredProviders(env, publicBaseUrl),
+    betaPasscode,
     allowDevDefaults,
     devMode,
     livekitInternalUrl,
