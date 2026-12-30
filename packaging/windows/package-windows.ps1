@@ -1,7 +1,6 @@
 <#
 .SYNOPSIS
-  Packages the Flutter Windows Release bundle for TuoMeng into a portable ZIP,
-  an optional Inno Setup EXE installer (when iscc is available), and SHA256SUMS.txt,
+  Builds one required Inno Setup EXE installer and SHA256SUMS.txt in an empty directory,
   then verifies artifact open-source hygiene with scripts/hygiene-check.mjs.
 
 .EXAMPLE
@@ -15,7 +14,6 @@ param(
   [string]$Version = "0.1.0",
   [string]$SourceDir = "",
   [string]$OutputDir = "",
-  [switch]$RequireInnoSetup,
   [switch]$SkipHygieneCheck
 )
 
@@ -42,38 +40,25 @@ $absSourceDir = (Resolve-Path -LiteralPath $SourceDir).Path
 New-Item -ItemType Directory -Force -Path $OutputDir | Out-Null
 $absOutputDir = (Resolve-Path -LiteralPath $OutputDir).Path
 
-# Detect main executable (prefer tuomeng.exe)
-$preferredExe = Join-Path $absSourceDir "tuomeng.exe"
-if (Test-Path -LiteralPath $preferredExe -PathType Leaf) {
-  $appExeName = "tuomeng.exe"
-} else {
-  $firstExe = Get-ChildItem -LiteralPath $absSourceDir -Filter "*.exe" -File | Select-Object -First 1
-  if ($null -eq $firstExe) {
-    throw "No .exe binary found in Windows release directory: $absSourceDir"
-  }
-  $appExeName = $firstExe.Name
+$appExeName = "tuomeng.exe"
+if (-not (Test-Path -LiteralPath (Join-Path $absSourceDir $appExeName) -PathType Leaf)) {
+  throw "Expected $appExeName in the Flutter Windows Release directory."
 }
 
-Write-Host "[package-windows] Version=$Version AppExe=$appExeName"
-
-$producedFiles = New-Object System.Collections.Generic.List[string]
-
-# 1. Create portable ZIP archive
-$portableZipName = "TuoMeng-$Version-windows-x64-portable.zip"
-$portableZipPath = Join-Path $absOutputDir $portableZipName
-if (Test-Path -LiteralPath $portableZipPath) {
-  Remove-Item -LiteralPath $portableZipPath -Force
+# Do not delete or reuse an earlier build. Inno recursively includes files under SourceDir.
+if (Get-ChildItem -LiteralPath $absOutputDir -Force | Select-Object -First 1) {
+  throw "OutputDir must be empty. Choose a fresh directory for this Windows build."
+}
+if ($absOutputDir.StartsWith(($absSourceDir.TrimEnd('\') + '\'), [StringComparison]::OrdinalIgnoreCase)) {
+  throw "OutputDir must be outside the Flutter Windows Release directory."
+}
+if (Get-ChildItem -LiteralPath $absSourceDir -File -Recurse -Filter "*-windows-*.zip" | Select-Object -First 1) {
+  throw "Remove stale Windows archives from the Flutter Windows Release directory before packaging."
+}
+if ($env:GITHUB_ACTIONS -eq 'true' -and (Test-Path -LiteralPath (Join-Path $absSourceDir 'tuomeng-endpoint.txt'))) {
+  throw "Public builds must not include the private service endpoint file."
 }
 
-$sourceItems = Get-ChildItem -LiteralPath $absSourceDir
-if ($sourceItems.Count -eq 0) {
-  throw "SourceDir is empty: $absSourceDir"
-}
-Compress-Archive -Path (Join-Path $absSourceDir "*") -DestinationPath $portableZipPath -CompressionLevel Optimal -Force
-Write-Host "[package-windows] Created portable archive: $portableZipName"
-$producedFiles.Add($portableZipPath)
-
-# 2. Locate Inno Setup compiler (ISCC) without hardcoding drive letters
 function Find-InnoSetupCompiler {
   $cmd = Get-Command "iscc" -ErrorAction SilentlyContinue
   if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
@@ -100,42 +85,35 @@ function Find-InnoSetupCompiler {
 $isccPath = Find-InnoSetupCompiler
 $issPath = Join-Path $PSScriptRoot "tuomeng.iss"
 
-if ($null -ne $isccPath) {
-  Write-Host "[package-windows] Compiling Inno Setup installer via ISCC..."
-  & $isccPath `
-    "/DAppVersion=$Version" `
-    "/DSourceDir=$absSourceDir" `
-    "/DOutputDir=$absOutputDir" `
-    "/DAppExeName=$appExeName" `
-    $issPath
-  if ($LASTEXITCODE -ne 0) {
-    throw "ISCC failed with exit code $LASTEXITCODE"
-  }
-  $setupExeName = "TuoMeng-$Version-windows-x64-setup.exe"
-  $setupExePath = Join-Path $absOutputDir $setupExeName
-  if (-not (Test-Path -LiteralPath $setupExePath -PathType Leaf)) {
-    throw "Expected installer was not produced: $setupExePath"
-  }
-  Write-Host "[package-windows] Created installer: $setupExeName"
-  $producedFiles.Add($setupExePath)
-} elseif ($RequireInnoSetup) {
-  throw "Inno Setup compiler (iscc) was not found, and -RequireInnoSetup was specified."
-} else {
-  Write-Warning "[package-windows] Inno Setup compiler (iscc) not found; skipped .exe installer build (portable .zip created)."
+if ($null -eq $isccPath) {
+  throw "Inno Setup compiler (iscc) is required to build the Windows installer."
 }
 
-# 3. Generate SHA256SUMS.txt
+Write-Host "[package-windows] Compiling Inno Setup installer via ISCC..."
+& $isccPath `
+  "/DAppVersion=$Version" `
+  "/DSourceDir=$absSourceDir" `
+  "/DOutputDir=$absOutputDir" `
+  "/DAppExeName=$appExeName" `
+  $issPath
+if ($LASTEXITCODE -ne 0) {
+  throw "ISCC failed with exit code $LASTEXITCODE"
+}
+
+$setupExeName = "TuoMeng-$Version-windows-x64-setup.exe"
+$setupExePath = Join-Path $absOutputDir $setupExeName
+$outputFiles = @(Get-ChildItem -LiteralPath $absOutputDir -Force)
+if ($outputFiles.Count -ne 1 -or $outputFiles[0].PSIsContainer -or
+    $outputFiles[0].Name -cne $setupExeName -or $outputFiles[0].Length -eq 0) {
+  throw "Expected exactly one nonempty installer: $setupExeName"
+}
+
 $sumsPath = Join-Path $absOutputDir "SHA256SUMS.txt"
-$sumLines = New-Object System.Collections.Generic.List[string]
-foreach ($filePath in $producedFiles) {
-  $hash = (Get-FileHash -LiteralPath $filePath -Algorithm SHA256).Hash.ToLowerInvariant()
-  $name = Split-Path -Path $filePath -Leaf
-  $sumLines.Add("$hash  $name")
-}
-[System.IO.File]::WriteAllLines($sumsPath, $sumLines, (New-Object System.Text.UTF8Encoding($false)))
-Write-Host "[package-windows] Wrote SHA256SUMS.txt ($($sumLines.Count) entries)"
+$hash = (Get-FileHash -LiteralPath $setupExePath -Algorithm SHA256).Hash.ToLowerInvariant()
+[System.IO.File]::WriteAllText($sumsPath, "$hash  $setupExeName`n", (New-Object System.Text.UTF8Encoding($false)))
+Write-Host "[package-windows] Created $setupExeName and SHA256SUMS.txt"
 
-# 4. Run Shift Left hygiene check on output artifacts
+# Run Shift Left hygiene check on output artifacts
 if (-not $SkipHygieneCheck) {
   $hygieneScript = Join-Path $repoRoot "scripts\hygiene-check.mjs"
   $nodeCmd = Get-Command "node" -ErrorAction SilentlyContinue

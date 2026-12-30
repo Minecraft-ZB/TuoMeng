@@ -15,6 +15,7 @@ import os from 'node:os';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { isWindowsInstaller } from './windows-installer.mjs';
 
 import {
   assertValidFilename,
@@ -91,6 +92,10 @@ export async function verifyLocalChannel({ channelDir, pubkey }) {
   }
 
   for (const [platformKey, entry] of Object.entries(manifest.platforms)) {
+    if (platformKey.startsWith('windows') && !isWindowsInstaller(entry)) {
+      errors.push(`[${platformKey}] Windows requires an Inno Setup installer`);
+      continue;
+    }
     if (entry.distribution === 'testflight' && !entry.url) {
       checkedPlatforms.push({ platform: platformKey, version: entry.version, buildNumber: entry.buildNumber, kind: 'metadata' });
       continue;
@@ -248,6 +253,16 @@ export async function checkAndDownloadUpdate({
     return {
       status: 'no-platform-entry',
       manifest,
+      canStartApp: true,
+      blocked: false,
+    };
+  }
+
+  if (platform.startsWith('windows') && !isWindowsInstaller(target)) {
+    return {
+      status: 'rejected',
+      reason: 'windows-installer-required',
+      message: 'Windows requires an Inno Setup installer',
       canStartApp: true,
       blocked: false,
     };

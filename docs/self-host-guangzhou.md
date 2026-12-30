@@ -176,6 +176,10 @@ node packaging/updates/keygen.mjs --channel friends-beta --out-dir ../tuomeng-pr
 
 ### 5.2 发布新版安装包与原子切换清单
 
+Windows 首装和升级都使用 `TuoMeng-<版本>-windows-x64-setup.exe`，只给朋友一个下载按钮。升级要沿用原来的 AppId、当前用户和安装目录。不要复制已安装目录或用户数据来制作安装包。
+
+为好友预设登录地址时，在私有构建机上准备全新的 Flutter Windows Release 输出目录，在 `tuomeng.exe` 旁放入仅含一行 HTTPS 服务入口的 `tuomeng-endpoint.txt`。用 `packaging/windows/package-windows.ps1` 指定 `-Version`、`-SourceDir` 和空的 `-OutputDir`。核对生成的校验文件，用这同一个 EXE 做受限下载和更新签名。预设入口对安装者可见，内测码和其他凭据不得放入安装包。公开构建不能携带该文件。
+
 方式 A（使用 GitHub Actions Draft Release 产出的已签名更新包）：
 ```bash
 # 在本地核对 SHA256SUMS.txt 后上传解压到服务器独立更新目录
@@ -207,7 +211,7 @@ node packaging/updates/publish-release.mjs \
   --windows-file updates-staging/windows/TuoMeng-0.1.1-windows-x64-setup.exe \
   --android-file updates-staging/android/TuoMeng-0.1.1-android-universal.apk
 ```
-> 若某一端本次构建失败，只需省略该端参数，`publish-release.mjs` 会自动保留清单中该平台的上一个可用版本，绝不会覆盖或清空别端。
+> 若某一端本次构建失败，省略该端参数即可保留上次可用的更新。已停用的 Windows 压缩包会从新清单中排除。
 
 ### 5.3 线上验签复检
 

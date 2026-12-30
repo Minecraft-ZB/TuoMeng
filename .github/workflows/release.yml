@@ -177,20 +177,22 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Package Windows Setup EXE + Portable ZIP + SHA256SUMS
+      - name: Package Windows Inno Setup EXE + SHA256SUMS
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File packaging/windows/package-windows.ps1 `
             -Version "${{ needs.prepare-release.outputs.version }}" `
             -SourceDir "apps/client/build/windows/x64/runner/Release" `
-            -OutputDir "updates-staging/release-windows" `
-            -RequireInnoSetup
+            -OutputDir "updates-staging/release-windows"
 
       - name: Upload Windows Release Artifact
         uses: actions/upload-artifact@v4
         with:
           name: release-windows-x64
-          path: updates-staging/release-windows/*
+          path: |
+            updates-staging/release-windows/TuoMeng-${{ needs.prepare-release.outputs.version }}-windows-x64-setup.exe
+            updates-staging/release-windows/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 14
 
   release-android:
@@ -412,18 +414,20 @@ jobs:
           TESTFLIGHT_URL: ${{ vars.TUOMENG_TESTFLIGHT_URL }}
         run: |
           set -euo pipefail
-          mkdir -p updates-staging/release-assets updates-staging/update-repo
+          # Keep old downloads and update bundles out of the new release.
+          mkdir -p updates-staging
+          mkdir updates-staging/release-assets updates-staging/update-repo
 
           WIN_SETUP=""
           WIN_SHA=""
-          if [ "$WIN_RESULT" = "success" ] && [ -d updates-staging/incoming/release-windows-x64 ]; then
-            (cd updates-staging/incoming/release-windows-x64 && sha256sum -c SHA256SUMS.txt)
-            cp updates-staging/incoming/release-windows-x64/*.exe updates-staging/release-assets/ 2>/dev/null || true
-            cp updates-staging/incoming/release-windows-x64/*.zip updates-staging/release-assets/ 2>/dev/null || true
-            WIN_SETUP=$(ls updates-staging/incoming/release-windows-x64/*-setup.exe 2>/dev/null | head -n1 || true)
-            if [ -n "$WIN_SETUP" ]; then
-              WIN_SHA=$(sha256sum "$WIN_SETUP" | awk '{print $1}')
-            fi
+          if [ "$WIN_RESULT" = "success" ]; then
+            WIN_DIR=updates-staging/incoming/release-windows-x64
+            WIN_NAME="TuoMeng-${APP_VERSION}-windows-x64-setup.exe"
+            WIN_SETUP="$WIN_DIR/$WIN_NAME"
+            test -s "$WIN_SETUP"
+            (cd "$WIN_DIR" && sha256sum "$WIN_NAME" | cmp - SHA256SUMS.txt)
+            WIN_SHA=$(sha256sum "$WIN_SETUP" | awk '{print $1}')
+            cp "$WIN_SETUP" updates-staging/release-assets/
           fi
 
           ANDROID_APK=""
@@ -515,8 +519,8 @@ jobs:
 
           | 平台 | 构建状态 | 备注 / 缺口 |
           | :--- | :--- | :--- |
-          | Windows x64 (`.exe` + `.zip`) | \`${WIN_RESULT}\` | 非管理员 `{localappdata}\\TuoMeng` 安装，支持 `/SILENT` 覆盖升级 |
-          | Android Universal (`.apk`) | \`${ANDROID_RESULT}\` | 签名模式：\`${ANDROID_SIGN_MODE}\`（测试签名与正式内测签名物理隔离） |
+          | Windows x64 安装包 (\`.exe\`) | \`${WIN_RESULT}\` | 默认按用户安装，原地覆盖升级 |
+          | Android Universal (\`.apk\`) | \`${ANDROID_RESULT}\` | 签名模式：\`${ANDROID_SIGN_MODE}\`（测试签名与正式内测签名物理隔离） |
           | iOS | \`${IOS_RESULT}\` | 仅跑无签名 Release + 模拟器 Debug 验证；TestFlight/真机签名待配置 Apple Developer 证书后补齐 |
           | 自托管更新清单包 | \`${MANIFEST_STATUS}\` | 校验 \`manifest.sig\` + \`sha256\` + \`fileSignatureEd25519\` |
           EOF
@@ -548,6 +552,12 @@ jobs:
           fi
 
           if gh release view "$TAG_NAME" >/dev/null 2>&1; then
+            # --clobber only replaces same-name files. Never carry an old Windows ZIP forward.
+            EXISTING_ASSETS=$(gh release view "$TAG_NAME" --json assets --jq '.assets[].name')
+            if grep -Eiq -- '-windows-.*\.zip$' <<< "$EXISTING_ASSETS"; then
+              echo "Existing release has a legacy Windows ZIP. Use a fresh version or retire that asset before retrying." >&2
+              exit 1
+            fi
             gh release edit "$TAG_NAME" --draft --title "$TITLE" --notes-file updates-staging/release-notes.md
             if [ "${#ASSET_FILES[@]}" -gt 0 ]; then
               gh release upload "$TAG_NAME" "${ASSET_FILES[@]}" --clobber

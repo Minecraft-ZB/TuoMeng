@@ -142,20 +142,25 @@ jobs:
             choco install innosetup -y --no-progress
           }
 
-      - name: Package portable ZIP, Inno Setup EXE & run artifact hygiene scan
+      - name: Test Windows installer packaging
+        run: node --test packaging/updates/windows-installer.test.mjs
+
+      - name: Package Inno Setup EXE & run artifact hygiene scan
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File packaging/windows/package-windows.ps1 `
             -Version "${{ steps.ver.outputs.version }}" `
             -SourceDir "apps/client/build/windows/x64/runner/Release" `
-            -OutputDir "updates-staging/windows-ci" `
-            -RequireInnoSetup
+            -OutputDir "updates-staging/windows-ci"
 
       - name: Upload Windows CI Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: tuomeng-windows-x64-ci-${{ steps.ver.outputs.version }}
-          path: updates-staging/windows-ci/*
+          path: |
+            updates-staging/windows-ci/TuoMeng-${{ steps.ver.outputs.version }}-windows-x64-setup.exe
+            updates-staging/windows-ci/SHA256SUMS.txt
+          if-no-files-found: error
           retention-days: 14
 
   build-android:

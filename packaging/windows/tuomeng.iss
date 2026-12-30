@@ -42,9 +42,9 @@ AppUpdatesURL={#AppURL}/releases
 DefaultDirName={localappdata}\{#AppNameEn}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-; Non-admin user-scope install (no UAC elevation, no anti-cheat risk)
+; Always use the current user's existing installation. An all-users choice
+; would register a second copy under a different uninstall root.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 ; Smooth /SILENT overwrite upgrade behavior
@@ -69,7 +69,7 @@ UninstallDisplayIcon={app}\{#AppExeName}
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 
 [Files]
 ; Copy Flutter Windows Release bundle; user config lives outside {app} (AppData) and is never overwritten

@@ -7,8 +7,7 @@
  *   2. Verify source artifact existence and SHA-256 (against expected hash if provided).
  *   3. Stage artifacts to target channel dir, fsync, re-verify SHA-256 on disk,
  *      atomically move into place, and sign raw artifact bytes with Ed25519.
- *   4. Merge into existing <channel>/manifest.json so untouched platforms ALWAYS keep
- *      their last known-good version (a single-platform failure never wipes other platforms).
+ *   4. Preserve untouched platforms' last good versions, excluding retired Windows archives.
  *   5. Sign exact raw manifest.json bytes to manifest.sig, self-verify, back up previous
  *      manifest as manifest.prev.json/sig for instant rollback, and atomically swap.
  */
@@ -17,6 +16,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import process from 'node:process';
 import { fileURLToPath } from 'node:url';
+import { isWindowsInstaller, windowsInstallerName } from './windows-installer.mjs';
 
 import {
   assertValidChannel,
@@ -143,6 +143,13 @@ export async function publishRelease(options) {
     }
     const filename = spec.filename || path.basename(srcPath);
     assertValidFilename(filename);
+    if (platformKey.startsWith('windows')) {
+      const expected = windowsInstallerName(spec.version || version);
+      if (platformKey !== 'windows-x64' || filename !== expected || path.basename(srcPath) !== expected ||
+          (spec.installerType !== undefined && spec.installerType !== 'inno-setup')) {
+        throw new Error(`Windows requires the Inno Setup installer ${expected}`);
+      }
+    }
 
     const srcHash = await sha256File(srcPath);
     if (srcHash.sizeBytes === 0) {
@@ -210,9 +217,7 @@ export async function publishRelease(options) {
     };
 
     if (item.platformKey.startsWith('windows')) {
-      baseRecord.installerType =
-        item.spec.installerType ||
-        (item.filename.endsWith('.zip') ? 'portable-zip' : 'inno-setup');
+      baseRecord.installerType = 'inno-setup';
     } else if (item.platformKey.startsWith('android')) {
       baseRecord.applicationId = item.spec.applicationId || DEFAULT_ANDROID_APP_ID;
       if (item.spec.signingCertSha256) {
@@ -229,6 +234,12 @@ export async function publishRelease(options) {
     ...(existing?.platforms || {}),
     ...updatedPlatformRecords,
   };
+  // Android/iOS-only releases must not re-sign an obsolete Windows ZIP.
+  for (const [key, entry] of Object.entries(mergedPlatforms)) {
+    if (key.startsWith('windows') && (key !== 'windows-x64' || !isWindowsInstaller(entry))) {
+      delete mergedPlatforms[key];
+    }
+  }
 
   const manifest = {
     schemaVersion: 1,
@@ -257,7 +268,7 @@ export async function publishRelease(options) {
     throw new Error('Post-swap manifest verification failed');
   }
 
-  const preservedPlatforms = Object.keys(existing?.platforms || {}).filter(
+  const preservedPlatforms = Object.keys(mergedPlatforms).filter(
     (k) => !(k in updatedPlatformRecords),
   );
 
