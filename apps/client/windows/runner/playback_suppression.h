@@ -3,7 +3,13 @@
 
 #include <string>
 
+struct IMMDevice;
+
 namespace tuomeng {
+
+enum class EchoMode;
+EchoMode SelectMode(const std::string& pref, IMMDevice* device,
+                    const std::wstring& id);
 
 struct PlaybackInfo {
   const char* state;

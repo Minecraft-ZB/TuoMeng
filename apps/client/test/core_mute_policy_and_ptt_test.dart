@@ -711,6 +711,71 @@ void main() {
       });
     }
 
+    for (final windows in [true, false]) {
+      test('${windows ? "Windows" : "Android"}: rapid leave, channel change and restart never publish while muted', () async {
+        final profile = InMemoryProfileStore();
+        final first = await createJoinedController(
+          platform: windows ? _WindowsBridge() : _MobileBridge('android'),
+          profile: profile,
+        );
+        addTearDown(first.bridge.dispose);
+        addTearDown(first.controller.dispose);
+        final room = first.controller;
+        final session = room.session!;
+        expect(room.beginLocalTest(), isFalse);
+        first.liveKit.micEnabledHistory.clear();
+        final muting = room.setManualMuted(true);
+        await room.leaveRoom();
+        await muting;
+        expect(room.isManualMuted, isTrue);
+        if (windows) {
+          expect(room.beginLocalTest(), isTrue);
+          expect(room.beginLocalTest(), isFalse);
+          await room.enterSpaceVoice(() async => fail('test admitted a call'));
+          expect(room.isInRoom, isFalse);
+          room.endLocalTest();
+        } else {
+          expect(room.beginLocalTest(), isFalse);
+        }
+        await room.enterSpaceVoice(() async => session);
+        expect(first.liveKit.micEnabledHistory, isNot(contains(true)));
+        await room.toggleDeafen();
+        await room.leaveRoom();
+        final saved = UserProfileSettings.fromJson(
+          (await profile.load()).toJson(), fallbackClientId: 'unused');
+        expect(saved.manualMuted, isTrue);
+        expect(saved.deafened, isTrue);
+        final restored = InMemoryProfileStore(saved);
+        final next = await createJoinedController(
+          platform: windows ? _WindowsBridge() : _MobileBridge('android'),
+          profile: restored,
+        );
+        addTearDown(next.bridge.dispose);
+        addTearDown(next.controller.dispose);
+        expect(next.controller.isDeafened, isTrue);
+        await next.controller.toggleDeafen();
+        expect(next.liveKit.micEnabledHistory, isNot(contains(true)));
+        next.liveKit.failMicrophone = true;
+        await next.controller.toggleMute();
+        expect(next.controller.isManualMuted, isTrue);
+        expect((await restored.load()).manualMuted, isTrue);
+        next.liveKit.failMicrophone = false;
+        await next.controller.toggleMute();
+        expect(next.liveKit.micEnabledHistory.last, isTrue);
+        expect((await restored.load()).manualMuted, isFalse);
+        await next.controller.leaveRoom();
+      });
+    }
+
+    test('old or malformed preferences cannot open the microphone', () async {
+      for (final value in [null, 'false', 0, true]) {
+        final old = UserProfileSettings.fromJson({
+          'manualMuted': ?value,
+        }, fallbackClientId: 'old');
+        expect(old.manualMuted, isTrue);
+      }
+    });
+
     test('mute pressed during connection cannot be undone by the join snapshot', () async {
       final adapter = _FakeLiveKitAdapter();
       final started = Completer<void>();

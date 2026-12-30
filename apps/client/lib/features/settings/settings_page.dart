@@ -9,6 +9,7 @@ import '../../platform/playback_suppression.dart';
 import '../../platform/windows_platform.dart';
 import '../update/update_dialog.dart';
 import '../dream_ui.dart';
+import 'echo_test_dialog.dart';
 
 /// 音频处理、PTT 热键、设备选择、权限与更新设置页。
 class SettingsPage extends StatelessWidget {
@@ -261,6 +262,7 @@ class SettingsPage extends StatelessWidget {
                                 ),
                                 if (settings.playbackSuppressionEnabled)
                                   _PlaybackPanel(controller),
+                                EchoTestButton(controller),
                               ],
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,

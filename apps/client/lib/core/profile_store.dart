@@ -19,6 +19,8 @@ class UserProfileSettings {
     this.lastRoomName = '托梦小队',
     this.inputMode = VoiceInputMode.vad,
     this.mobileUnmuteRequired = false,
+    this.manualMuted = false,
+    this.deafened = false,
     this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
     this.pttReleaseDelayMs = 180,
@@ -43,6 +45,8 @@ class UserProfileSettings {
   /// Migrated mobile profiles stay muted across restarts until the user
   /// explicitly opens the microphone in a call.
   final bool mobileUnmuteRequired;
+  final bool manualMuted;
+  final bool deafened;
   final VoiceQuality voiceQuality;
   final int pttVirtualKeyCode;
   final int pttReleaseDelayMs;
@@ -70,6 +74,8 @@ class UserProfileSettings {
     String? lastRoomName,
     VoiceInputMode? inputMode,
     bool? mobileUnmuteRequired,
+    bool? manualMuted,
+    bool? deafened,
     VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
     int? pttReleaseDelayMs,
@@ -94,6 +100,8 @@ class UserProfileSettings {
       lastRoomName: lastRoomName ?? this.lastRoomName,
       inputMode: inputMode ?? this.inputMode,
       mobileUnmuteRequired: mobileUnmuteRequired ?? this.mobileUnmuteRequired,
+      manualMuted: manualMuted ?? this.manualMuted,
+      deafened: deafened ?? this.deafened,
       voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
       pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
@@ -124,6 +132,8 @@ class UserProfileSettings {
         'lastRoomName': lastRoomName,
         'inputMode': inputMode.name,
         if (mobileUnmuteRequired) 'mobileUnmuteRequired': true,
+        'manualMuted': manualMuted,
+        'deafened': deafened,
         'voiceQuality': voiceQuality.name,
         'pttVirtualKeyCode': pttVirtualKeyCode,
         'pttReleaseDelayMs': pttReleaseDelayMs,
@@ -154,6 +164,10 @@ class UserProfileSettings {
       lastRoomName: (json['lastRoomName'] ?? '托梦小队').toString(),
       inputMode: modeRaw == 'ptt' ? VoiceInputMode.ptt : VoiceInputMode.vad,
       mobileUnmuteRequired: json['mobileUnmuteRequired'] == true,
+      // Previous releases did not record the last mute choice. Only an
+      // explicit, well-typed 'false' allows a microphone on migration.
+      manualMuted: json['manualMuted'] != false,
+      deafened: json['deafened'] == true,
       voiceQuality: VoiceQuality.values.firstWhere(
         (q) => q.name == json['voiceQuality'],
         orElse: () => VoiceQuality.standard,
@@ -211,6 +225,7 @@ class FileBackedProfileStore implements ProfileStore {
   final Uuid _uuid;
 
   String get _prefsKey => '${_bridge.preferencesKeyPrefix}tuomeng_profile_v1';
+  bool _fallback = false;
 
   Future<File?> _resolveProfileFile() async {
     try {
@@ -237,10 +252,21 @@ class FileBackedProfileStore implements ProfileStore {
         final raw = await file.readAsString();
         final decoded = jsonDecode(raw);
         if (decoded is Map<String, dynamic>) {
-          return UserProfileSettings.fromJson(
+          final settings = UserProfileSettings.fromJson(
             decoded,
             fallbackClientId: fallbackId,
           );
+          // A crash mid-rename or a previous fallback write can leave a
+          // valid but stale file. Never use that file to open the mic.
+          final interrupted = await File('${file.path}.tmp').exists();
+          try {
+            _fallback = (await SharedPreferences.getInstance()).containsKey(_prefsKey);
+          } catch (_) {
+            // Preferences may not be available on desktop.
+          }
+          return interrupted || _fallback
+              ? settings.copyWith(manualMuted: true)
+              : settings;
         }
       } catch (_) {
         // 文件损坏时继续尝试 SharedPreferences 或初始化默认配置。
@@ -257,15 +283,17 @@ class FileBackedProfileStore implements ProfileStore {
             decoded,
             fallbackClientId: fallbackId,
           );
-          await save(loaded);
-          return loaded;
+          _fallback = true;
+          final safe = loaded.copyWith(manualMuted: true);
+          await save(safe);
+          return safe;
         }
       }
     } catch (_) {
       // 无关紧要，返回新生成的隔离身份配置。
     }
 
-    final initial = UserProfileSettings(clientId: fallbackId);
+    final initial = UserProfileSettings(clientId: fallbackId, manualMuted: true);
     await save(initial);
     return initial;
   }
@@ -285,10 +313,13 @@ class FileBackedProfileStore implements ProfileStore {
       try {
         final tmpFile = File('${file.path}.tmp');
         await tmpFile.writeAsString(encoded, flush: true);
-        if (await file.exists()) {
-          await file.delete();
-        }
+        // Replace in one rename. Never leave a delete/rename gap in which
+        // a restart could recover an old, unmuted preference.
         await tmpFile.rename(file.path);
+        if (_fallback) {
+          final prefs = await SharedPreferences.getInstance();
+          _fallback = !await prefs.remove(_prefsKey);
+        }
         return;
       } catch (_) {
         // 退回到 SharedPreferences。
@@ -297,7 +328,7 @@ class FileBackedProfileStore implements ProfileStore {
 
     try {
       final prefs = await SharedPreferences.getInstance();
-      await prefs.setString(_prefsKey, encoded);
+      _fallback = await prefs.setString(_prefsKey, encoded);
     } catch (_) {
       // 测试环境或只读环境静默忽略。
     }

@@ -205,7 +205,25 @@ class VoiceRoomController extends ChangeNotifier {
   bool get isSpaceCall => _spaceCall;
   UserProfileSettings get settings => _settings;
   bool get initialized => _initialized;
-  bool get isBusy => _busy;
+  bool _localTest = false;
+  bool get isBusy => _busy || _localTest;
+
+  // Acquire before opening the dialog. Admission, tray joins and invite links
+  // must not start a call while a local recording or replay is in progress.
+  bool beginLocalTest() {
+    if (_disposed || isBusy || isInRoom || _leaving != null ||
+        _bridge.platformName != 'windows') {
+      return false;
+    }
+    _localTest = true;
+    _safeNotify();
+    return true;
+  }
+
+  void endLocalTest() {
+    _localTest = false;
+    _safeNotify();
+  }
   String? get statusMessage => _statusMessage;
   String? get errorMessage => _errorMessage ?? _microphoneError;
   String? get microphoneError => _microphoneError;
@@ -366,6 +384,8 @@ class VoiceRoomController extends ChangeNotifier {
     await _bridge.initializeDesktopWindow(title: '托梦');
 
     _settings = await _profileStore.load();
+    _policy.setManualMuted(_settings.manualMuted);
+    _policy.setDeafened(_settings.deafened);
     if (!supportsPushToTalk && _settings.inputMode == VoiceInputMode.ptt) {
       // Save the safety latch together with the mode. Merely launching the
       // app, or leaving a channel without speaking, must not unlock the mic.
@@ -566,7 +586,7 @@ class VoiceRoomController extends ChangeNotifier {
         _audioDeviceWarning = '无法确认音频设备，请刷新设备列表。';
         if (isInRoom) {
           _activeInput = null;
-          _policy.triggerSafeMute();
+          _safeMute();
           if (!prepare) await _applyMicPolicyToLiveKit();
         }
       }
@@ -603,7 +623,7 @@ class VoiceRoomController extends ChangeNotifier {
       final lost = previous != null && !inputDevices.any((d) => d.id == previous);
       if (input == null || lost) {
         _pttReleaseTimer?.cancel();
-        _policy.triggerSafeMute();
+        _safeMute();
         _statusMessage = '麦克风断开，已静音。确认设备后请手动开麦。';
         if (!prepare) await _applyMicPolicyToLiveKit();
       }
@@ -618,7 +638,7 @@ class VoiceRoomController extends ChangeNotifier {
         _activeInput = ok ? input : null;
         if (!ok && input != null) {
           warnings.add('麦克风切换失败，已静音。请刷新设备后重试。');
-          _policy.triggerSafeMute();
+          _safeMute();
         }
         if (!prepare && !lost && input != null) {
           await _applyMicPolicyToLiveKit();
@@ -763,7 +783,7 @@ class VoiceRoomController extends ChangeNotifier {
     String? createSecret,
   }) async {
     if (_leaving != null) await _leaving;
-    if (_disposed || _busy || isInRoom) return false;
+    if (_disposed || isBusy || isInRoom) return false;
     final checkedServer = InviteLinkParser.validateServerUrl(serverUrl);
     final trimmedNick = nickname.trim();
     if (checkedServer.url == null) {
@@ -777,7 +797,7 @@ class VoiceRoomController extends ChangeNotifier {
       _safeNotify();
       return false;
     }
-    if (!await _ensureMicPermissionBeforeJoin()) {
+    if (!await _ensureMicPermissionBeforeJoin() || _disposed || isBusy || isInRoom) {
       return false;
     }
 
@@ -824,7 +844,7 @@ class VoiceRoomController extends ChangeNotifier {
     required String nickname,
   }) async {
     if (_leaving != null) await _leaving;
-    if (_disposed || _busy || isInRoom) return false;
+    if (_disposed || isBusy || isInRoom) return false;
     final checkedServer = InviteLinkParser.validateServerUrl(serverUrl);
     final trimmedNick = nickname.trim();
     final trimmedCode = inviteCode.trim();
@@ -844,7 +864,7 @@ class VoiceRoomController extends ChangeNotifier {
       _safeNotify();
       return false;
     }
-    if (!await _ensureMicPermissionBeforeJoin()) {
+    if (!await _ensureMicPermissionBeforeJoin() || _disposed || isBusy || isInRoom) {
       return false;
     }
 
@@ -889,7 +909,7 @@ class VoiceRoomController extends ChangeNotifier {
     bool startDeafened = false,
   }) async {
     if (_leaving != null) await _leaving;
-    if (_disposed || _busy || isInRoom) return;
+    if (_disposed || isBusy || isInRoom) return;
     _busy = true;
     clearMessages();
     try {
@@ -950,12 +970,13 @@ class VoiceRoomController extends ChangeNotifier {
     _networkMetrics = const NetworkMetricsSnapshot();
     _memberLatency.clear();
 
-    _policy.resetForLeave();
-    _policy.setManualMuted(muted || _needsMobileUnmute);
+    _policy.enterRoom(
+      muted: muted || _settings.manualMuted || _needsMobileUnmute,
+      deafened: deafened || _settings.deafened,
+      hostMuted: session.isHostMuted,
+    );
     if (_needsMobileUnmute) _statusMessage = _mobileMuteNotice;
-    _policy.setDeafened(deafened);
     _policy.setInputMode(_settings.inputMode);
-    _policy.setHostMuted(session.isHostMuted);
     await _prepareVoiceQuality();
     if (!_currentCall(audioSession)) return;
     await _prepareWindowsCall();
@@ -1080,30 +1101,53 @@ class VoiceRoomController extends ChangeNotifier {
   /// 切换手动静音（最高优先级）。
   Future<void> toggleMute() => setManualMuted(!_policy.manualMuted);
 
+  void _safeMute() {
+    _policy.triggerSafeMute();
+    if (!_settings.manualMuted) unawaited(_rememberControls(muted: true));
+  }
+
+  // Update the profile snapshot before yielding so an immediate leave,
+  // another settings write or a late microphone callback cannot undo mute.
+  Future<void> _rememberControls({bool? muted, bool? deafened}) async {
+    _settings = _settings.copyWith(
+      manualMuted: muted,
+      deafened: deafened,
+      mobileUnmuteRequired: muted == false ? false : null,
+    );
+    try {
+      await _profileStore.save(_settings);
+    } catch (_) {
+      if (_disposed) return;
+      _statusMessage = '声音开关仅在本次运行中生效，下次启动请确认麦克风状态。';
+      _safeNotify();
+    }
+  }
+
   bool get _readyForAudioFeedback => !_disposed && isInRoom &&
       !_reconnectingSession && _connectionPhase == RoomConnectionPhase.connected;
 
   Future<void> setManualMuted(bool muted) async {
-    if (!muted && _firstVoiceNotice) return;
+    if (_disposed || !isInRoom || (!muted && (_firstVoiceNotice || isHostMuted))) return;
     if (_policy.manualMuted == muted) return;
-    if (!muted && _needsMobileUnmute && (!isInRoom || isHostMuted)) return;
     _pttReleaseTimer?.cancel();
     final wasOpen = isMicActivelyPublishing;
     final manual = _readyForAudioFeedback && inputMode == VoiceInputMode.vad;
     _policy.setManualMuted(muted);
     final applying = _applyMicPolicyToLiveKit();
     final revision = _micRevision;
+    final saving = muted ? _rememberControls(muted: true) : null;
     await applying;
+    await saving;
     if (_disposed || revision != _micRevision) return;
-    if (!muted && _needsMobileUnmute && _microphoneError == null) {
-      _settings = _settings.copyWith(mobileUnmuteRequired: false);
+    if (!muted && _microphoneError == null && !_policy.manualMuted) {
       if (_statusMessage == _mobileMuteNotice) _statusMessage = null;
-      try {
-        await _profileStore.save(_settings);
-      } catch (_) {
-        _statusMessage = '已取消静音，但设置未保存，下次启动时将继续静音。';
-      }
+      await _rememberControls(muted: false);
       if (_disposed || revision != _micRevision) return;
+    } else if (!muted && _microphoneError != null) {
+      _safeMute();
+      await _applyMicPolicyToLiveKit();
+      if (_disposed || _micRevision != revision + 1) return;
+      _microphoneError ??= '开麦失败，已保持静音。请检查设备后再点开麦。';
     }
     final changed = manual && _readyForAudioFeedback &&
         _microphoneError == null && wasOpen != isMicActivelyPublishing;
@@ -1117,8 +1161,10 @@ class VoiceRoomController extends ChangeNotifier {
 
   /// 切换闭耳（屏蔽所有远端声音 + 暂停发麦，但不覆写用户的手动静音意图）。
   Future<void> toggleDeafen() async {
+    if (_disposed || !isInRoom) return;
     _pttReleaseTimer?.cancel();
     _policy.toggleDeafened();
+    final saving = _rememberControls(deafened: _policy.deafened);
     _channelSounds.headphones(
       deafened: _policy.deafened,
       audible: _readyForAudioFeedback && channelSoundsEnabled &&
@@ -1126,6 +1172,7 @@ class VoiceRoomController extends ChangeNotifier {
     );
     await _applyMicPolicyToLiveKit();
     await _applyRemoteVolumesToLiveKit();
+    await saving;
     await _syncBackgroundAndTray();
     await _broadcastLocalState();
     _safeNotify();
@@ -1539,7 +1586,7 @@ class VoiceRoomController extends ChangeNotifier {
     }
     if (event.isErrorSafeMute) {
       _pttReleaseTimer?.cancel();
-      _policy.triggerSafeMute();
+      _safeMute();
       await _applyMicPolicyToLiveKit();
       await _syncBackgroundAndTray();
       await _broadcastLocalState();
@@ -1627,7 +1674,7 @@ class VoiceRoomController extends ChangeNotifier {
         }
         // 输入设备丢失自动触发安全静音，防止切到其他麦误开麦。
         _pttReleaseTimer?.cancel();
-        _policy.triggerSafeMute();
+          _safeMute();
         if (isInRoom) await _applyMicPolicyToLiveKit();
         await refreshAudioDevices();
         if (isInRoom) {

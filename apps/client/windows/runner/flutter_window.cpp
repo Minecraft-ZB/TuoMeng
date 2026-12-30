@@ -6,6 +6,7 @@
 #include <variant>
 
 #include "default_audio_devices.h"
+#include "echo_test.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "microphone_gain.h"
 #include "playback_suppression.h"
@@ -27,6 +28,39 @@ void HandleNetworkMethod(const flutter::MethodCall<Value>& call,
 
 void HandleAudioMethod(const flutter::MethodCall<Value>& call,
                        std::unique_ptr<flutter::MethodResult<Value>> result) {
+  if (call.method_name() == "startEchoTest") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    const auto get = [args](const char* name) -> std::string {
+      if (!args) return {};
+      const auto item = args->find(Value(name));
+      const auto* value = item == args->end() ? nullptr :
+          std::get_if<std::string>(&item->second);
+      return value ? *value : std::string{};
+    };
+    result->Success(Value(tuomeng::selftest::Start(
+        get("input"), get("output"), get("mode"))));
+    return;
+  }
+  if (call.method_name() == "echoTestInfo") {
+    const auto test = tuomeng::selftest::Read();
+    result->Success(Value(flutter::EncodableMap{
+        {Value("state"), Value(std::string(test.state))},
+        {Value("elapsed"), Value(test.elapsed)},
+        {Value("quiet"), Value(test.quiet)},
+        {Value("clipped"), Value(test.clipped)},
+        {Value("bluetooth"), Value(test.bluetooth)},
+        {Value("reduction"), Value(test.reduction)}}));
+    return;
+  }
+  if (call.method_name() == "playEchoTest") {
+    const auto* wet = std::get_if<bool>(call.arguments());
+    result->Success(Value(wet && tuomeng::selftest::Play(*wet)));
+    return;
+  }
+  if (call.method_name() == "stopEchoTest") {
+    result->Success(Value(tuomeng::selftest::Stop()));
+    return;
+  }
   if (call.method_name() == "readDefaults") {
     const auto devices = ReadDefaultAudioDevices();
     if (!devices) {
@@ -169,6 +203,7 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  tuomeng::selftest::Stop(true);
   if (flutter_controller_) {
     if (clipboard_channel_) {
       clipboard_channel_->SetMethodCallHandler(nullptr);
@@ -195,6 +230,10 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if ((message == WM_SHOWWINDOW && !wparam) ||
+      (message == WM_SIZE && wparam == SIZE_MINIMIZED)) {
+    tuomeng::selftest::Stop();
+  }
   // File I/O and PNG encoding finish on a worker. Only the owning platform
   // thread can deliver a MethodResult. A window message carries no pointers.
   if (message == tuomeng::paste::kComplete) {

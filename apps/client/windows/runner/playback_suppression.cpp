@@ -107,6 +107,8 @@ struct Format {
   }
 };
 
+}  // namespace
+
 // Windows labels some A2DP loudspeakers as headphones. Check the PnP
 // transport before the friendly form factor. No endpoint names are logged.
 EchoMode SelectMode(const std::string& pref, IMMDevice* device,
@@ -138,6 +140,7 @@ EchoMode SelectMode(const std::string& pref, IMMDevice* device,
   return EchoMode::speaker;
 }
 
+namespace {
 const char* ModeName(EchoMode mode) {
   if (mode == EchoMode::bluetooth) return "bluetooth";
   if (mode == EchoMode::headphones) return "headphones";

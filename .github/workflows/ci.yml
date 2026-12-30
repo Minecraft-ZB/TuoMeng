@@ -137,7 +137,7 @@ jobs:
           $source = Join-Path $env:GITHUB_WORKSPACE 'packaging\windows'
           $native = Join-Path $env:GITHUB_WORKSPACE 'apps\client\windows\runner'
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /DNOMINMAX /DUNICODE /D_UNICODE "$source\test-playback-timing.cpp" "$native\playback_suppression.cpp" ole32.lib cfgmgr32.lib /Fe:timing.exe
+          cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /DNOMINMAX /DUNICODE /D_UNICODE /DTM_TEST_VOICE "$source\test-playback-timing.cpp" "$native\playback_suppression.cpp" "$native\echo_test.cpp" ole32.lib cfgmgr32.lib sapi.lib /Fe:timing.exe
           if ($LASTEXITCODE) { throw 'Windows audio compilation failed' }
           .\timing.exe
           if ($LASTEXITCODE) { throw 'Windows audio timing test failed' }

@@ -1,9 +1,14 @@
 // Integrated WASAPI packet schedule -> adaptive processor -> diagnostics.
 // No system audio. The same timeline and Process() run in the live callback.
 #include "../../apps/client/windows/runner/playback_pipeline.h"
+#include "../../apps/client/windows/runner/echo_test_audio.h"
 #ifdef _WIN32
 #include "../../apps/client/windows/runner/playback_suppression.h"
+#include "../../apps/client/windows/runner/echo_test.h"
 #include <string>
+#ifdef TM_TEST_VOICE
+namespace tuomeng::selftest { bool TestPrompt(); }
+#endif
 #endif
 
 #include <cassert>
@@ -102,10 +107,53 @@ void Integrated(int rate, int lag_ms, EchoMode mode) {
   assert(pipeline->delay.load() == -1 && pipeline->match.load() == 0);
   assert(pipeline->last_sound.load() == 0 && pipeline->reduction.load() == -1);
 }
+void LocalReplay() {
+  using namespace tuomeng::selftest;
+  Clip prompt(kFrames), dry(kFrames), wet(kFrames);
+  auto pipeline = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  const auto silence = Compare(prompt, dry, wet, *pipeline);
+  assert(silence.quiet && silence.reduction == -1 && wet == dry);
+  std::mt19937 gen(90210);
+  std::uniform_int_distribution<int> noise(-3000, 3000);
+  constexpr int lag = 312 * 48;
+  int v = 0;
+  double local_energy = 0;
+  std::vector<double> near_voice(kFrames);
+  for (int i = 0; i < kFrames; ++i) {
+    v = v * 3 / 4 + noise(gen);
+    prompt[i] = static_cast<int16_t>(v);
+    const int local = i >= 5 * kRate ? noise(gen) : 0;
+    near_voice[i] = local;
+    local_energy += local * local;
+    dry[i] = static_cast<int16_t>(local + (i >= lag ? prompt[i - lag] / 3 : 0));
+  }
+  const auto original = dry;
+  pipeline = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  const auto result = Compare(prompt, dry, wet, *pipeline);
+  assert(dry == original && !result.quiet && !result.clipped);
+  double retained = 0;
+  for (int i = 5 * kRate; i < kFrames; ++i) retained += near_voice[i] * wet[i];
+  std::printf("Local replay, solo %d dB, near speech component %.3f\n",
+              result.reduction, retained / local_energy);
+  assert(result.reduction >= 6 && retained / local_energy > 0.90);
+  dry[1200] = 32767;
+  pipeline = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  const auto clipped = Compare(prompt, dry, wet, *pipeline);
+  assert(clipped.clipped && clipped.reduction == -1);
+}
 }  // namespace
 
 int main() {
+  LocalReplay();
 #ifdef _WIN32
+  assert(!tuomeng::selftest::Start("", "", "auto"));
+#ifdef TM_TEST_VOICE
+  std::puts(tuomeng::selftest::TestPrompt() ? "Local speech in memory: OK" :
+            "Local speech in memory: no usable Windows voice");
+#endif
+  assert(!tuomeng::selftest::Play(false));
+  assert(std::string(tuomeng::selftest::Read().state) == "idle");
+  tuomeng::selftest::Stop(true);
   assert(std::string(tuomeng::ReadPlaybackInfo().state) == "off");
   assert(!tuomeng::ConfigurePlaybackSuppression(true, "", "unknown"));
   assert(tuomeng::ConfigurePlaybackSuppression(false, "", "auto"));

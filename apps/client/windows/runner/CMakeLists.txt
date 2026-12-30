@@ -10,6 +10,7 @@ add_executable(${BINARY_NAME} WIN32
   "flutter_window.cpp"
   "chat_clipboard.cpp"
   "default_audio_devices.cpp"
+  "echo_test.cpp"
   "microphone_gain.cpp"
   "playback_suppression.cpp"
   "physical_interfaces.cpp"
@@ -41,7 +42,7 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
 target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "ole32.lib" "iphlpapi.lib")
-target_link_libraries(${BINARY_NAME} PRIVATE "windowscodecs.lib" "shell32.lib" "cfgmgr32.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "windowscodecs.lib" "shell32.lib" "cfgmgr32.lib" "sapi.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 
 # Run the Flutter tool portions of the build. This must not be removed.

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuomeng/core/api_client.dart';
 import 'package:tuomeng/core/livekit_adapter.dart';
@@ -111,6 +112,8 @@ class _Room extends VoiceRoomController {
   @override
   List<PlatformAudioDevice> audioDevices = [];
   @override
+  Future<void> refreshAudioDevices() async {}
+  @override
   List<PlatformAudioDevice> get inputDevices =>
       audioDevices.where((d) => d.kind == AudioDeviceKind.input).toList();
   @override
@@ -213,6 +216,61 @@ Future<_Room> _open(
 }
 
 void main() {
+  testWidgets('local echo test requires consent, replays both versions and clears on close', (tester) async {
+    await tester.binding.setSurfaceSize(const Size(1000, 820));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    final calls = <MethodCall>[];
+    const channel = MethodChannel('tuomeng/windows_audio');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    var stage = 'recording';
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      calls.add(call);
+      if (call.method == 'echoTestInfo') {
+        return {'state': stage, 'elapsed': 5500, 'reduction': 10, 'bluetooth': true};
+      }
+      return true;
+    });
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final room = await _open(tester);
+    room.devices([_builtIn, _speaker, _usb]);
+    await room.selectInputDevice('usb');
+    await tester.pumpAndSettle();
+    final item = find.byKey(const Key('local_echo_test'));
+    await tester.ensureVisible(item);
+    await tester.pumpAndSettle();
+    await tester.tap(item);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('桌面麦克风  →  蓝牙音箱'), findsOneWidget);
+    expect(room.isBusy, isTrue);
+    expect(calls.where((c) => c.method == 'startEchoTest'), isEmpty);
+    await tester.tap(find.text('开始测试'));
+    await tester.pump();
+    expect(calls.firstWhere((c) => c.method == 'startEchoTest').arguments,
+        {'input':'usb', 'output':'bt', 'mode':'auto'});
+    expect(find.textContaining('现在跟着说'), findsOneWidget);
+    stage = 'ready';
+    await tester.pump(const Duration(milliseconds: 200));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('降低约 10 dB'), findsOneWidget);
+    for (final which in ['听处理前', '听处理后']) {
+      await tester.tap(find.text(which));
+      await tester.pump(const Duration(milliseconds: 250));
+      await tester.pumpAndSettle();
+    }
+    expect(calls.where((c) => c.method == 'playEchoTest').map((c) => c.arguments), [false,true]);
+    await tester.tap(find.text('关闭并清空'));
+    await tester.pumpAndSettle();
+    expect(calls.last.method, 'stopEchoTest');
+    expect(room.isBusy, isFalse);
+    expect(room.isInRoom, isFalse);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('mobile settings do not offer the Windows recorder', (tester) async {
+    await _open(tester, platform: 'android');
+    expect(find.byKey(const Key('local_echo_test')), findsNothing);
+  });
+
   testWidgets(
     'room sliders directly adjust mic and individual listening volume',
     (tester) async {

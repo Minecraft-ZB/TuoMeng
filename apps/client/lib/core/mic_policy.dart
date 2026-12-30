@@ -140,10 +140,18 @@ class VoiceAudioPolicy {
     _pttTransmitting = false;
   }
 
-  /// 离开房间重置会话态（保留输入模式偏好）。
+  /// Room admission may only add restrictions. A join's default 'false'
+  /// must never count as the user's express consent to open the microphone.
+  void enterRoom({required bool muted, required bool deafened, required bool hostMuted}) {
+    resetForLeave();
+    if (muted) setManualMuted(true);
+    if (deafened) setDeafened(true);
+    setHostMuted(hostMuted);
+  }
+
+  /// Only transient room state is cleared. Manual mute and deafen belong to
+  /// the local device, including across failure, takeover and rapid rejoin.
   void resetForLeave() {
-    _manualMuted = false;
-    _deafened = false;
     _hostMuted = false;
     _pttTransmitting = false;
     _interruptedBySystem = false;

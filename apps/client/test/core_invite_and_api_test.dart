@@ -73,10 +73,12 @@ void main() {
 
         final loadedA = await storeA.load();
         final loadedB = await storeB.load();
+        expect(loadedA.manualMuted, isTrue);
         expect(loadedA.clientId, isNot(equals(loadedB.clientId)));
 
         await storeA.save(
-          loadedA.copyWith(serverUrl: 'http://127.0.0.1:8780', nickname: 'Alice'),
+          loadedA.copyWith(serverUrl: 'http://127.0.0.1:8780', nickname: 'Alice',
+            manualMuted: false, deafened: true),
         );
         await storeB.save(
           loadedB.copyWith(serverUrl: 'http://127.0.0.1:8780', nickname: 'Bob'),
@@ -84,6 +86,12 @@ void main() {
 
         expect((await storeA.load()).nickname, 'Alice');
         expect((await storeB.load()).nickname, 'Bob');
+        expect((await storeA.load()).manualMuted, isFalse);
+        expect((await storeA.load()).deafened, isTrue);
+        expect((await storeB.load()).manualMuted, isTrue);
+        expect((await storeB.load()).deafened, isFalse);
+        await File('${root.path}/alice/profile_settings.json.tmp').writeAsString('{');
+        expect((await storeA.load()).manualMuted, isTrue);
       } finally {
         await root.delete(recursive: true);
       }
