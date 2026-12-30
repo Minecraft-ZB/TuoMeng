@@ -8,6 +8,9 @@ struct Info {
   const char* state;
   int elapsed;
   int reduction;
+  int matched_ms;
+  int delay_ms;
+  bool weak_reference;
   bool quiet;
   bool clipped;
   bool bluetooth;

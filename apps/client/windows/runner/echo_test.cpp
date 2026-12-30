@@ -24,6 +24,8 @@ std::atomic<Phase> phase{Phase::idle};
 std::atomic<Replay> replay{Replay::none};
 std::atomic<bool> cancelled{false}, bluetooth{false}, quiet{false}, clipped{false};
 std::atomic<int> elapsed{0}, reduction{-1};
+std::atomic<int> matched_ms{0}, delay_ms{-1};
+std::atomic<bool> weak_reference{false};
 HANDLE worker = nullptr;  // Only the owning Flutter platform thread touches this.
 
 struct Request {
@@ -197,6 +199,9 @@ Phase Session(const Request& request) {
     quiet.store(measured.quiet);
     clipped.store(measured.clipped);
     reduction.store(measured.reduction);
+    matched_ms.store(measured.matched_ms);
+    delay_ms.store(measured.delay_ms);
+    weak_reference.store(measured.weak_reference);
     SecureZeroMemory(pipeline.get(), sizeof(PlaybackPipeline));
   }
   phase.store(Phase::ready);
@@ -267,6 +272,9 @@ bool Start(const std::string& input, const std::string& output,
   replay.store(Replay::none);
   elapsed.store(0);
   reduction.store(-1);
+  matched_ms.store(0);
+  delay_ms.store(-1);
+  weak_reference.store(false);
   quiet.store(false);
   clipped.store(false);
   bluetooth.store(false);
@@ -302,6 +310,7 @@ Info Read() {
                          "headphones", "expired"};
   const auto current = phase.load();
   return {names[static_cast<int>(current)], elapsed.load(), reduction.load(),
+          matched_ms.load(), delay_ms.load(), weak_reference.load(),
           quiet.load(), clipped.load(), bluetooth.load()};
 }
 }  // namespace tuomeng::selftest

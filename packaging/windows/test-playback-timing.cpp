@@ -145,6 +145,24 @@ void LocalReplay() {
   std::printf("Local replay, solo %d dB, near speech component %.3f\n",
               result.reduction, retained / local_energy);
   assert(result.reduction >= 6 && retained / local_energy > 0.90);
+  assert(result.matched_ms >= 200 && result.delay_ms >= 0);
+  // A speaker with reversed polarity and a long delay must be recognized
+  // independently of the linear canceller. No user audio in this fixture.
+  auto guard = std::make_unique<tuomeng::RoomEchoGuard>();
+  int found = 0;
+  for (int offset = 0; offset < 4 * kRate; offset += 480) {
+    PlaybackTimeline::Block input{}, sound{};
+    for (int j = 0; j < 480; ++j) {
+      const int i = offset + j;
+      sound[j] = prompt[i] / 32768.0f;
+      if (i >= lag + 173) {
+        input[j] = -0.32f * prompt[i - lag] + 0.12f * prompt[i - lag - 173];
+      }
+    }
+    const auto check = guard->Inspect(sound, input.data(), 480, true);
+    if (check.gain < 0.1f && std::abs(check.delay - 312) < 3) ++found;
+  }
+  assert(found > 260);
   dry[1200] = 32767;
   pipeline = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
   const auto clipped = Compare(prompt, dry, wet, *pipeline);

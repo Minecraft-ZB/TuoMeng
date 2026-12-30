@@ -48,6 +48,9 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
         {Value("elapsed"), Value(test.elapsed)},
         {Value("quiet"), Value(test.quiet)},
         {Value("clipped"), Value(test.clipped)},
+        {Value("matchedMs"), Value(test.matched_ms)},
+        {Value("delayMs"), Value(test.delay_ms)},
+        {Value("weakReference"), Value(test.weak_reference)},
         {Value("bluetooth"), Value(test.bluetooth)},
         {Value("reduction"), Value(test.reduction)}}));
     return;

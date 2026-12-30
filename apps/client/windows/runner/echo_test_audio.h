@@ -35,6 +35,9 @@ inline bool PlacePhrase(Clip& prompt, int start, const Clip& samples) {
 
 struct Measurement {
   int reduction = -1;
+  int matched_ms = 0;
+  int delay_ms = -1;
+  bool weak_reference = false;
   bool quiet = true;
   bool clipped = false;
 };
@@ -65,7 +68,10 @@ inline Measurement Compare(const Clip& prompt, const Clip& raw, Clip& filtered,
     // The listener is asked to stay silent in the first five seconds.
     // Include unmatched blocks and convergence in this power comparison.
     const bool solo = offset < 5 * kRate;
-    if (solo && pipeline.engine.matched()) ++matches;
+    if (solo && pipeline.recognized) {
+      ++matches;
+      result.delay_ms = pipeline.delay.load();
+    }
     for (int j = 0; j < 480; ++j) {
       const auto i = offset + j;
       filtered[i] = static_cast<int16_t>(std::clamp(
@@ -77,7 +83,9 @@ inline Measurement Compare(const Clip& prompt, const Clip& raw, Clip& filtered,
     }
   }
   result.quiet = loud < 480;
-  if (matches >= 20 && before > 5 * kRate * 100.0 && !result.clipped) {
+  result.matched_ms = matches * 10;
+  result.weak_reference = before <= 5 * kRate * 100.0;
+  if (!result.weak_reference && !result.clipped && !result.quiet) {
     result.reduction = static_cast<int>(std::clamp(
         std::round(10 * std::log10(before / std::max(1.0, after))), 0.0, 60.0));
   }

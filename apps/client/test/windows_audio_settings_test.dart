@@ -226,7 +226,8 @@ void main() {
     messenger.setMockMethodCallHandler(channel, (call) async {
       calls.add(call);
       if (call.method == 'echoTestInfo') {
-        return {'state': stage, 'elapsed': 5500, 'reduction': 10, 'bluetooth': true};
+        return {'state': stage, 'elapsed': 5500, 'reduction': 10, 'bluetooth': true,
+          'matchedMs': 1520, 'delayMs': 295};
       }
       return true;
     });
@@ -252,6 +253,7 @@ void main() {
     await tester.pump(const Duration(milliseconds: 200));
     await tester.pumpAndSettle();
     expect(find.textContaining('降低约 10 dB'), findsOneWidget);
+    expect(find.textContaining('匹配到 1.52 秒回声，延迟约 295 毫秒'), findsOneWidget);
     for (final which in ['听处理前', '听处理后']) {
       await tester.tap(find.text(which));
       await tester.pump(const Duration(milliseconds: 250));

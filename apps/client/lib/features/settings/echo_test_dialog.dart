@@ -216,7 +216,18 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
       final state = info?['state'] as String? ?? 'device';
       final elapsed = info?['elapsed'] as int? ?? 0;
       final db = info?['reduction'] as int? ?? -1;
+      final matched = info?['matchedMs'] as int?;
+      final delay = info?['delayMs'] as int? ?? -1;
       final mode = info?['bluetooth'] == true ? '蓝牙音箱' : '普通音箱';
+      final detail = matched == null
+          ? ''
+          : '\n匹配到 ${(matched / 1000).toStringAsFixed(2)} 秒回声'
+              '${matched >= 200 && delay >= 0 ? '，延迟约 $delay 毫秒' : ''}。';
+      final tip = matched != null && matched < 200
+          ? '匹配时间太短。请核对音箱和麦克风，蓝牙外放可手选「蓝牙音箱」。'
+          : db <= 2
+          ? '这次几乎没压下去。请暂停其他声音，让麦克风离音箱远一点再试。'
+          : '数值也包含环境声，请以回听为准。';
       if (_state != state || _elapsed != elapsed) {
         setState(() {
           _state = state;
@@ -225,9 +236,11 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
               ? '录音有爆音，请调低外放音量或把麦克风移远再测。'
               : info?['quiet'] == true
               ? '几乎没录到声音，请检查麦克风和音箱后再测。'
+              : info?['weakReference'] == true
+              ? '前 5 秒录到的声音太轻，无法判断消回声效果。请先听原声，确认音箱确实在响。'
               : db < 0
               ? '没有稳定识别到回声。先听处理前，确认音箱声有没有被录进去。'
-              : '$mode · 前 5 秒整体声音降低约 $db dB。这个数值也包含环境声。';
+              : '$mode · 前 5 秒整体声音降低约 $db dB。$detail\n$tip';
         });
       }
       if (const [

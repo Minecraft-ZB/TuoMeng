@@ -1,6 +1,31 @@
 // Exercise the signal sent by the actual processor. Tests never access an
 // audio device, recording, network connection, or application profile.
-#include "../../apps/client/windows/runner/echo_canceller.h"
+#include "../../apps/client/windows/runner/playback_pipeline.h"
+
+// Replay the exact same regression scenarios through both the underlying
+// linear canceller and the complete call / speaker-test processor.
+struct FullPath {
+  tuomeng::PlaybackPipeline pipeline;
+  explicit FullPath(tuomeng::EchoMode mode) : pipeline(mode) {}
+  int count = 0;
+  int64_t tick = 1000000;
+  bool overlap = false;
+  void Reference(float x) {
+    if (!count) pipeline.timeline.Begin(tick, 48000, false);
+    pipeline.timeline.Sample(x);
+    ++count;
+  }
+  void Process(float* samples, int frames) {
+    pipeline.timeline.End();
+    tick += 480;
+    count = 0;
+    const bool single = pipeline.Process(frames, samples, tick, tick / 48);
+    overlap = !single && pipeline.recognized;
+  }
+  bool matched() const { return pipeline.recognized; }
+  int delay_ms() const { return pipeline.delay.load(); }
+  bool double_talk() const { return overlap; }
+};
 
 #include <algorithm>
 #include <array>
@@ -122,8 +147,9 @@ struct Scenario {
   bool overlap_from_start = false;
 };
 
+template<class Processor>
 void Exercise(const Scenario& s) {
-  auto engine = std::make_unique<EchoCanceller>(s.mode);
+  auto engine = std::make_unique<Processor>(s.mode);
   auto render = Source(0x937d5b42, s.voiced);
   const auto local = Source(0x15f7a616, s.voiced);
   Wave room(render.size());
@@ -232,11 +258,12 @@ void Exercise(const Scenario& s) {
   Check(changed.Ratio() < 0.20, s.name, "unexpected echo on near voice after silence");
 }
 
+template<class Processor>
 void Unrelated(EchoMode mode, bool voiced = false,
                uint32_t render_seed = 0xaf2ddc89, uint32_t mic_seed = 0x243fde51) {
   const auto render = Source(render_seed, voiced);
   const auto local = Source(mic_seed, voiced);
-  auto engine = std::make_unique<EchoCanceller>(mode);
+  auto engine = std::make_unique<Processor>(mode);
   std::array<float, kFrames> mic{};
   Signal changed;
   int false_positives = 0;
@@ -260,19 +287,25 @@ void Unrelated(EchoMode mode, bool voiced = false,
 }
 }  // namespace
 
-int main() {
-  Exercise({"BT", EchoMode::bluetooth, 480, 273.38, 0, 0, 0.36f});
-  Exercise({"BT vowels", EchoMode::bluetooth, 480, 273.38, 0, 0, 0.36f, true});
-  Exercise({"BT both at startup", EchoMode::bluetooth, 480, 273.38, 0, 0,
+template<class Processor>
+void Suite() {
+  Exercise<Processor>({"BT", EchoMode::bluetooth, 480, 273.38, 0, 0, 0.36f});
+  Exercise<Processor>({"BT vowels", EchoMode::bluetooth, 480, 273.38, 0, 0, 0.36f, true});
+  Exercise<Processor>({"BT both at startup", EchoMode::bluetooth, 480, 273.38, 0, 0,
             0.36f, false, true});
-  Exercise({"BT quiet near", EchoMode::bluetooth, 480, 681.61, 0, 0, 0.15f});
-  Exercise({"BT clock drift", EchoMode::bluetooth, 480, 187.73, 65, 82, 0.33f});
-  Exercise({"32 kHz", EchoMode::bluetooth, 320, 319.44, 0, 0, 0.34f});
-  Exercise({"16 kHz", EchoMode::speaker, 160, 47.18, 0, 0, 0.34f});
-  Unrelated(EchoMode::bluetooth);
-  Unrelated(EchoMode::bluetooth, true);
+  Exercise<Processor>({"BT quiet near", EchoMode::bluetooth, 480, 681.61, 0, 0, 0.15f});
+  Exercise<Processor>({"BT clock drift", EchoMode::bluetooth, 480, 187.73, 65, 82, 0.33f});
+  Exercise<Processor>({"32 kHz", EchoMode::bluetooth, 320, 319.44, 0, 0, 0.34f});
+  Exercise<Processor>({"16 kHz", EchoMode::speaker, 160, 47.18, 0, 0, 0.34f});
+  Unrelated<Processor>(EchoMode::bluetooth);
+  Unrelated<Processor>(EchoMode::bluetooth, true);
   // Independent 159 Hz and 157 Hz vowels. Their first few periods look alike.
-  Unrelated(EchoMode::bluetooth, true, 0xaf2dff59, 0x243fb581);
-  Unrelated(EchoMode::headphones);
+  Unrelated<Processor>(EchoMode::bluetooth, true, 0xaf2dff59, 0x243fb581);
+  Unrelated<Processor>(EchoMode::headphones);
+}
+
+int main() {
+  Suite<EchoCanceller>();
+  Suite<FullPath>();
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }
