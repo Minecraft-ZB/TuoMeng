@@ -9,6 +9,7 @@ import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
 
 import 'models.dart';
+import 'portraits.dart';
 import 'room_controller.dart';
 import 'space_client.dart';
 
@@ -48,6 +49,7 @@ String resolveService(
 class Space {
   Space.fromJson(Map<String, dynamic> data)
     : id = data['id'] as String,
+      avatarVersion = data['avatarVersion'] as String?,
       name = data['name'] as String,
       owner = data['role'] == 'owner',
       admin = data['role'] == 'admin',
@@ -57,6 +59,11 @@ class Space {
       members = data['memberCount'] as int;
   final String id;
   final String name;
+  final String? avatarVersion;
+  Space._updated(Space old, this.name, this.avatarVersion)
+      : id = old.id, owner = old.owner, admin = old.admin,
+        invite = old.invite, locked = old.locked,
+        members = old.members, totalMembers = old.totalMembers;
   final bool owner;
   final bool admin;
   final String? invite;
@@ -187,6 +194,12 @@ class LobbyController extends ChangeNotifier {
   String? pendingCode;
   String? savedName;
   String? _token;
+  PortraitBook? _book;
+  String? _avatarVersion;
+  PortraitBook get _photos => _book ??= PortraitBook(room.api, endpoint, _token!);
+  Portrait? get portrait => _token == null ? null : _photos.get(_avatarVersion);
+  Portrait? serverPortrait(Space s) => _token == null ? null
+      : _photos.get(s.avatarVersion, space: s.id);
   SpaceClient? activeSpace;
   FirstVoiceVisit? _firstVoice;
   bool get firstVoiceMuted => _firstVoice != null;
@@ -288,6 +301,8 @@ class LobbyController extends ChangeNotifier {
     beta = false;
     _view = null;
     _token = null;
+    _book = null;
+    _avatarVersion = null;
     savedName = null;
     if (endpoint.isEmpty) {
       if (fixedService) error = '托梦连接配置有误，请联系服主更新安装包。';
@@ -418,6 +433,8 @@ class LobbyController extends ChangeNotifier {
   Future<void> _accept(Map<String, dynamic> result) async {
     _view = null;
     _token = result['token'] as String;
+    _book = null;
+    _avatarVersion = result['user']['avatarVersion'] as String?;
     await _saveName(result['user']['nickname'] as String);
     await _rememberLocal();
     await _fetch();
@@ -473,6 +490,7 @@ class LobbyController extends ChangeNotifier {
       _checkIdentity(_userId, next['user']['id'] as String);
       _view = null;
       _token = next['token'] as String;
+      _book = null;
       await _saveName(next['user']['nickname'] as String);
     } on ApiException catch (e) {
       if (e.statusCode == 401) await _forget();
@@ -495,6 +513,8 @@ class LobbyController extends ChangeNotifier {
       _Login(savedName!, _token!, _deviceKey, _userId);
 
   void _use(_Login? login) {
+    _book = null;
+    _avatarVersion = null;
     savedName = login?.nickname;
     _view = null;
     _token = login?.token;
@@ -611,6 +631,7 @@ class LobbyController extends ChangeNotifier {
       return;
     }
     _use(next);
+    _avatarVersion = data['user']['avatarVersion'] as String?;
     _previous = previous;
     activeSpace = null;
     activeChannel = 'default';
@@ -666,12 +687,56 @@ class LobbyController extends ChangeNotifier {
   });
 
   Future<void> rename(String name) => _run(() async {
-    final result = await _accountRequest(
-      'auth/profile',
-      body: {'nickname': name},
-    );
+    final body = {'nickname': name};
+    final result = room.isInRoom
+        ? await room.api.lobby(endpoint, 'auth/profile', token: _token, body: body)
+        : await _accountRequest('auth/profile', body: body);
     await _saveName(result['user']['nickname'] as String);
-  });
+  }, listOnly: true);
+
+  void _replaceSpace(String id, String name, String? version) {
+    spaces = [
+      for (final item in spaces)
+        if (item.id == id) Space._updated(item, name, version) else item,
+    ];
+  }
+
+  Future<void> renameSpace(Space space, String name) => _run(() async {
+    final detail = await access(space).rename(name);
+    _replaceSpace(space.id, detail.name, detail.avatarVersion);
+  }, listOnly: true);
+
+  Future<void> changePortrait(Uint8List? image, {Space? space}) =>
+      _run(() async {
+        final version = await _photos.store(image, space: space?.id);
+        if (space == null) {
+          _avatarVersion = version;
+        } else {
+          final current = spaces.where((s) => s.id == space.id).firstOrNull;
+          if (current != null) _replaceSpace(space.id, current.name, version);
+        }
+      }, listOnly: true);
+
+  // Adopt changes made on the other device using the existing room poll.
+  // No login/voice replacement and no extra requests on speaking updates.
+  Future<void> observeProfile(Space space, SpaceDetail detail) async {
+    if (_disposed || busy || !signedIn || detail.self != _userId) return;
+    final me = detail.me;
+    final current = spaces.where((s) => s.id == space.id).firstOrNull;
+    if (current == null || me == null) return;
+    var changed = false;
+    if (detail.name.isNotEmpty && (current.name != detail.name ||
+        current.avatarVersion != detail.avatarVersion)) {
+      _replaceSpace(space.id, detail.name, detail.avatarVersion);
+      changed = true;
+    }
+    if (_avatarVersion != me.avatarVersion || savedName != me.name) {
+      _avatarVersion = me.avatarVersion;
+      if (savedName != me.name) await _saveName(me.name);
+      changed = true;
+    }
+    if (changed) _refresh();
+  }
 
   Future<void> _fetch() async {
     final data = await _accountRequest('spaces');
@@ -679,6 +744,7 @@ class LobbyController extends ChangeNotifier {
     final id = data['user']['id'] as String;
     _checkIdentity(_userId, id);
     final list = _readSpaces(data);
+    _avatarVersion = data['user']['avatarVersion'] as String?;
     if (_userId != id || savedName != name || room.settings.nickname != name) {
       _userId = id;
       await _saveName(name);
@@ -697,6 +763,7 @@ class LobbyController extends ChangeNotifier {
       final data=await room.api.lobby(endpoint,'spaces',token:_token);
       _checkIdentity(_userId,data['user']['id'] as String);
       spaces=_readSpaces(data);
+      _avatarVersion = data['user']['avatarVersion'] as String?;
     }, listOnly: true);
   }
 
@@ -711,6 +778,9 @@ class LobbyController extends ChangeNotifier {
       if (_disposed || _revision != revision || room.isInRoom) return;
       _checkIdentity(_userId, data['user']['id'] as String);
       spaces = _readSpaces(data);
+      _avatarVersion = data['user']['avatarVersion'] as String?;
+      final name = data['user']['nickname'] as String?;
+      if (name != null && savedName != name) await _saveName(name);
       _refresh();
     } on ApiException catch (e) {
       if (e.statusCode == 401 && _revision == revision && _deviceKey != null) {

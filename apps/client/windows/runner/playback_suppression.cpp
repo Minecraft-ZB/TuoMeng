@@ -121,6 +121,7 @@ struct Format {
 };
 
 struct Analysis {
+  static constexpr ULONGLONG kTailMs = PlaybackFilter::kTailMs;
   PlaybackFilter filter;
   AnalysisSampler sampler;
   ULONGLONG last_packet = 0;
@@ -144,7 +145,9 @@ struct Analysis {
     ReleaseSRWLockExclusive(&queue_lock);
     if (!count) return;
     float gain = 1.0f;
-    if (GetTickCount64() - last_packet < 90) {
+    const auto elapsed = GetTickCount64() - last_packet;
+    if (last_packet && elapsed <= kTailMs) {
+      filter.AdvanceIdle(static_cast<int>(elapsed));
       for (int i = 0; i < count; ++i) gain = filter.Analyze(pending[i]);
     }
     SecureZeroMemory(pending, sizeof(pending));
@@ -216,8 +219,13 @@ void FollowOutput(const std::wstring& requested) {
         valid = false;
         break;
       }
-      if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ||
-          now - analysis.last_packet > 100) analysis.Reset();
+      if (now - analysis.last_packet > Analysis::kTailMs) {
+        analysis.Reset();
+      } else if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+        // Resume of a silent mixer does not invalidate audio still queued at
+        // the speaker. Discard only a partially integrated render sample.
+        analysis.sampler = AnalysisSampler{};
+      }
       if (Stopping() || frames > static_cast<UINT32>(format.rate / 5)) {
         valid = false;
       } else {

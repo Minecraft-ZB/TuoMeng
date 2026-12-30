@@ -477,7 +477,10 @@ void main() {
       messenger.setMockMethodCallHandler(channel, (call) async {
         if (call.method == 'playbackSuppressionStatus') return 'ready';
         expect(call.method, 'setPlaybackSuppression');
-        expect(call.arguments['outputDeviceId'], isNull);
+        expect(
+          call.arguments['outputDeviceId'],
+          call.arguments['enabled'] == true ? 'out-b' : null,
+        );
         requests.add(call.arguments['enabled'] as bool);
         if (requests.length == 1) return first.future;
         return true;
@@ -524,6 +527,47 @@ void main() {
       expect(requests.last, isTrue);
       await room.leaveRoom();
       expect(requests.last, isFalse);
+    });
+
+    test('Windows uses the selected speaker for echo suppression, including fallback and mute', () async {
+      final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+      const channel = MethodChannel('tuomeng/windows_audio');
+      final endpoints = <String?>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'playbackSuppressionStatus') return 'ready';
+        final id = call.arguments['outputDeviceId'] as String?;
+        expect(call.arguments['enabled'], id != null);
+        endpoints.add(id);
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final env = await joinWindows(fixedOutput: 'out-a');
+      env.bridge.defaultOutput = 'out-c';
+      await env.bridge.notifyDevices();
+      expect(endpoints, ['out-a']);
+      env.bridge.outputs.remove('out-a');
+      await env.bridge.notifyDevices();
+      expect(endpoints, ['out-a', 'out-c']);
+      env.bridge.outputs.add('out-a');
+      await env.bridge.notifyDevices();
+      await env.controller.selectOutputDevice('');
+      env.bridge.defaultOutput = 'out-b';
+      await env.bridge.notifyDevices();
+      expect(endpoints, ['out-a', 'out-c', 'out-a', 'out-c', 'out-b']);
+      await env.controller.toggleMute();
+      await env.controller.selectOutputDevice('out-a');
+      expect(endpoints.last, isNull);
+      await env.controller.toggleMute();
+      expect(endpoints.last, 'out-a');
+      env.bridge.outputs.clear();
+      await env.bridge.notifyDevices();
+      expect(endpoints.last, isNull);
+      expect(env.controller.isMicActivelyPublishing, isTrue);
+      env.bridge.outputs.add('out-a');
+      await env.bridge.notifyDevices();
+      expect(endpoints.last, 'out-a');
+      await env.controller.leaveRoom();
+      expect(endpoints.last, isNull);
     });
 
     test('unavailable playback reference does not interrupt Windows speech', () async {

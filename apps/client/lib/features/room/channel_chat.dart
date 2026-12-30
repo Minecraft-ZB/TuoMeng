@@ -22,10 +22,12 @@ class ChannelChat extends StatefulWidget {
     this.title = '频道聊天',
     this.self,
     this.channelName,
+    this.authors = const {},
   });
   final SpaceClient client;
   final String channel, title;
   final String? self, channelName;
+  final Map<String, SpaceMember> authors;
   @override
   State<ChannelChat> createState() => _ChannelChatState();
 }
@@ -202,6 +204,8 @@ class _ChannelChatState extends State<ChannelChat> {
 
   Widget _message(List<SpaceMessage> messages, int index, bool compact) {
     final m = messages[index];
+    final member = widget.authors[m.author];
+    final displayName = member?.name ?? m.name;
     final prev = index == 0 ? null : messages[index - 1];
     final sameDay = prev != null && DateUtils.isSameDay(prev.at, m.at);
     // Keep consecutive posts separate selectable rows (including files). A
@@ -255,12 +259,16 @@ class _ChannelChatState extends State<ChannelChat> {
                   width: avatarSize,
                   height: 20,
                   child: Tooltip(
-                    message: '${m.name} · $time',
+                    message: '$displayName · $time',
                     child: const ColoredBox(color: Colors.transparent),
                   ),
                 )
               else
-                DreamAvatar(m.name, size: avatarSize),
+                DreamAvatar(
+                  displayName,
+                  size: avatarSize,
+                  photo: member == null ? null : widget.client.portrait(member),
+                ),
               SizedBox(width: compact ? 9 : 12),
               Expanded(
                 child: Column(
@@ -271,7 +279,7 @@ class _ChannelChatState extends State<ChannelChat> {
                         children: [
                           Flexible(
                             child: Text(
-                              m.name,
+                              displayName,
                               maxLines: 1,
                               overflow: TextOverflow.ellipsis,
                               style: TextStyle(

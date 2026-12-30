@@ -18,14 +18,21 @@ Future<lk.Room> createVoiceRoom(
   String token,
   lk.RoomOptions options,
 ) async {
-  final route = await directNetwork.forVoice(url);
-  if (route == null) return lk.Room(roomOptions: options);
+  final service = Uri.tryParse(url);
+  if (!Platform.isWindows ||
+      directNetwork.gateway == null ||
+      service == null ||
+      !directNetwork.matches(service)) {
+    return lk.Room(roomOptions: options);
+  }
   // ignore: invalid_use_of_internal_member
   final engine = Engine(
     roomOptions: options,
     connectOptions: const lk.ConnectOptions(),
     peerConnectionCreate: (config, [constraints = const {}]) async {
-      if (!directNetwork.enabled.value) {
+      // Re-enumerate on each peer creation, including a full reconnect.
+      final route = await directNetwork.forVoice(url);
+      if (route == null) {
         return rtc.createPeerConnection(config, constraints);
       }
       final response = await rtc.WebRTC.invokeMethod('createPeerConnection', {
@@ -52,17 +59,28 @@ Future<lk.Room> createVoiceRoom(
 
 const _voicePort = 7882;
 
-/// Only this installation's public LiveKit UDP host candidate qualifies.
-/// Leave all other candidates, including TCP and TURN, to ordinary WebRTC.
-bool isGatewayCandidate(String candidate, VoiceRoute route) {
+/// Rewrite only the configured LiveKit UDP host. Its matching TCP host is a
+/// fallback, never a payload destination for the UDP transport.
+bool isGatewayCandidate(String candidate, VoiceRoute route) =>
+    _gatewayHost(candidate, route, 'udp', _voicePort);
+
+bool _isGatewayTcp(String candidate, VoiceRoute route) =>
+    _gatewayHost(candidate, route, 'tcp', 7881);
+
+bool _gatewayHost(
+  String candidate,
+  VoiceRoute route,
+  String protocol,
+  int port,
+) {
   final p = candidate.trim().split(RegExp(r'\s+'));
   return p.length >= 8 &&
       p[0].startsWith('candidate:') &&
       p[1] == '1' &&
-      p[2].toLowerCase() == 'udp' &&
+      p[2].toLowerCase() == protocol &&
       int.tryParse(p[3]) != null &&
       p[4] == route.gateway.address &&
-      p[5] == '$_voicePort' &&
+      p[5] == '$port' &&
       p[6] == 'typ' &&
       p[7] == 'host';
 }
@@ -73,7 +91,7 @@ bool isGatewayCandidate(String candidate, VoiceRoute route) {
 class VoiceDatagramPath {
   VoiceDatagramPath._(this._socket, this.route, this._connect) {
     _socket.writeEventsEnabled = false;
-    _socket.listen(_handle, onError: (Object _) => close());
+    _socket.listen(_handle, onError: (Object _) => _socketError());
   }
   final VoiceRoute route;
   final RawDatagramSocket _socket;
@@ -81,10 +99,12 @@ class VoiceDatagramPath {
   Timer? _compatibility;
   WebSocket? _stream;
   bool _udpConfirmed = false;
+  bool _udpBlocked = false, _streamAttempted = false;
   int? _peerPort;
   bool _closed = false;
   int get port => _socket.port;
   bool get closed => _closed;
+  void Function()? onUnavailable;
 
   static Future<VoiceDatagramPath> open(
     VoiceRoute route, {
@@ -113,10 +133,28 @@ class VoiceDatagramPath {
     return VoiceDatagramPath._(socket, route, connect);
   }
 
-  // A physical interface can reach HTTPS while real-time UDP is unavailable.
-  // Only try the service's secure compatibility stream after UDP is silent.
+  // Some networks report a UDP error immediately rather than dropping packets.
+  // The same local socket can still serve data from the HTTPS fallback.
+  void _socketError() {
+    if (!_closed &&
+        _peerPort != null &&
+        !_udpConfirmed &&
+        _stream == null &&
+        _connect != null &&
+        !_udpBlocked) {
+      _udpBlocked = true;
+      _compatibility?.cancel();
+      unawaited(_tryStream());
+    } else {
+      close();
+    }
+  }
+
   Future<void> _tryStream() async {
-    if (_closed || _udpConfirmed || _connect == null) return;
+    if (_closed || _udpConfirmed || _connect == null || _streamAttempted) {
+      return;
+    }
+    _streamAttempted = true;
     try {
       final stream = await _connect();
       if (_closed || _udpConfirmed) {
@@ -141,7 +179,7 @@ class VoiceDatagramPath {
         onDone: close,
       );
     } catch (_) {
-      // Native WebRTC still has the service's original candidates.
+      if (!_closed && !_udpConfirmed) onUnavailable?.call();
     }
   }
 
@@ -157,12 +195,17 @@ class VoiceDatagramPath {
             final stream = _stream;
             if (stream != null) {
               if (stream.readyState == WebSocket.open) stream.add(data.data);
-            } else {
+            } else if (!_udpBlocked) {
               _compatibility ??= Timer(
                 const Duration(milliseconds: 145),
                 _tryStream,
               );
-              _socket.send(data.data, route.gateway, _voicePort);
+              try {
+                _socket.send(data.data, route.gateway, _voicePort);
+              } on SocketException {
+                _socketError();
+                return;
+              }
             }
           }
         } else if (data.address == route.gateway &&
@@ -195,6 +238,214 @@ class VoiceDatagramPath {
     _compatibility?.cancel();
     unawaited(_stream?.close());
     _socket.close();
+    onUnavailable?.call();
+    onUnavailable = null;
+  }
+}
+
+/// Keep the native server routes in reserve for one ICE generation. LiveKit
+/// can put addresses in the initial SDP, send each later, or mix both forms.
+/// Letting even one original UDP/TCP route through while the physical path is
+/// starting makes the winner depend on the order of packets after rejoining.
+class VoiceCandidateGate {
+  VoiceCandidateGate({
+    required this.route,
+    required this.open,
+    required this.connected,
+    required this.send,
+    required this.apply,
+  });
+
+  final VoiceRoute route;
+  final Future<VoiceDatagramPath> Function() open;
+  final bool Function() connected;
+  final Future<void> Function(rtc.RTCIceCandidate) send;
+  final Future<void> Function(rtc.RTCSessionDescription) apply;
+
+  final _pending = <(String?, String?, int?), rtc.RTCIceCandidate>{};
+  Future<VoiceDatagramPath?>? _opening;
+  VoiceDatagramPath? _path;
+  Timer? _deadline;
+  bool _direct = false, _released = false, _ended = false;
+  String? _ufrag;
+  int _epoch = 0;
+
+  Future<VoiceDatagramPath?> _open(int epoch) async {
+    try {
+      final path = await open();
+      if (epoch != _epoch || _ended || _released) {
+        path.close();
+        return null;
+      }
+      path.onUnavailable = disconnected;
+      return _path = path;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  void _hold(rtc.RTCIceCandidate item) {
+    _pending[(item.candidate, item.sdpMid, item.sdpMLineIndex)] = item;
+    if (!_direct && isGatewayCandidate(item.candidate ?? '', route)) {
+      _direct = true;
+      _deadline?.cancel();
+      // Silent UDP starts the authenticated stream after 145 ms. Its
+      // connection timeout is 2400 ms; allow a further ICE exchange.
+      _deadline = Timer(const Duration(milliseconds: 3200), () {
+        if (!connected()) disconnected();
+      });
+    } else if (!_direct) {
+      // TCP can trickle first. Never strand a TCP-only server.
+      _deadline ??= Timer(const Duration(milliseconds: 500), disconnected);
+    }
+  }
+
+  void disconnected() {
+    if (_ended || _released || _pending.isEmpty) return;
+    _released = true;
+    _deadline?.cancel();
+    final candidates = _pending.values.toList();
+    _pending.clear();
+    unawaited(_deliver(candidates, _epoch));
+  }
+
+  Future<void> _deliver(List<rtc.RTCIceCandidate> candidates, int epoch) async {
+    for (final item in candidates) {
+      if (_ended || epoch != _epoch) return;
+      try {
+        await send(item);
+      } catch (_) {
+        // One rejected address must not discard another usable fallback.
+      }
+    }
+  }
+
+  Future<void> addCandidate(rtc.RTCIceCandidate candidate) async {
+    if (_ended) return;
+    final text = candidate.candidate ?? '';
+    if (!_released &&
+        (_isGatewayTcp(text, route) || (text.isEmpty && _pending.isNotEmpty))) {
+      _hold(candidate);
+      return;
+    }
+    if (!_released && isGatewayCandidate(text, route)) {
+      final epoch = _epoch;
+      final path = await (_opening ??= _open(epoch));
+      if (_ended || epoch != _epoch) return;
+      if (!_released && path != null && !path.closed) {
+        try {
+          await send(
+            rtc.RTCIceCandidate(
+              path.alternate(text),
+              candidate.sdpMid,
+              candidate.sdpMLineIndex,
+              usernameFragment: candidate.usernameFragment,
+            ),
+          );
+          if (_ended || epoch != _epoch) return;
+          if (!_released && !path.closed) {
+            _hold(candidate);
+            return;
+          }
+        } catch (_) {
+          // Native ICE rejected the extra path. Use the original immediately.
+        }
+      }
+      if (_ended || epoch != _epoch) return;
+      disconnected();
+    }
+    await send(candidate);
+  }
+
+  Future<void> setRemoteDescription(
+    rtc.RTCSessionDescription description,
+  ) async {
+    if (_ended) return;
+    final sdp = description.sdp ?? '';
+    final ufrag = RegExp(
+      r'^a=ice-ufrag:(\S+)',
+      multiLine: true,
+    ).firstMatch(sdp)?.group(1);
+    if (ufrag != null) {
+      if (_ufrag != null && _ufrag != ufrag) _reset();
+      _ufrag = ufrag;
+    }
+    if (_released || !sdp.contains('a=candidate:')) {
+      return apply(description);
+    }
+    final epoch = _epoch;
+    final newline = sdp.contains('\r\n') ? '\r\n' : '\n';
+    final sections = sdp.split('${newline}m=');
+    final originals = <rtc.RTCIceCandidate>[];
+    for (var i = 1; i < sections.length; ++i) {
+      final lines = sections[i].split(newline);
+      final mid = RegExp(
+        r'^a=mid:(\S+)',
+        multiLine: true,
+      ).firstMatch(sections[i])?.group(1);
+      final kept = <String>[];
+      final count = originals.length;
+      for (final line in lines) {
+        if (!line.startsWith('a=candidate:')) {
+          kept.add(line);
+          continue;
+        }
+        final text = line.substring(2);
+        if (isGatewayCandidate(text, route)) {
+          final path = await (_opening ??= _open(epoch));
+          if (_ended || epoch != _epoch) return;
+          if (_released || path == null || path.closed) {
+            disconnected();
+            return apply(description);
+          }
+          kept.add('a=${path.alternate(text)}');
+        } else if (!_isGatewayTcp(text, route)) {
+          kept.add(line);
+          continue;
+        }
+        originals.add(rtc.RTCIceCandidate(text, mid, i - 1));
+      }
+      if (originals.length > count) {
+        // This media section may still receive the real candidates later.
+        kept.removeWhere((line) => line == 'a=end-of-candidates');
+        sections[i] = kept.join(newline);
+      }
+    }
+    if (originals.isEmpty) return apply(description);
+    try {
+      await apply(
+        rtc.RTCSessionDescription(
+          sections.join('${newline}m='),
+          description.type,
+        ),
+      );
+    } catch (_) {
+      if (_ended || epoch != _epoch) return;
+      disconnected();
+      return apply(description);
+    }
+    if (_ended || epoch != _epoch) return;
+    if (_released || (_path?.closed ?? false)) {
+      await _deliver(originals, epoch);
+    } else {
+      originals.forEach(_hold);
+    }
+  }
+
+  void _reset() {
+    ++_epoch;
+    _pending.clear();
+    _deadline?.cancel();
+    _deadline = null;
+    _opening = null;
+    _path?.close();
+    _path = null;
+    _direct = _released = false;
+  }
+
+  void close() {
+    _ended = true;
+    _reset();
   }
 }
 
@@ -202,114 +453,48 @@ class _PhysicalPeer extends RTCPeerConnectionNative {
   _PhysicalPeer(super.id, super.configuration, this.route, this.connectStream);
   final VoiceRoute route;
   final Future<WebSocket> Function() connectStream;
-  Future<VoiceDatagramPath?>? _opening;
-  VoiceDatagramPath? _path;
-  bool _ended = false;
-  final _fallbacks = <Timer>{};
-
-  Future<VoiceDatagramPath?> _open() async {
-    try {
-      final path = await VoiceDatagramPath.open(route, connect: connectStream);
-      if (_ended) {
-        path.close();
-        return null;
-      }
-      return _path = path;
-    } catch (_) {
-      return null;
-    }
-  }
+  late final _gate = VoiceCandidateGate(
+    route: route,
+    open: () => VoiceDatagramPath.open(route, connect: connectStream),
+    connected: () =>
+        iceConnectionState ==
+            rtc.RTCIceConnectionState.RTCIceConnectionStateCompleted ||
+        iceConnectionState ==
+            rtc.RTCIceConnectionState.RTCIceConnectionStateConnected,
+    send: super.addCandidate,
+    apply: super.setRemoteDescription,
+  );
 
   @override
-  Future<void> addCandidate(rtc.RTCIceCandidate candidate) async {
-    final text = candidate.candidate ?? '';
-    if (!_ended && isGatewayCandidate(text, route)) {
-      final path = await (_opening ??= _open());
-      if (_ended) return;
-      if (path != null && !path.closed) {
-        try {
-          await super.addCandidate(
-            rtc.RTCIceCandidate(
-              path.alternate(text),
-              candidate.sdpMid,
-              candidate.sdpMLineIndex,
-            ),
-          );
-          if (_ended) return;
-          // Keep the SDK's normal route available for handoff / UDP failure.
-          late final Timer timer;
-          timer = Timer(const Duration(milliseconds: 1100), () async {
-            _fallbacks.remove(timer);
-            if (!_ended) {
-              try {
-                await super.addCandidate(candidate);
-              } catch (_) {
-                /* stale ICE generation */
-              }
-            }
-          });
-          _fallbacks.add(timer);
-          return;
-        } catch (_) {
-          /* Native ICE rejected the extra path. */
-        }
-      }
-    }
-    if (!_ended) await super.addCandidate(candidate);
-  }
+  Future<void> addCandidate(rtc.RTCIceCandidate candidate) =>
+      _gate.addCandidate(candidate);
 
   @override
-  Future<void> setRemoteDescription(
-    rtc.RTCSessionDescription description,
-  ) async {
-    final sdp = description.sdp ?? '';
-    final lines = sdp.split('\r\n');
-    if (lines.any(
-      (s) =>
-          s.startsWith('a=candidate:') &&
-          isGatewayCandidate(s.substring(2), route),
-    )) {
-      final path = await (_opening ??= _open());
-      if (path != null && !path.closed && !_ended) {
-        final withExtra = <String>[];
-        for (final s in lines) {
-          if (s.startsWith('a=candidate:') &&
-              isGatewayCandidate(s.substring(2), route)) {
-            withExtra.add('a=${path.alternate(s.substring(2))}');
-          }
-          withExtra.add(s);
-        }
-        try {
-          await super.setRemoteDescription(
-            rtc.RTCSessionDescription(withExtra.join('\r\n'), description.type),
-          );
-          return;
-        } catch (_) {
-          /* Fall back to the unmodified session. */
-        }
-      }
-    }
-    await super.setRemoteDescription(description);
-  }
+  Future<void> setRemoteDescription(rtc.RTCSessionDescription description) =>
+      _gate.setRemoteDescription(description);
 
-  void _end() {
-    _ended = true;
-    for (final timer in _fallbacks) {
-      timer.cancel();
+  @override
+  void eventListener(dynamic event) {
+    final previous = iceConnectionState;
+    super.eventListener(event);
+    final current = iceConnectionState;
+    if (current != previous &&
+        (current ==
+                rtc.RTCIceConnectionState.RTCIceConnectionStateDisconnected ||
+            current == rtc.RTCIceConnectionState.RTCIceConnectionStateFailed)) {
+      _gate.disconnected();
     }
-    _fallbacks.clear();
-    _path?.close();
   }
 
   @override
   Future<void> dispose() {
-    _end();
+    _gate.close();
     return super.dispose();
   }
 
   @override
   Future<void> close() {
-    _end();
+    _gate.close();
     return super.close();
   }
 }

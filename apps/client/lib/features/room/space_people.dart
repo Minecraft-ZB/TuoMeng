@@ -164,7 +164,17 @@ class _SpacePeopleState extends State<_SpacePeople> {
     final person = call.members
         .where((v) => v.participantId == m.participant && !v.isLocal)
         .firstOrNull;
-    if (person != null) unawaited(showVoiceVolume(context, call, person));
+    if (person != null) {
+      unawaited(
+        showVoiceVolume(
+          context,
+          call,
+          person,
+          name: m.name,
+          photo: widget.client.portrait(m),
+        ),
+      );
+    }
   }
 
   void _select(SpaceMember m, String action) {
@@ -217,7 +227,11 @@ class _SpacePeopleState extends State<_SpacePeople> {
               color: speaking ? voiceGreen : Colors.transparent,
             ),
           ),
-          child: DreamAvatar(person.name, size: 30),
+          child: DreamAvatar(
+            person.name,
+            size: 30,
+            photo: widget.client.portrait(person),
+          ),
         ),
         if (online)
           Positioned(

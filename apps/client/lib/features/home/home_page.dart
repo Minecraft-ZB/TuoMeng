@@ -16,6 +16,7 @@ import '../room/space_panel.dart';
 import '../room/room_page.dart';
 import '../room/voice_dock.dart';
 import 'server_rail.dart';
+import 'profile_editor.dart';
 import '../settings/settings_page.dart';
 import '../update/update_dialog.dart';
 
@@ -269,6 +270,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Future<void> _spaceAction(Space s, String action) async {
     switch (action) {
+      case 'appearance':
+        if (s.owner) await _editProfile(s);
       case 'code':
         await _copy(s.invite!, '邀请码');
       case 'link':
@@ -325,6 +328,39 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     label: const Text('登录已有账号'),
   );
 
+  Future<void> _editProfile([Space? space]) async {
+    if (lobby.busy || !lobby.signedIn) return;
+    final owner = lobby.accountScope;
+    Future<void> commit(Future<void> Function() operation) async {
+      if (!mounted || !lobby.signedIn || owner != lobby.accountScope) {
+        throw const FormatException('账号已切换，请重新打开资料。');
+      }
+      if (lobby.busy) throw const FormatException('资料正在同步，请稍后重新保存。');
+      await operation();
+      if (lobby.error != null) throw FormatException(lobby.error!);
+    }
+
+    final saved = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => ProfileEditor(
+        name: space?.name ?? lobby.savedName ?? room.settings.nickname,
+        photo: space == null ? lobby.portrait : lobby.serverPortrait(space),
+        server: space != null,
+        saveName: (name) => commit(
+          () => space == null
+              ? lobby.rename(name)
+              : lobby.renameSpace(space, name),
+        ),
+        savePhoto: (bytes) =>
+            commit(() => lobby.changePortrait(bytes, space: space)),
+      ),
+    );
+    if (mounted && saved == true && owner == lobby.accountScope) {
+      message(space == null ? '个人资料已更新' : '服务器资料已更新');
+    }
+  }
+
   Future<void> _accountAction(String value) async {
     if (value.startsWith('back:')) {
       await lobby.switchBack(int.parse(value.substring(5)));
@@ -379,13 +415,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
         );
       case 'rename':
-        await _form(
-          '修改昵称',
-          '你的昵称',
-          'rename_field',
-          initial: lobby.savedName ?? '',
-          submit: (name, _) => lobby.rename(name),
-        );
+        await _editProfile();
       case 'logout':
         if (await _confirm(
               '退出登录？',
@@ -1075,6 +1105,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _rail({bool small = false, VoidCallback? close}) => ServerRail(
     spaces: lobby.spaces,
+    photoOf: lobby.serverPortrait,
     small: small,
     selected: _selectedSpace?.id,
     connected: room.isSpaceCall ? lobby.activeSpace?.id : null,
@@ -1108,7 +1139,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _callDock(bool compact) => WorkspaceVoiceDock(
     room: room,
-    serverName: lobby.activeSpace?.name ?? '',
+    displayName: lobby.savedName,
+    photo: lobby.portrait,
+    editProfile: _editProfile,
+    serverName:
+        lobby.spaces
+            .where((s) => s.id == lobby.activeSpace?.id)
+            .firstOrNull
+            ?.name ??
+        lobby.activeSpace?.name ??
+        '',
     channelName: room.session?.roomName ?? '语音频道',
     openNetwork: () => showVoiceNetwork(context, room, _settings),
     openSettings: _settings,
@@ -1136,6 +1176,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             rail: (small, close) => _rail(small: small, close: close),
             onJoin: (id) => _joinVoice(selected, id),
             onDetail: (data) => _followMove(selected.id, data),
+            onProfile: (data) => lobby.observeProfile(selected, data),
             lostVoice: _lostVoiceSpace,
             onHome: () => _browse(null),
             onChanged: () => lobby.refreshMemberships(),
@@ -1247,11 +1288,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _accountMenu(String name) => PopupMenuButton<String>(
     tooltip: '个人资料',
-    enabled: !lobby.busy && !room.isInRoom,
+    enabled: !lobby.busy,
     onSelected: _accountAction,
     itemBuilder: (_) => [
-      const PopupMenuItem(value: 'rename', child: Text('修改昵称')),
-      if (lobby.deviceLogin) ...[
+      const PopupMenuItem(value: 'rename', child: Text('修改昵称与头像')),
+      if (!room.isInRoom && lobby.deviceLogin) ...[
         const PopupMenuItem(value: 'recovery', child: Text('账号恢复码')),
         const PopupMenuItem(value: 'existing', child: Text('登录已有账号')),
         for (final (i, name) in lobby.savedAccounts.indexed)
@@ -1264,11 +1305,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
       ],
-      const PopupMenuItem(value: 'logout', child: Text('退出登录')),
+      if (!room.isInRoom)
+        const PopupMenuItem(value: 'logout', child: Text('退出登录')),
     ],
     child: Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-      child: DreamAvatar(name, size: 33),
+      child: DreamAvatar(name, size: 33, photo: lobby.portrait),
     ),
   );
 
@@ -1457,7 +1499,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         InkWell(
           borderRadius: BorderRadius.circular(30),
           onTap: busy ? null : open,
-          child: ServerMark(space: s, size: wide ? 46 : 36),
+          child: ServerMark(
+            space: s,
+            size: wide ? 46 : 36,
+            photo: lobby.serverPortrait(s),
+          ),
         ),
         const SizedBox(width: 12),
         Expanded(
@@ -1523,6 +1569,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
         ],
         if (s.owner) ...[
+          const PopupMenuItem(value: 'appearance', child: Text('服务器名称与头像')),
           const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
           const PopupMenuItem(
             value: 'delete',

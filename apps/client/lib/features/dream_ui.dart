@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import '../core/portraits.dart';
 
 const railBase = Color(0xff121318);
 const channelBase = Color(0xff1b1c22);
@@ -44,18 +45,59 @@ class SoundGlyph extends StatelessWidget {
   );
 }
 
-/// Stable colors distinguish teammates without downloading profile photos.
+/// Keep the current image stream through frequent voice redraws. Switch
+/// keys on account or version changes so no old frame can flash on screen.
+class PortraitImage extends StatefulWidget {
+  const PortraitImage({
+    super.key,
+    required this.photo,
+    required this.placeholder,
+  });
+  final Portrait photo;
+  final Widget placeholder;
+  @override
+  State<PortraitImage> createState() => _PortraitImageState();
+}
+
+class _PortraitImageState extends State<PortraitImage> {
+  late var _bytes = widget.photo.load();
+
+  @override
+  void didUpdateWidget(PortraitImage oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.photo != widget.photo) _bytes = widget.photo.load();
+  }
+
+  @override
+  Widget build(BuildContext context) => FutureBuilder(
+    key: ValueKey(widget.photo),
+    future: _bytes,
+    builder: (context, snapshot) {
+      if (!snapshot.hasData) return widget.placeholder;
+      return Image.memory(
+        snapshot.requireData,
+        fit: BoxFit.cover,
+        width: double.infinity,
+        height: double.infinity,
+        errorBuilder: (_, _, _) => widget.placeholder,
+      );
+    },
+  );
+}
+
 class DreamAvatar extends StatelessWidget {
   const DreamAvatar(
     this.name, {
     super.key,
     this.size = 42,
     this.speaking = false,
+    this.photo,
   });
 
   final String name;
   final double size;
   final bool speaking;
+  final Portrait? photo;
 
   @override
   Widget build(BuildContext context) {
@@ -94,21 +136,27 @@ class DreamAvatar extends StatelessWidget {
               ]
             : const [],
       ),
-      child: ExcludeSemantics(
-        child: FittedBox(
-          child: Text(
-            name.isEmpty ? '梦' : name.characters.first.toUpperCase(),
-            style: TextStyle(
-              fontSize: size * .43,
-              height: 1.25,
-              fontWeight: FontWeight.w800,
-              color: const Color(0xFF17223C),
+      child: photo == null
+          ? _initial()
+          : ClipOval(
+              child: PortraitImage(photo: photo!, placeholder: _initial()),
             ),
-          ),
-        ),
-      ),
     );
   }
+
+  Widget _initial() => ExcludeSemantics(
+    child: FittedBox(
+      child: Text(
+        name.isEmpty ? '梦' : name.characters.first.toUpperCase(),
+        style: TextStyle(
+          fontSize: size * .43,
+          height: 1.25,
+          fontWeight: FontWeight.w800,
+          color: const Color(0xFF17223C),
+        ),
+      ),
+    ),
+  );
 }
 
 /// Moonlight over a forest lake. Coordinates follow the available panel so

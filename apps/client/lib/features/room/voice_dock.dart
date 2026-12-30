@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 
 import '../../core/member_latency.dart';
 import '../../core/models.dart';
+import '../../core/portraits.dart';
 import '../../core/room_controller.dart';
 import '../../platform/platform_bridge.dart';
 import '../dream_ui.dart';
@@ -25,10 +26,16 @@ class WorkspaceVoiceDock extends StatelessWidget {
     required this.openNetwork,
     required this.openVoice,
     required this.compact,
+    this.photo,
+    this.displayName,
+    this.editProfile,
   });
 
   final VoiceRoomController room;
   final String serverName, channelName;
+  final String? displayName;
+  final Portrait? photo;
+  final VoidCallback? editProfile;
   final VoidCallback openSettings, openNetwork, openVoice;
   final bool compact;
 
@@ -351,7 +358,8 @@ class WorkspaceVoiceDock extends StatelessWidget {
   }
 
   Widget _identity({bool iconOnly = false}) {
-    final name = room.session?.nickname ?? room.settings.nickname;
+    final name =
+        displayName ?? room.session?.nickname ?? room.settings.nickname;
     final active = _ready && room.isMicActivelyPublishing;
     final live = active && room.isPttTransmitting;
     final zero = _windows && room.settings.microphoneGainPercent == 0;
@@ -384,10 +392,15 @@ class WorkspaceVoiceDock extends StatelessWidget {
           ? MainAxisAlignment.center
           : MainAxisAlignment.start,
       children: [
-        DreamAvatar(
-          name,
-          size: iconOnly ? 23 : 27,
-          speaking: active && (room.members.firstOrNull?.isSpeaking ?? false),
+        InkWell(
+          onTap: !_ptt ? editProfile : null,
+          borderRadius: BorderRadius.circular(24),
+          child: DreamAvatar(
+            name,
+            photo: photo,
+            size: iconOnly ? 23 : 27,
+            speaking: active && (room.members.firstOrNull?.isSpeaking ?? false),
+          ),
         ),
         if (!iconOnly) ...[
           const SizedBox(width: 6),

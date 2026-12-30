@@ -168,6 +168,37 @@ void main() {
       'candidate:100 1 udp 2113994751 127.0.0.2 7882 typ host generation 0';
 
   test(
+    'a refused compatibility stream releases the fallback without retry storms',
+    () async {
+      final sink = await RawDatagramSocket.bind(gateway, 7882);
+      final peer = await RawDatagramSocket.bind(local, 0);
+      var attempts = 0;
+      final path = await VoiceDatagramPath.open(
+        route,
+        connect: () async {
+          attempts++;
+          throw const SocketException('compatibility service unavailable');
+        },
+      );
+      final failed = Completer<void>();
+      path.onUnavailable = () {
+        if (!failed.isCompleted) failed.complete();
+      };
+      addTearDown(() {
+        path.close();
+        peer.close();
+        sink.close();
+      });
+      peer.send([1], local, path.port);
+      await failed.future.timeout(const Duration(seconds: 2));
+      peer.send([2], local, path.port);
+      await Future<void>.delayed(const Duration(milliseconds: 200));
+      expect(attempts, 1);
+    },
+    skip: !Platform.isLinux,
+  );
+
+  test(
     'do not substitute TCP, TURN, arbitrary ports or non-service ICE targets',
     () {
       expect(isGatewayCandidate(candidate, route), isTrue);

@@ -17,7 +17,8 @@
     "clean": "node -e \"import('node:fs').then(fs => fs.rmSync('dist', { recursive: true, force: true }))\""
   },
   "dependencies": {
-    "livekit-server-sdk": "^2.21.0"
+    "livekit-server-sdk": "^2.21.0",
+    "sharp": "0.35.6"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",

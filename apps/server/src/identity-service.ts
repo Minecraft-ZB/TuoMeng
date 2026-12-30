@@ -6,6 +6,7 @@ import type { SocialProvider } from './social-provider.js';
 export interface UserIdentity {
   id: string;
   nickname: string;
+  avatarVersion?: string;
 }
 
 export interface LoginResult {
@@ -54,6 +55,11 @@ export class IdentityService {
         id TEXT PRIMARY KEY,
         nickname TEXT NOT NULL,
         subject_hash TEXT UNIQUE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS user_avatars (
+        owner_id TEXT PRIMARY KEY REFERENCES identity_users(id) ON DELETE CASCADE,
+        version TEXT NOT NULL,
+        content BLOB NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS identity_sessions (
         token_hash TEXT PRIMARY KEY,
@@ -151,7 +157,12 @@ export class IdentityService {
     const value = nickname.trim();
     const result = this.db.prepare('UPDATE identity_users SET nickname = ? WHERE id = ?').run(value, userId);
     if (result.changes !== 1) throw loginExpired();
-    return { id: userId, nickname: value };
+    return this.profile(userId, value);
+  }
+
+  private profile(id: string, nickname: string): UserIdentity {
+    const row = this.db.prepare('SELECT version FROM user_avatars WHERE owner_id = ?').get(id);
+    return { id, nickname, ...(row ? { avatarVersion: String(row.version) } : {}) };
   }
 
   private issue(nickname: string, subjectHash: string | null): LoginResult {
@@ -172,7 +183,7 @@ export class IdentityService {
     this.db.prepare(
       'INSERT INTO identity_sessions(token_hash, user_id, expires_at) VALUES (?, ?, ?)',
     ).run(digest(token), user.id, now + SESSION_TTL_MS);
-    return { user, token };
+    return { user: this.profile(user.id, user.nickname), token };
   }
 
   private localActor(token: string): UserIdentity {
@@ -243,12 +254,16 @@ export class IdentityService {
   authenticate(token: string): UserIdentity {
     if (typeof token !== 'string' || token.length !== 43) throw loginExpired();
     const row = this.db.prepare(`
-      SELECT u.id, u.nickname FROM identity_sessions s
+      SELECT u.id, u.nickname, a.version FROM identity_sessions s
       JOIN identity_users u ON s.user_id = u.id
+      LEFT JOIN user_avatars a ON a.owner_id = u.id
       WHERE s.token_hash = ? AND s.expires_at > ?
     `).get(digest(token), this.now());
     if (!row) throw Errors.unauthorized('登录状态已过期，请重新登录');
-    return { id: String(row.id), nickname: String(row.nickname) };
+    return {
+      id: String(row.id), nickname: String(row.nickname),
+      ...(row.version ? { avatarVersion: String(row.version) } : {}),
+    };
   }
 
   logout(token: string): void {

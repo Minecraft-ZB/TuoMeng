@@ -36,7 +36,8 @@ Future<WebSocket> connectVoiceStream(
   final url = Uri(scheme: 'wss', host: service.host, port: 443, path: path);
   final client = HttpClient()..findProxy = (_) => 'DIRECT';
   var attempted = false;
-  client.connectionFactory = (uri, proxy, port) async {
+  client.connectionFactory = (request, proxy, port) async {
+    final uri = effectiveHttpUri(request);
     if (attempted ||
         proxy != null ||
         uri.scheme != 'https' ||

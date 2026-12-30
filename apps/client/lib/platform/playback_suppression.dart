@@ -11,28 +11,31 @@ class WindowsPlaybackSuppression {
   final void Function() onChanged;
   Timer? _poll;
   bool _requested = false;
+  String? _output;
   int _revision = 0;
   String _status = 'off';
   String get status => _status;
 
-  void request(bool enabled) {
-    if (_requested == enabled) return;
+  void request(bool enabled, {String? outputDeviceId}) {
+    final output = enabled ? outputDeviceId : null;
+    if (_requested == enabled && _output == output) return;
     _requested = enabled;
+    _output = output;
     final revision = ++_revision;
     _poll?.cancel();
     _status = enabled ? 'starting' : 'off';
-    unawaited(_apply(enabled, revision));
+    unawaited(_apply(enabled, output, revision));
     scheduleMicrotask(onChanged);
   }
 
-  Future<void> _apply(bool enabled, int revision) async {
+  Future<void> _apply(bool enabled, String? output, int revision) async {
     bool accepted = false;
     try {
       accepted =
           await _channel
               .invokeMethod<bool>('setPlaybackSuppression', {
                 'enabled': enabled,
-                'outputDeviceId': null,
+                'outputDeviceId': output,
               })
               .timeout(const Duration(seconds: 3)) ==
           true;

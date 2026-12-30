@@ -17,6 +17,7 @@ export interface LiveKitGateway {
   ensureRoom(roomId: string, maxParticipants: number): Promise<void>;
   deleteRoom(roomId: string): Promise<void>;
   removeParticipant(roomId: string, participantId: string): Promise<void>;
+  renameParticipant?(roomId: string, participantId: string, nickname: string): Promise<void>;
   setParticipantHostMuted(roomId: string, participantId: string, muted: boolean, textMuted?: boolean): Promise<void>;
   issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string>;
 }
@@ -180,6 +181,10 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       }
       throw Errors.livekitUnavailable();
     }
+  }
+
+  public async renameParticipant(roomId: string, participantId: string, nickname: string): Promise<void> {
+    await withTimeout(this.client.updateParticipant(roomId, participantId, { name: nickname }), 3000);
   }
 
   public async issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string> {

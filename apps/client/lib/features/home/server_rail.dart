@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/lobby_controller.dart';
+import '../../core/portraits.dart';
 import '../dream_ui.dart';
 
 /// A stable mark for a server even if two teams share the same name.
@@ -10,8 +11,10 @@ class ServerMark extends StatelessWidget {
     required this.space,
     this.size = 43,
     this.active = false,
+    this.photo,
   });
   final Space space;
+  final Portrait? photo;
   final double size;
   final bool active;
   @override
@@ -32,7 +35,22 @@ class ServerMark extends StatelessWidget {
         : name.first.runes.first >= 0x1f000
         ? name.first
         : name.take(2).toString();
+    final initials = Padding(
+      padding: const EdgeInsets.all(5),
+      child: FittedBox(
+        fit: BoxFit.scaleDown,
+        child: Text(
+          label,
+          style: TextStyle(
+            color: Colors.white,
+            fontSize: size * .48,
+            fontWeight: FontWeight.w700,
+          ),
+        ),
+      ),
+    );
     return AnimatedContainer(
+      clipBehavior: Clip.antiAlias,
       duration: const Duration(milliseconds: 160),
       width: size,
       height: size,
@@ -46,20 +64,9 @@ class ServerMark extends StatelessWidget {
         ),
         border: Border.all(color: Colors.white.withValues(alpha: .09)),
       ),
-      child: Padding(
-        padding: const EdgeInsets.all(5),
-        child: FittedBox(
-          fit: BoxFit.scaleDown,
-          child: Text(
-            label,
-            style: TextStyle(
-              color: Colors.white,
-              fontSize: size * .48,
-              fontWeight: FontWeight.w700,
-            ),
-          ),
-        ),
-      ),
+      child: photo == null
+          ? initials
+          : PortraitImage(photo: photo!, placeholder: initials),
     );
   }
 }
@@ -74,9 +81,11 @@ class ServerRail extends StatelessWidget {
     required this.create,
     required this.join,
     required this.settings,
+    this.photoOf,
     this.small = false,
   });
   final List<Space> spaces;
+  final Portrait? Function(Space)? photoOf;
   final String? selected, connected;
   final ValueChanged<Space?> onSelect;
   final VoidCallback create, join, settings;
@@ -193,6 +202,7 @@ class ServerRail extends StatelessWidget {
                         tap: () => onSelect(s),
                         child: ServerMark(
                           space: s,
+                          photo: photoOf?.call(s),
                           active: s.id == selected,
                           size: side,
                         ),

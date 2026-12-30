@@ -2,6 +2,7 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuomeng/core/models.dart';
+import 'package:tuomeng/core/portraits.dart';
 import 'package:tuomeng/core/room_controller.dart';
 import 'package:tuomeng/core/space_client.dart';
 import 'package:tuomeng/features/dream_ui.dart';
@@ -13,6 +14,8 @@ import 'package:tuomeng/platform/platform_bridge.dart';
 class _Chat extends Fake implements SpaceClient {
   _Chat({this.empty = false, this.paged = false});
   final bool empty, paged;
+  @override
+  Portrait? portrait(SpaceMember? member) => null;
   @override
   String get id => 'team';
   @override

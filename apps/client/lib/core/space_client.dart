@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'api_client.dart';
 import 'models.dart';
+import 'portraits.dart';
 
 typedef SpaceJson = Map<String, dynamic>;
 
@@ -36,6 +37,7 @@ class VoiceChannel {
 class SpaceMember {
   SpaceMember(SpaceJson d)
     : id = d['id'] as String,
+      avatarVersion = d['avatarVersion'] as String?,
       name = d['nickname'] as String,
       role = d['role'] as String? ?? 'member',
       roles = _names(d['roles']),
@@ -46,6 +48,7 @@ class SpaceMember {
       pending = d['pendingChannelId'] as String?,
       participant = d['participantId'] as String?;
   final String id, name, role;
+  final String? avatarVersion;
   final List<String> roles;
   final bool blocked, voiceMuted, textMuted;
   final String? channel, pending, participant;
@@ -59,6 +62,7 @@ class SpaceMember {
 class SpaceDetail {
   SpaceDetail(SpaceJson d)
     : role = d['role'] as String,
+      avatarVersion = d['avatarVersion'] as String?,
       name = d['name'] as String? ?? '',
       inviteCode = (d['joinId'] ?? d['inviteCode']) as String?,
       locked = d['locked'] == true,
@@ -83,6 +87,7 @@ class SpaceDetail {
           .map(SpaceMember.new)
           .toList();
   final String self, role;
+  final String? avatarVersion;
   final String name, inviteRole;
   final String? inviteCode;
   final bool locked;
@@ -163,6 +168,12 @@ class HistoryPage {
 /// viewer or an external URL, even for attachments.
 class SpaceClient {
   SpaceClient(this._api, this._server, this._token, this.id, this.name);
+  late final _photos = PortraitBook(_api, _server, _token);
+  Portrait? portrait(SpaceMember? member) => member == null || member.blocked
+      ? null
+      : _photos.get(member.avatarVersion, space: id, member: member.id);
+  Future<SpaceDetail> rename(String name) async =>
+      SpaceDetail(await _call('$_path/settings', {'name': name}));
   final TuoMengApiClient _api;
   final String _server, _token;
   final String id, name;

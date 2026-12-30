@@ -11,6 +11,7 @@ export type Actor = { id: string; nickname: string };
 export interface Space {
   id: string;
   name: string;
+  avatarVersion?: string;
   role: 'owner' | 'admin' | 'member';
   inviteCode?: string;
   joinId?: string;
@@ -42,6 +43,11 @@ export class SpaceService {
         name TEXT NOT NULL,
         owner_id TEXT NOT NULL,
         invite_code TEXT NOT NULL UNIQUE
+      ) STRICT;
+      CREATE TABLE IF NOT EXISTS space_avatars (
+        owner_id TEXT PRIMARY KEY REFERENCES spaces(id) ON DELETE CASCADE,
+        version TEXT NOT NULL,
+        content BLOB NOT NULL
       ) STRICT;
       CREATE TABLE IF NOT EXISTS space_members (
         space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
@@ -97,16 +103,18 @@ export class SpaceService {
 
   private lookup(actor: Actor, spaceId?: string): Space[] {
     const rows = this.db.prepare(`
-      SELECT s.id, s.name, m.role, s.invite_code, a.invite_role, a.password_digest IS NOT NULL AS locked,
+      SELECT s.id, s.name, m.role, s.invite_code, a.invite_role, a.password_digest IS NOT NULL AS locked, i.version,
              (SELECT count(*) FROM space_visitors WHERE space_id = s.id) AS visitor_count,
              (SELECT count(*) FROM space_roster WHERE space_id = s.id AND blocked = 0) AS member_count
       FROM space_roster m JOIN spaces s ON s.id = m.space_id
       JOIN space_settings a ON a.space_id = s.id
+      LEFT JOIN space_avatars i ON i.owner_id = s.id
       WHERE m.actor_id = ? AND m.blocked = 0 AND (? IS NULL OR m.space_id = ?) ORDER BY m.joined
     `).all(actor.id, spaceId ?? null, spaceId ?? null);
     return rows.map(row => ({
       id: String(row.id),
       name: String(row.name),
+      ...(row.version ? { avatarVersion: String(row.version) } : {}),
       memberCount: Number(row.member_count),
       totalMembers: Number(row.visitor_count),
       locked: !!row.locked,
@@ -130,6 +138,16 @@ export class SpaceService {
     if (!row) throw Errors.roomNotFound('服务器不存在或你尚未加入');
     if (row.blocked && !allowBlocked) throw Errors.participantKicked('你已被此服务器拉黑');
     return row;
+  }
+
+  public authorizeAvatar(actor: Actor, spaceId: string, memberId: string | undefined, write: boolean) {
+    const current = this.requireMember(spaceId, actor.id);
+    if (memberId !== undefined) {
+      if (write) throw Errors.forbiddenHostOnly('只能修改自己的头像');
+      this.requireMember(spaceId, memberId);
+    } else if (write && current.role !== 'owner') {
+      throw Errors.forbiddenHostOnly('只有房主可以修改服务器头像');
+    }
   }
 
   private requireChannel(spaceId: string, id: unknown) {
@@ -163,11 +181,13 @@ export class SpaceService {
         isDefault: row.id === DEFAULT_CHANNEL, voiceCount: counts.get(String(row.id)) ?? 0,
       }));
     const members = this.db.prepare(`
-      SELECT r.*, u.nickname FROM space_roster r LEFT JOIN identity_users u ON u.id = r.actor_id
+      SELECT r.*, u.nickname, a.version FROM space_roster r LEFT JOIN identity_users u ON u.id = r.actor_id
+      LEFT JOIN user_avatars a ON a.owner_id = r.actor_id
       WHERE r.space_id = ? AND (r.blocked = 0 OR ? != 'member')
       ORDER BY r.blocked, r.joined
     `).all(spaceId, space.role).map(row => ({
       id: String(row.actor_id), nickname: String(row.nickname ?? '梦友'), role: row.role as Space['role'],
+      ...(row.version && !row.blocked ? { avatarVersion: String(row.version) } : {}),
       roles: this.policy.roles(spaceId, String(row.actor_id)),
       voiceMuted: !!row.voice_muted, textMuted: !!row.text_muted, blocked: !!row.blocked,
       ...online.get(String(row.actor_id)),
@@ -206,6 +226,10 @@ export class SpaceService {
           !timingSafeStringEqual(createSecret, this.config.roomCreateSecret))) {
       throw Errors.createSecretRequired('创建服务器需要有效的创建口令');
     }
+    this.validateName(name);
+  }
+
+  private validateName(name: unknown): asserts name is string {
     if (typeof name !== 'string' || !name.trim() || [...name.trim()].length > 40 ||
         /[\u0000-\u001f\u007f]/.test(name)) {
       throw Errors.invalidInput('服务器名称需为 1～40 个字符，且不能包含控制字符');
@@ -285,8 +309,13 @@ export class SpaceService {
     return this.serialize(spaceId, async () => {
       const space = this.requireSpace(actor, spaceId);
       if (space.role !== 'owner') throw Errors.forbiddenHostOnly('只有房主可以修改服务器设置');
+      const { name } = body;
+      if (name !== undefined) this.validateName(name);
       const digest = body.password === undefined ? undefined : await this.policy.passwords.encode(actor.id, body.password);
       this.policy.atomic(() => {
+        if (name !== undefined) {
+          this.db.prepare('UPDATE spaces SET name = ? WHERE id = ? AND owner_id = ?').run(name.trim(), spaceId, actor.id);
+        }
         this.policy.change(spaceId, body, digest);
         // Narrowing invitation rights also invalidates any previously copied ID.
         if ((space.inviteRole === 'member' && body.inviteRole === 'admin') ||
@@ -488,6 +517,12 @@ export class SpaceService {
         const current = this.requireMember(spaceId, actor.id);
         const now = this.authorizeChannel(spaceId, channelId, actor.id, current.role as SpaceRole, true);
         if (now.canWrite !== channel.canWrite) throw Errors.roomLocked('频道权限刚刚改变，请重新加入');
+        // A different device can rename the account while admission is pending.
+        const profile = this.db.prepare('SELECT nickname FROM identity_users WHERE id = ?').get(actor.id);
+        if (typeof profile?.nickname === 'string' && profile.nickname !== session.nickname) {
+          this.rooms.renameSpaceMember(actor.id, profile.nickname);
+          session.nickname = profile.nickname;
+        }
       } catch (error) {
         this.rooms.leaveSpaceVoice(spaceId, actor.id);
         throw error;

@@ -85,7 +85,12 @@ class VoiceRoomController extends ChangeNotifier {
     if (!live) _activeSpeakers.remove(_session?.participantId);
     _activity.request(live && !_background && _liveKit is RealLiveKitAdapter);
     if (_bridge.platformName == 'windows') {
-      _playback.request(_settings.playbackSuppressionEnabled && live);
+      // Follow the endpoint WebRTC actually selected, including any fallback
+      // after a pinned speaker disconnects. Do not guess from the saved ID.
+      _playback.request(
+        _settings.playbackSuppressionEnabled && live && _activeOutput != null,
+        outputDeviceId: _activeOutput,
+      );
     }
   }
 
@@ -619,6 +624,7 @@ class VoiceRoomController extends ChangeNotifier {
             await _bridge.selectAudioOutputDevice(fallback);
         if (_disposed || session != _audioSession) return;
         _activeOutput = ok ? fallback : null;
+        if (!prepare) _syncMicFeedback();
         if (!ok && fallback != null) warnings.add('输出切换失败，请刷新设备后重试。');
       }
       if (!prepare && _policy.manualMuted && (lost || _activeInput == null)) {

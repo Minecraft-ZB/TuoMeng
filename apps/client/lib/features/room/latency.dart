@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../../core/models.dart';
+import '../../core/portraits.dart';
 import '../../core/room_controller.dart';
 import '../dream_ui.dart';
 
@@ -80,8 +81,10 @@ class VoicePing extends StatelessWidget {
 Future<void> showVoiceVolume(
   BuildContext context,
   VoiceRoomController room,
-  RoomMemberView member,
-) async {
+  RoomMemberView member, {
+  String? name,
+  Portrait? photo,
+}) async {
   final generation = room.callGeneration;
   await showDialog<void>(
     context: context,
@@ -89,11 +92,11 @@ Future<void> showVoiceVolume(
       scrollable: true,
       title: Row(
         children: [
-          DreamAvatar(member.nickname, size: 31),
+          DreamAvatar(name ?? member.nickname, size: 31, photo: photo),
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              member.nickname,
+              name ?? member.nickname,
               maxLines: 1,
               overflow: TextOverflow.ellipsis,
               style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),

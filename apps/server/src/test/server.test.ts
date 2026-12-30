@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { AccessToken, TokenVerifier } from 'livekit-server-sdk';
+import sharp from 'sharp';
 import { createTuoMengApp, type TuoMengApp } from '../app.js';
 import {
   ConfigError,
@@ -200,6 +201,123 @@ test('HTTP legacy owner retains their space through renewal and recovery on anot
   assert.equal((await list(renewed.body.token)).status, 401);
   assert.equal((await post('auth/renew', device)).status, 401);
   assert.equal((await list(other.body.token)).status, 200);
+});
+
+test('HTTP renames synchronize across devices and live calls without changing space access or chat history', async t => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+  const post = (path: string, token?: string, body: object = {}) =>
+    jsonRequest(server.baseUrl, 'POST', '/api/v1/' + path, { headers: token ? bearer(token) : {}, body });
+  const get = (path: string, token: string) =>
+    jsonRequest(server.baseUrl, 'GET', '/api/v1/' + path, { headers: bearer(token) });
+  const owner = (await post('auth/local', undefined, { nickname: '原名' })).body;
+  const other = (await post('auth/local', undefined, { nickname: '管理员' })).body;
+  const { recoveryCode } = (await post('auth/recovery', owner.token)).body;
+  const phone = (await post('auth/recover', undefined, { recoveryCode })).body.token;
+  const password = crypto.randomUUID();
+  const { id, inviteCode } = (await post('spaces', owner.token, { name: '原服', password })).body;
+  const space = 'spaces/' + id;
+  assert.equal((await post('spaces/join', other.token, { inviteCode, password })).status, 200);
+  await post(space + '/members', owner.token, { action: 'admin', enabled: true, userId: other.user.id });
+  const settings = (await post(space + '/settings', phone, { inviteRole: 'admin', roles: ['新手'] })).body;
+  assert.equal((await post(space + '/settings', other.token, { name: '其他服' })).status, 403);
+  assert.equal((await post(space + '/settings', phone, { name: ' ' })).status, 400);
+  assert.equal((await post(space + '/settings', phone, { name: '新'.repeat(41) })).status, 400);
+  assert.equal((await post(space + '/settings', phone, { name: '回滚', inviteRole: 'invalid' })).status, 400);
+  assert.equal((await get(space, owner.token)).body.name, '原服');
+  const updated = (await post(space + '/settings', phone, { name: '  🌙新服  ' })).body;
+  assert.equal(updated.name, '🌙新服');
+  assert.equal(updated.inviteRole, 'admin');
+  assert.equal(updated.locked, true);
+  assert.equal(updated.joinId, settings.joinId);
+  assert.deepEqual(updated.roles, ['新手']);
+  assert.equal((await get('spaces', other.token)).body.spaces[0].name, updated.name);
+  const messages = space + '/channels/default/messages';
+  await post(messages, owner.token, { text: '原消息' });
+  const call = (await post(space + '/voice', owner.token)).body;
+  const renamed = (await post('auth/profile', phone, { nickname: '  新名字  ' })).body.user;
+  assert.equal(renamed.id, owner.user.id);
+  assert.equal((await get('spaces', owner.token)).body.user.nickname, '新名字');
+  assert.equal((await get(space, other.token)).body.members[0].nickname, '新名字');
+  const state = (await get('rooms/' + call.roomId + '/state', call.sessionToken)).body;
+  assert.equal(state.members[0].participantId, call.participantId);
+  assert.equal(state.members[0].nickname, '新名字');
+  assert.equal((await post(messages, owner.token, { text: '新消息' })).body.nickname, '新名字');
+  const history = (await get(messages, other.token)).body.messages;
+  assert.deepEqual(history.map((m: { nickname: string }) => m.nickname), ['原名', '新名字']);
+});
+
+test('HTTP avatars persist, require current membership, reject stale versions and enforce owner-only writes', async t => {
+  const directory = await fsp.mkdtemp(path.join(os.tmpdir(), 'tuomeng-avatars-'));
+  const identityDb = path.join(directory, 'accounts.sqlite');
+  let server = await startTestServer({ identityDb });
+  t.after(async () => {
+    await server.close();
+    await fsp.unlink(identityDb);
+    await fsp.rmdir(directory);
+  });
+  const post = (path: string, token?: string, body: object = {}) =>
+    jsonRequest(server.baseUrl, 'POST', '/api/v1/' + path, { headers: token ? bearer(token) : {}, body });
+  const get = (path: string, token: string) =>
+    jsonRequest(server.baseUrl, 'GET', '/api/v1/' + path, { headers: bearer(token) });
+  const picture = await sharp({ create: { width: 512, height: 512, channels: 3, background: 'red' } }).png().toBuffer();
+  const upload = (path: string, token: string, data: Uint8Array = picture) =>
+    fetch(server.baseUrl + '/api/v1/' + path, { method: 'POST', headers: bearer(token), body: Buffer.from(data) });
+  const read = (path: string, token: string) =>
+    fetch(server.baseUrl + '/api/v1/' + path, { headers: bearer(token) });
+  const login = async (nickname: string) => (await post('auth/local', undefined, { nickname })).body;
+  const owner = await login('房主');
+  const member = await login('队员');
+  const outside = await login('访客');
+  const { id, inviteCode } = (await post('spaces', owner.token, { name: '小队' })).body;
+  const space = 'spaces/' + id;
+  await post('spaces/join', member.token, { inviteCode });
+  await post(space + '/members', owner.token, { action: 'admin', enabled: true, userId: member.user.id });
+  const icon = space + '/avatar';
+  const profile = 'auth/avatar';
+  const byId = space + '/members/' + member.user.id + '/avatar';
+  assert.equal((await get(profile, member.token)).status, 404);
+  assert.equal((await upload(icon, member.token)).status, 403);
+  assert.equal((await upload(byId, owner.token)).status, 403);
+  assert.equal((await get(icon, outside.token)).status, 404);
+  const set = async (path: string, token: string) => {
+    const result = await upload(path, token);
+    assert.equal(result.status, 200);
+    return (await result.json() as { avatarVersion: string }).avatarVersion;
+  };
+  const iconVersion = await set(icon, owner.token);
+  const firstVersion = await set(profile, member.token);
+  const version = await set(profile, member.token);
+  assert.ok(iconVersion && version && firstVersion && firstVersion !== version);
+  assert.equal((await upload(profile, member.token, Buffer.from('bad'))).status, 400);
+  assert.equal((await get(byId + '?v=' + firstVersion, owner.token)).status, 404);
+  assert.equal((await get(byId, outside.token)).status, 404);
+  await server.close();
+  server = await startTestServer({ identityDb });
+  const lobby = (await get('spaces', member.token)).body;
+  assert.equal(lobby.user.avatarVersion, version);
+  assert.equal(lobby.spaces[0].avatarVersion, iconVersion);
+  const detail = (await get(space, owner.token)).body;
+  assert.equal(detail.avatarVersion, iconVersion);
+  assert.equal(detail.members[1].avatarVersion, version);
+  const { recoveryCode } = (await post('auth/recovery', member.token)).body;
+  assert.equal((await post('auth/recover', undefined, { recoveryCode })).body.user.avatarVersion, version);
+  for (const response of [await read(profile, member.token), await read(icon, member.token),
+    await read(byId + '?v=' + version, owner.token)]) {
+    assert.equal(response.headers.get('content-type'), 'image/webp');
+    assert.equal(response.headers.get('cache-control'), 'private, no-store');
+    assert.equal((await sharp(Buffer.from(await response.arrayBuffer())).metadata()).width, 256);
+  }
+  assert.equal((await post(icon + '/clear', member.token)).status, 403);
+  await post(space + '/members', owner.token, { action: 'block', enabled: true, userId: member.user.id });
+  assert.equal((await get(icon, member.token)).status, 403);
+  assert.equal((await get(byId, owner.token)).status, 403);
+  assert.equal((await get(space, owner.token)).body.members[1].avatarVersion, undefined);
+  assert.deepEqual((await post(profile + '/clear', member.token)).body, { avatarVersion: null });
+  assert.equal((await get(profile, member.token)).status, 404);
+  assert.equal((await get('spaces', member.token)).body.user.avatarVersion, undefined);
+  assert.deepEqual((await post(icon + '/clear', owner.token)).body, { avatarVersion: null });
+  assert.equal((await get(icon, owner.token)).status, 404);
 });
 
 test('two logged-in devices transfer a single voice presence without revoking either account', async t => {

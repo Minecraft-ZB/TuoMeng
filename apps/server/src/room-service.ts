@@ -386,6 +386,18 @@ export class RoomService {
     if (room) room.roomName = name;
   }
 
+  // The persistent profile is authoritative. A delayed LiveKit update must
+  // not hold up saving it or touch unrelated guest calls with a matching ID.
+  public renameSpaceMember(userId: string, nickname: string): void {
+    for (const room of this.rooms.values()) {
+      if (!room.spaceId) continue;
+      const member = this.findMemberByClientId(room, userId);
+      if (!member || member.nickname === nickname) continue;
+      member.nickname = nickname;
+      void this.livekit.renameParticipant?.(room.roomId, member.participantId, nickname).catch(() => {});
+    }
+  }
+
   public requestMove(spaceId: string, clientId: string, channelId: string): void {
     const presence = this.spaceVoices(spaceId).get(clientId);
     if (!presence) throw Errors.invalidInput('成员当前不在语音频道');

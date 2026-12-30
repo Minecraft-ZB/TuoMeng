@@ -2,6 +2,7 @@ import { mkdirSync } from 'node:fs';
 import type http from 'node:http';
 import { dirname } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { Avatars, type AvatarTarget } from './avatars.js';
 import type { ServerConfig } from './config.js';
 import { Errors } from './errors.js';
 import { extractBearerToken, readJsonBody, sendJson } from './http-utils.js';
@@ -30,13 +31,15 @@ export class Lobby {
   private readonly db: DatabaseSync;
   private readonly identities: IdentityService;
   private readonly spaces: SpaceService;
+  private readonly avatars: Avatars;
   private readonly attempts: SlidingWindowRateLimiter;
 
-  constructor(private readonly config: ServerConfig, rooms: RoomService, now?: () => number) {
+  constructor(private readonly config: ServerConfig, private readonly rooms: RoomService, now?: () => number) {
     if (config.identityDb !== ':memory:') mkdirSync(dirname(config.identityDb), { recursive: true });
     this.db = new DatabaseSync(config.identityDb);
     this.identities = new IdentityService(this.db, config.providers, now);
     this.spaces = new SpaceService(this.db, rooms, config);
+    this.avatars = new Avatars(this.db);
     this.attempts = new SlidingWindowRateLimiter(config.joinRateLimitWindowMs, config.joinRateLimitMaxAttempts);
   }
 
@@ -113,8 +116,35 @@ export class Lobby {
     }
     const actor = this.identities.authenticate(token);
     if (post && path === '/auth/profile') {
-      const user = this.identities.rename(actor.id, (await readJsonBody(req)).nickname);
+      const { nickname } = await readJsonBody(req);
+      const user = this.identities.rename(this.identities.authenticate(token).id, nickname);
+      this.rooms.renameSpaceMember(user.id, user.nickname);
       return sendJson(res, 200, { user });
+    }
+    const avatar = /^\/(?:auth|spaces\/([a-f0-9-]+)(?:\/members\/([a-zA-Z0-9._-]{1,128}))?)\/avatar(\/clear)?$/.exec(path);
+    if (avatar && (post || (req.method === 'GET' && !avatar[3]))) {
+      const [, spaceId, memberId, clear] = avatar;
+      const target: AvatarTarget = spaceId && !memberId
+        ? { kind: 'space', id: spaceId } : { kind: 'user', id: memberId ?? actor.id };
+      const authorize = () => {
+        const current = this.identities.authenticate(token);
+        if (current.id !== actor.id) throw Errors.unauthorized();
+        if (spaceId) this.spaces.authorizeAvatar(current, spaceId, memberId, post);
+      };
+      if (post) {
+        const result = await this.avatars.change(actor.id, target, req, !!clear, authorize);
+        return sendJson(res, 200, result);
+      }
+      authorize();
+      const data = this.avatars.read(target, url.searchParams.get('v'));
+      res.writeHead(200, {
+        'Content-Type': 'image/webp',
+        'Content-Length': String(data.byteLength),
+        'Cache-Control': 'private, no-store',
+        'X-Content-Type-Options': 'nosniff',
+      });
+      res.end(data);
+      return;
     }
     if (req.method === 'GET' && path === '/spaces') {
       return sendJson(res, 200, { user: actor, spaces: this.spaces.list(actor) });

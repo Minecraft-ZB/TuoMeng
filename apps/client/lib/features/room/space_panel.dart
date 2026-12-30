@@ -59,6 +59,7 @@ class SpacePanelView extends StatefulWidget {
     this.onJoin,
     this.onHome,
     this.onDetail,
+    this.onProfile,
     this.onChanged,
     this.onDeleted,
     this.onServerAction,
@@ -73,6 +74,7 @@ class SpacePanelView extends StatefulWidget {
   final Future<void> Function(String)? onJoin, onServerAction;
   final VoidCallback? onHome;
   final Future<void> Function(SpaceDetail)? onDetail;
+  final Future<void> Function(SpaceDetail)? onProfile;
   final Future<void> Function()? onDeleted, onChanged, lostVoice;
   final String? initialChannel;
   final ValueChanged<String>? onChat;
@@ -138,6 +140,7 @@ class _SpacePanelState extends State<SpacePanelView> {
       final data = await client.detail();
       if (mounted && revision == _revision) {
         _apply(data);
+        if (widget.onProfile != null) unawaited(widget.onProfile!(data));
         if (generation != null && generation == widget.call?.callGeneration) {
           await widget.onDetail?.call(data);
         }
@@ -460,6 +463,11 @@ class _SpacePanelState extends State<SpacePanelView> {
                   ],
                   const PopupMenuItem(value: 'refresh', child: Text('刷新服务器')),
                   if (data?.owner == true) ...[
+                    if (widget.onServerAction != null)
+                      const PopupMenuItem(
+                        value: 'appearance',
+                        child: Text('服务器名称与头像'),
+                      ),
                     const PopupMenuItem(
                       value: 'settings',
                       child: Text('服务器设置与身份'),
@@ -821,7 +829,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                   padding: const EdgeInsets.fromLTRB(28, 5, 8, 5),
                   child: Row(
                     children: [
-                      DreamAvatar(m.name, size: 21),
+                      DreamAvatar(m.name, size: 21, photo: client.portrait(m)),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
@@ -855,11 +863,28 @@ class _SpacePanelState extends State<SpacePanelView> {
     bool small = false,
   }) {
     final speaking = m.isSpeaking;
+    final profile = _data?.members
+        .where(
+          (p) => m.isLocal
+              ? p.id == _data?.self
+              : p.participant == m.participantId,
+        )
+        .firstOrNull;
+    final name = profile?.name ?? m.nickname;
+    void openVolume() => unawaited(
+      showVoiceVolume(
+        context,
+        room,
+        m,
+        name: name,
+        photo: client.portrait(profile),
+      ),
+    );
     return InkWell(
       key: ValueKey('voice_peer_${m.participantId}'),
       borderRadius: BorderRadius.circular(7),
-      onTap: () => showVoiceVolume(context, room, m),
-      onSecondaryTap: () => showVoiceVolume(context, room, m),
+      onTap: openVolume,
+      onSecondaryTap: openVolume,
       child: Padding(
         padding: EdgeInsets.fromLTRB(small ? 4 : 22, 5, 6, 5),
         child: Row(
@@ -872,12 +897,17 @@ class _SpacePanelState extends State<SpacePanelView> {
                   : m.isLocal
                   ? '我的麦克风'
                   : '调整收听音量',
-              child: DreamAvatar(m.nickname, size: 23, speaking: speaking),
+              child: DreamAvatar(
+                name,
+                size: 23,
+                speaking: speaking,
+                photo: client.portrait(profile),
+              ),
             ),
             const SizedBox(width: 7),
             Expanded(
               child: Text(
-                m.nickname,
+                name,
                 maxLines: 1,
                 overflow: TextOverflow.ellipsis,
                 style: TextStyle(
@@ -1072,6 +1102,10 @@ class _SpacePanelState extends State<SpacePanelView> {
                   client: client,
                   channel: c.id,
                   self: data.self,
+                  authors: {
+                    for (final m in data.members)
+                      if (!m.blocked) m.id: m,
+                  },
                   channelName: c.name,
                   title: '',
                 )

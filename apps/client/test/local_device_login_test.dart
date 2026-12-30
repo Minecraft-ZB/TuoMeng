@@ -11,6 +11,7 @@ import 'package:tuomeng/core/livekit_adapter.dart';
 import 'package:tuomeng/core/lobby_controller.dart';
 import 'package:tuomeng/core/profile_store.dart';
 import 'package:tuomeng/core/room_controller.dart';
+import 'package:tuomeng/core/space_client.dart';
 import 'package:tuomeng/core/update_service.dart';
 import 'package:tuomeng/features/home/home_page.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
@@ -168,6 +169,27 @@ void main() {
     await lobby.start();
     return lobby;
   }
+
+  test('another device can update both pictures and names without changing identity or channel', () async {
+    vault.saved = jsonEncode({'nickname': '原房主', 'token': 'existing'});
+    final lobby = await open();
+    await lobby.refresh();
+    final scope = lobby.accountScope;
+    final original = lobby.spaces.single;
+    final detail = SpaceDetail({
+      'name': '新名称', 'selfId': 'owner', 'role': 'owner', 'avatarVersion': 'v1',
+      'channels': [], 'members': [
+        {'id': 'owner', 'nickname': '新昵称', 'avatarVersion': 'v2'},
+      ],
+    });
+    await lobby.observeProfile(original, detail);
+    expect(lobby.spaces.single.name, '新名称');
+    expect(lobby.serverPortrait(lobby.spaces.single), isNotNull);
+    expect(lobby.portrait, isNotNull);
+    expect(lobby.savedName, '新昵称');
+    expect(lobby.accountScope, scope);
+    expect(jsonDecode(vault.saved!)['deviceKey'], 'test-device');
+  });
 
   test(
     'an existing session enrolls on upgrade and resumes after expiry without creating a user',

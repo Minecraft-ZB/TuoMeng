@@ -167,6 +167,15 @@ jobs:
             "--build-number=$env:BUILD_NUMBER",
             "--dart-define=TUOMENG_UPDATE_CHANNEL=$env:UPDATE_CHANNEL"
           )
+          # The signed release needs the same physical gateway hint as CI.
+          if ($env:TUOMENG_DEFAULT_SERVER) {
+            $service = [Uri]$env:TUOMENG_DEFAULT_SERVER
+            $ipv4 = [Net.Dns]::GetHostAddresses($service.Host) |
+              Where-Object { $_.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork } |
+              Select-Object -First 1
+            if (!$ipv4) { throw 'No IPv4 address for the configured voice gateway' }
+            $argsList += "--dart-define=TUOMENG_GATEWAY_IPV4=$($ipv4.IPAddressToString)"
+          }
           if (-not [string]::IsNullOrWhiteSpace($env:UPDATE_PUBKEY)) {
             $argsList += "--dart-define=TUOMENG_UPDATE_PUBKEY=$env:UPDATE_PUBKEY"
           }

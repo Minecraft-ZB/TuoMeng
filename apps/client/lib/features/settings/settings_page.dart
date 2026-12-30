@@ -258,7 +258,7 @@ class SettingsPage extends StatelessWidget {
                                       'starting' => '正在启动。',
                                       'unavailable' => '暂时不可用，语音通话可继续。',
                                       _ => settings.playbackSuppressionEnabled ? '开麦时自动启用。' : '已关闭。',
-                                    }}仅在通话开麦期间对照 Windows 默认播放设备的声音，减少直播、游戏等声音传给队友。参考声音不会保存或上传。',
+                                    }}仅在通话开麦时，对照托梦实际使用的输出设备。直播和通话用同一个音箱效果更好。仅在本机处理，参考声音不会保存或上传。',
                                   ),
                                   value: settings.playbackSuppressionEnabled,
                                   onChanged: controller.setPlaybackSuppression,
