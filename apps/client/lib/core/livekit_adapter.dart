@@ -120,6 +120,15 @@ class RealLiveKitAdapter
   final _localAudioChanged = StreamController<void>.broadcast();
   Stream<void> get localAudioChanged => _localAudioChanged.stream;
 
+  // Voice publishing and data publishing have independent permissions.
+  bool get canShareLatency {
+    final room = _room;
+    return room != null &&
+        _current(room) &&
+        room.connectionState == lk.ConnectionState.connected &&
+        room.localParticipant?.permissions.canPublishData == true;
+  }
+
   bool get isMicrophoneLive {
     final room = _room;
     final local = room?.localParticipant;

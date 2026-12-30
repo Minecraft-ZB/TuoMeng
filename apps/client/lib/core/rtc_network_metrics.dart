@@ -81,6 +81,12 @@ double? _number(Object? raw) {
 
 bool _yes(Object? value) => value == true || value == 'true' || value == 1;
 
+// At startup some WebRTC implementations report 0 before any response.
+double? _rttSeconds(Object? raw) {
+  final seconds = _number(raw);
+  return seconds != null && seconds > 0 && seconds <= 60 ? seconds : null;
+}
+
 double? _iceRtt(List<rtc.StatsReport> reports) {
   final selectedIds = {
     for (final report in reports)
@@ -95,7 +101,7 @@ double? _iceRtt(List<rtc.StatsReport> reports) {
     final values = report.values;
     final state = values['state'];
     if (state != null && state != 'succeeded') continue;
-    final rtt = _number(values['currentRoundTripTime']);
+    final rtt = _rttSeconds(values['currentRoundTripTime']);
     if (selectedIds.isNotEmpty) {
       if (selectedIds.contains(report.id) && rtt != null) return rtt;
     } else if (_yes(values['selected'])) {
@@ -166,7 +172,7 @@ class RtcMetricsSampler {
           case 'remote-inbound-rtp':
           case 'remote-outbound-rtp':
             if (_number(values['roundTripTimeMeasurements']) != 0) {
-              rtcp ??= _number(values['roundTripTime']);
+              rtcp ??= _rttSeconds(values['roundTripTime']);
             }
             if (report.type == 'remote-inbound-rtp') {
               remoteJitter ??= _number(values['jitter']);

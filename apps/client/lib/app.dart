@@ -163,10 +163,9 @@ class _TuoMengAppState extends State<TuoMengApp> {
         child: AnimatedBuilder(
           animation: widget.roomController,
           builder: (context, _) {
-            if (widget.roomController.isInRoom) {
+            if (widget.roomController.isInRoom && !widget.roomController.isSpaceCall) {
               return RoomPage(
                 controller: widget.roomController,
-                lobby: lobby,
                 updateService: widget.updateService,
               );
             }

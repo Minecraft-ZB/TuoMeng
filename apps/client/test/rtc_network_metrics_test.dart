@@ -31,6 +31,28 @@ class _Connection implements rtc.RTCPeerConnection {
 }
 
 void main() {
+  test('uninitialized zero RTT stays unknown and cannot hide valid RTCP', () {
+    final sampler = RtcMetricsSampler();
+    final reports = [
+      _report('ice', 'candidate-pair', {
+        'selected': true,
+        'currentRoundTripTime': 0,
+      }),
+      _report('startup', 'remote-inbound-rtp', {
+        'kind': 'audio',
+        'roundTripTime': 0,
+      }),
+    ];
+    expect(sampler.sample([reports], sending: false).rttMs, isNull);
+    reports.add(
+      _report('response', 'remote-outbound-rtp', {
+        'kind': 'audio',
+        'roundTripTime': .0005,
+      }),
+    );
+    expect(sampler.sample([reports], sending: false).rttMs, .5);
+  });
+
   test('selected media path wins even before publishing a microphone', () {
     final sample = RtcMetricsSampler().sample([
       [

@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tuomeng/core/api_client.dart';
 import 'package:tuomeng/core/channel_sounds.dart';
 import 'package:tuomeng/core/livekit_adapter.dart';
+import 'package:tuomeng/core/member_latency.dart';
 import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/profile_store.dart';
 import 'package:tuomeng/core/room_controller.dart';
@@ -18,6 +19,12 @@ class _Media extends RealLiveKitAdapter {
   final peers =
       StreamController<List<LiveKitRemoteParticipantSnapshot>>.broadcast();
   final messages = StreamController<LiveKitDataMessage>.broadcast();
+  final metrics = StreamController<NetworkMetricsSnapshot>.broadcast();
+  final latency = <({List<int> bytes, bool reliable})>[];
+  @override
+  bool canShareLatency = true;
+  @override
+  Stream<NetworkMetricsSnapshot> get networkMetricsStream => metrics.stream;
   final sent = <MemberStateSyncPayload>[];
   final mixes = <Map<String, double>>[];
   Completer<void>? applyingMix;
@@ -33,6 +40,9 @@ class _Media extends RealLiveKitAdapter {
   }) async {
     if (topic == MemberStateSyncPayload.topic) {
       sent.add(MemberStateSyncPayload.tryDecodeBytes(payload)!);
+    }
+    if (topic == MemberLatency.topic) {
+      latency.add((bytes: payload, reliable: reliable));
     }
   }
 
@@ -106,6 +116,7 @@ class _Media extends RealLiveKitAdapter {
     await phases.close();
     await peers.close();
     await messages.close();
+    await metrics.close();
     await super.dispose();
   }
 }
@@ -180,6 +191,85 @@ void main() {
     await controller.leaveRoom();
     await controller.leaveRoom();
     expect(cues, [ChannelCue.join, ChannelCue.leave]);
+  });
+
+  testWidgets('latency shares muted and host-muted readings without mic cues', (
+    tester,
+  ) async {
+    await controller.initialize();
+    await controller.enterSpaceVoice(
+      () async => (await _admit()).copyWith(isHostMuted: true),
+      startMuted: true,
+    );
+    await tester.pump();
+    expect(controller.isHostMuted, isTrue);
+    expect(controller.members.map((m) => m.rttMs), [null, null]);
+    final sentBefore = media.sent.length;
+    media.metrics.add(const NetworkMetricsSnapshot(rttMs: 44));
+    media.metrics.add(const NetworkMetricsSnapshot(rttMs: 43));
+    await tester.pump();
+    expect(media.latency.single.reliable, isFalse);
+    final data = jsonDecode(utf8.decode(media.latency.single.bytes)) as Map;
+    expect(data['senderId'], 'self');
+    expect(data['rttMs'], 44);
+    expect(controller.members.map((m) => m.rttMs), [43, null]);
+    expect(controller.members.first.copyWith(volume: 2).rttMs, 43);
+    void report(String id, {int seq = 1, int value = 67}) {
+      media.messages.add(
+        LiveKitDataMessage(
+          topic: MemberLatency.topic,
+          senderIdentity: id,
+          data: utf8.encode(
+            jsonEncode({'senderId': id, 'rttMs': value, 'seq': seq}),
+          ),
+        ),
+      );
+    }
+
+    media.state(muted: true, manual: false);
+    report('self');
+    report('outsider');
+    report('a');
+    await tester.pump();
+    expect(controller.members.map((m) => m.rttMs), [43, 67]);
+    expect(controller.members.last.isMuted, isTrue);
+    expect(media.sent.length, sentBefore);
+    await tester.pump(MemberLatency.interval);
+    expect(cues, [ChannelCue.join]);
+
+    // Text mute removes the LiveKit data grant, but local stats still work.
+    media.canShareLatency = false;
+    media.metrics.add(const NetworkMetricsSnapshot(rttMs: 38));
+    media.roster(['a', 'outsider']);
+    await tester.pump();
+    expect(media.latency.length, 1);
+    expect(controller.members.first.rttMs, 38);
+    expect(controller.members.last.rttMs, isNull);
+    media.roster(['outsider']);
+    media.roster(['a']);
+    await tester.pump();
+    expect(controller.members.last.rttMs, isNull);
+    report('a', seq: 2);
+    await tester.pump();
+    expect(controller.members.last.rttMs, 67);
+    media.phases.add(RoomConnectionPhase.reconnecting);
+    await tester.pump();
+    media.metrics.add(const NetworkMetricsSnapshot(rttMs: 21));
+    report('a', seq: 3);
+    await tester.pump();
+    expect(controller.members.map((m) => m.rttMs), [null, null]);
+    media.phases.add(RoomConnectionPhase.connected);
+    await tester.pump();
+    expect(controller.members.map((m) => m.rttMs), [null, null]);
+    media.metrics.add(const NetworkMetricsSnapshot(rttMs: 17));
+    report('a', seq: 4);
+    await tester.pump();
+    expect(controller.networkMetrics.rttMs, 17);
+    expect(controller.members.map((m) => m.rttMs), [17, 67]);
+    await tester.pump(MemberLatency.lifetime);
+    expect(controller.networkMetrics.rttMs, isNull);
+    expect(controller.members.map((m) => m.rttMs), [null, null]);
+    await controller.leaveRoom();
   });
 
   testWidgets(

@@ -14,6 +14,9 @@ import '../../core/models.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
 
+const _fileAction = Color(0xffb6b9ff);
+const _fileSurface = Color(0xff202128);
+
 bool get _canSave => Platform.isWindows || Platform.isMacOS || Platform.isLinux;
 
 // Neither the sender's path nor invisible direction overrides should reach
@@ -214,160 +217,218 @@ class _SharedFileTileState extends State<SharedFileTile> {
     }
   }
 
+  Widget _picture(String name) {
+    if (_unavailable) {
+      return TextButton.icon(
+        onPressed: () => setState(_loadImage),
+        icon: const Icon(Icons.refresh_rounded, size: 18),
+        label: const Text('图片加载失败，点此重试'),
+      );
+    }
+    final image = _thumb;
+    if (image == null) {
+      return Container(
+        height: 106,
+        decoration: BoxDecoration(
+          color: _fileSurface,
+          borderRadius: BorderRadius.circular(8),
+        ),
+        alignment: Alignment.center,
+        child: const SizedBox.square(
+          dimension: 20,
+          child: CircularProgressIndicator(strokeWidth: 2, color: _fileAction),
+        ),
+      );
+    }
+    return LayoutBuilder(
+      builder: (context, bounds) {
+        // Size the tap target to the image itself, including tall screenshots.
+        final scale = math.min(
+          1.0,
+          math.min(bounds.maxWidth / image.width, 280 / image.height),
+        );
+        return Semantics(
+          button: true,
+          label: '放大图片 $name',
+          child: InkWell(
+            onTap: _busy ? null : () => _open(preview: true),
+            borderRadius: BorderRadius.circular(8),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(8),
+              child: RawImage(
+                key: ValueKey('inline-${widget.file.id}'),
+                image: image,
+                fit: BoxFit.contain,
+                width: math.max(1, image.width * scale),
+                height: math.max(1, image.height * scale),
+              ),
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final file = widget.file;
     final name = _fileName(file.name);
     final ext = path.extension(name).replaceFirst('.', '').toUpperCase();
-    final kind = file.image
-        ? '图片'
-        : file.text
+    final kind = file.text
         ? '文本'
         : ext.isEmpty
         ? '文件'
         : '$ext 文件';
-    final icon = file.image
-        ? Icons.image_outlined
-        : file.text
-        ? Icons.description_outlined
-        : Icons.insert_drive_file_outlined;
-    final action = TextButton.styleFrom(
-      foregroundColor: dreamMint,
+    final actions = TextButton.styleFrom(
+      foregroundColor: _fileAction,
       padding: const EdgeInsets.symmetric(horizontal: 6),
-      minimumSize: const Size(0, 34),
+      minimumSize: const Size(0, 32),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      textStyle: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600),
+      textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
     );
-    return Container(
-      margin: const EdgeInsets.symmetric(vertical: 4),
-      padding: const EdgeInsets.fromLTRB(10, 10, 10, 6),
-      decoration: BoxDecoration(
-        color: nightBase,
-        border: Border.all(color: nightLine),
-        borderRadius: BorderRadius.circular(12),
+    final links = Wrap(
+      spacing: 2,
+      children: [
+        if (file.image || file.text)
+          TextButton(
+            style: actions,
+            onPressed: _busy ? null : () => _open(preview: true),
+            child: const Text('预览'),
+          ),
+        if (_canSave)
+          TextButton.icon(
+            style: actions,
+            onPressed: _busy ? null : () => _open(preview: false),
+            icon: const Icon(Icons.file_download_outlined, size: 16),
+            label: const Text('另存为'),
+          ),
+        if (!_canSave && !file.text && !file.image)
+          const Text(
+            '请在电脑端另存',
+            style: TextStyle(color: workspaceSubtle, fontSize: 12),
+          ),
+      ],
+    );
+    final filename = Tooltip(
+      message: name,
+      child: Text(
+        name,
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          fontWeight: file.image ? FontWeight.w400 : FontWeight.w600,
+          color: file.image ? workspaceSubtle : moonlight,
+          fontSize: file.image ? 11 : 14,
+        ),
       ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          if (file.image) ...[
-            if (_unavailable)
-              TextButton.icon(
-                onPressed: () => setState(_loadImage),
-                icon: const Icon(Icons.refresh_rounded, size: 18),
-                label: const Text('图片加载失败，点此重试'),
-              )
-            else if (_thumb == null)
-              const SizedBox(
-                height: 106,
-                child: Center(
-                  child: SizedBox.square(
-                    dimension: 22,
-                    child: CircularProgressIndicator(strokeWidth: 2),
-                  ),
-                ),
-              )
-            else
-              Semantics(
-                button: true,
-                label: '放大图片 $name',
-                child: InkWell(
-                  onTap: _busy ? null : () => _open(preview: true),
-                  borderRadius: BorderRadius.circular(8),
-                  child: ClipRRect(
-                    borderRadius: BorderRadius.circular(8),
-                    child: ConstrainedBox(
-                      constraints: const BoxConstraints(
-                        maxWidth: 372,
-                        maxHeight: 242,
-                      ),
-                      child: RawImage(
-                        key: ValueKey('inline-${file.id}'),
-                        image: _thumb,
-                        fit: BoxFit.contain,
-                        width: _thumb!.width.toDouble(),
-                        height: _thumb!.height.toDouble(),
-                      ),
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 4),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 416),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (file.image) ...[
+              _picture(name),
+              LayoutBuilder(
+                builder: (_, box) {
+                  final narrow = box.maxWidth < 272;
+                  final size = Text(
+                    file.size,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      color: workspaceSubtle,
+                      fontSize: 11,
                     ),
-                  ),
-                ),
-              ),
-            const SizedBox(height: 8),
-          ],
-          Row(
-            children: [
-              Icon(icon, color: dreamLilac, size: 24),
-              const SizedBox(width: 9),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Tooltip(
-                      message: name,
-                      child: Text(
-                        name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontWeight: FontWeight.w600,
-                          color: moonlight,
-                          fontSize: 14,
+                  );
+                  return Row(
+                    children: [
+                      Expanded(
+                        child: narrow
+                            ? Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [filename, size],
+                              )
+                            : filename,
+                      ),
+                      if (!narrow) ...[const SizedBox(width: 6), size],
+                      const SizedBox(width: 6),
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxWidth: box.maxWidth * .59,
                         ),
+                        child: links,
                       ),
+                    ],
+                  );
+                },
+              ),
+            ] else
+              Container(
+                decoration: BoxDecoration(
+                  color: _fileSurface,
+                  border: Border.all(color: const Color(0xff383942)),
+                  borderRadius: BorderRadius.circular(9),
+                ),
+                padding: const EdgeInsets.fromLTRB(11, 10, 8, 4),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Icon(
+                          file.text
+                              ? Icons.description_outlined
+                              : Icons.insert_drive_file_outlined,
+                          color: _fileAction,
+                          size: 26,
+                        ),
+                        const SizedBox(width: 10),
+                        Expanded(
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              filename,
+                              const SizedBox(height: 2),
+                              Text(
+                                '$kind · ${file.size}',
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: const TextStyle(
+                                  color: workspaceSubtle,
+                                  fontSize: 12,
+                                ),
+                              ),
+                            ],
+                          ),
+                        ),
+                      ],
                     ),
-                    Text(
-                      '$kind · ${file.size}',
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: starlight, fontSize: 12),
-                    ),
+                    Align(alignment: Alignment.centerRight, child: links),
                   ],
                 ),
               ),
-            ],
-          ),
-          const SizedBox(height: 4),
-          Wrap(
-            spacing: 4,
-            children: [
-              if (file.image || file.text)
-                TextButton.icon(
-                  style: action,
-                  onPressed: _busy ? null : () => _open(preview: true),
-                  icon: const Icon(Icons.visibility_outlined, size: 16),
-                  label: const Text('预览'),
-                ),
-              if (_canSave)
-                TextButton.icon(
-                  style: action,
-                  onPressed: _busy ? null : () => _open(preview: false),
-                  icon: const Icon(Icons.download_rounded, size: 16),
-                  label: const Text('另存为'),
-                )
-              else if (!file.image && !file.text)
-                const Text(
-                  '请在电脑端另存',
-                  style: TextStyle(color: starlight, fontSize: 12),
-                ),
-            ],
-          ),
-          if (_busy && ModalRoute.isCurrentOf(context) == true)
-            const LinearProgressIndicator(
-              minHeight: 2,
-              color: dreamMint,
-              backgroundColor: nightLine,
-            ),
-          if (_saved)
-            const Text(
-              '文件已保存',
-              style: TextStyle(color: dreamMint, fontSize: 12),
-            ),
-          if (_error != null)
-            Text(
-              _error!,
-              style: const TextStyle(color: dreamCoral, fontSize: 12),
-            ),
-        ],
+            if (_busy && ModalRoute.isCurrentOf(context) == true)
+              const LinearProgressIndicator(
+                minHeight: 2,
+                color: _fileAction,
+                backgroundColor: _fileSurface,
+              ),
+            if (_saved)
+              const Text(
+                '文件已保存',
+                style: TextStyle(color: _fileAction, fontSize: 12),
+              ),
+            if (_error != null)
+              Text(
+                _error!,
+                style: const TextStyle(color: dreamCoral, fontSize: 12),
+              ),
+          ],
+        ),
       ),
     );
   }
@@ -454,7 +515,7 @@ class _PreviewState extends State<_Preview> {
       );
     }
     if (_image == null) {
-      return const Center(child: CircularProgressIndicator(color: dreamMint));
+      return const Center(child: CircularProgressIndicator(color: _fileAction));
     }
     return InteractiveViewer(
       maxScale: 8,
@@ -470,7 +531,7 @@ class _PreviewState extends State<_Preview> {
         ? (_animated ? '仅预览首帧 · 滚轮或双指缩放' : '滚轮或双指缩放')
         : widget.file.size;
     return Dialog(
-      backgroundColor: nightPanel,
+      backgroundColor: _fileSurface,
       insetPadding: const EdgeInsets.all(18),
       clipBehavior: Clip.antiAlias,
       child: ConstrainedBox(
@@ -493,12 +554,15 @@ class _PreviewState extends State<_Preview> {
                       ),
                     ),
                   ),
-                  const CloseButton(color: starlight),
+                  const CloseButton(color: workspaceSubtle),
                 ],
               ),
             ),
             Expanded(
-              child: ColoredBox(color: nightBase, child: _content()),
+              child: ColoredBox(
+                color: const Color(0xff18191e),
+                child: _content(),
+              ),
             ),
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 4, 10, 4),
@@ -507,13 +571,16 @@ class _PreviewState extends State<_Preview> {
                   Expanded(
                     child: Text(
                       hint,
-                      style: const TextStyle(color: starlight, fontSize: 12),
+                      style: const TextStyle(
+                        color: workspaceSubtle,
+                        fontSize: 12,
+                      ),
                     ),
                   ),
                   if (_canSave)
                     TextButton.icon(
                       onPressed: () => Navigator.pop(context, true),
-                      style: TextButton.styleFrom(foregroundColor: dreamMint),
+                      style: TextButton.styleFrom(foregroundColor: _fileAction),
                       icon: const Icon(Icons.download_rounded, size: 18),
                       label: const Text('另存原件'),
                     ),

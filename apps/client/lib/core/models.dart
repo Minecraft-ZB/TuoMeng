@@ -556,6 +556,7 @@ class RoomMemberView {
     required this.inputMode,
     required this.volume,
     this.isLiveKitConnected = true,
+    this.rttMs,
   });
 
   final String participantId;
@@ -571,6 +572,9 @@ class RoomMemberView {
   /// 本机收听该成员的倍率，0 静音，1 原音量，最高 2 倍。
   final double volume;
   final bool isLiveKitConnected;
+
+  /// 该成员到语音服务器的网络往返时间。未测到或已过期时为空。
+  final double? rttMs;
 
   bool get isHost => role == 'host';
 
@@ -597,6 +601,7 @@ class RoomMemberView {
       inputMode: inputMode ?? this.inputMode,
       volume: listeningVolume(volume ?? this.volume),
       isLiveKitConnected: isLiveKitConnected ?? this.isLiveKitConnected,
+      rttMs: rttMs,
     );
   }
 }

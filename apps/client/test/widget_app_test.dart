@@ -554,6 +554,8 @@ void main() {
         await next.refresh(); // The returning player clicks the saved avatar.
         expect(next.signedIn, isTrue);
         expect(next.spaces.single.name, '周末开黑');
+        final access=next.access(next.spaces.single);
+        expect(next.access(next.spaces.single),same(access),reason:'voice redraws must retain authenticated attachment previews');
         expect(opened, hasLength(1));
         expect(requests.last.headers['authorization'], 'Bearer demo');
 
@@ -793,8 +795,14 @@ void main() {
 
       // 验证进入语音房间 UI
       expect(find.text('周五开黑车队'), findsOneWidget);
-      expect(find.textContaining('仅网络指标，非嘴到耳总延迟'), findsOneWidget);
-      expect(find.text('艾丽丝'), findsOneWidget);
+      expect(find.byKey(const Key('server_rail_space-a')),findsOneWidget);
+      expect(find.byKey(const Key('space_channel_default')),findsOneWidget);
+      await tester.tap(find.byKey(const Key('voice_network')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('延迟只计算网络往返时间'), findsOneWidget);
+      await tester.tap(find.text('关闭'));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('艾丽丝'), findsWidgets);
       expect(find.text('鲍勃'), findsOneWidget);
 
       // 触发说话指示灯与实时网络统计
@@ -807,8 +815,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('正在说话'), findsOneWidget);
-      expect(find.textContaining('24 ms'), findsOneWidget);
+      expect(find.byTooltip('正在说话'), findsWidgets);
+      expect(find.textContaining('24 ms'), findsWidgets);
 
       // 切换手动静音
       await tester.tap(find.byKey(const Key('mute_toggle_button')));
@@ -825,7 +833,8 @@ void main() {
       // Shrinking to a phone layout must preserve the call and manual mute.
       tester.view.physicalSize = const Size(320, 568);
       await tester.pumpAndSettle();
-      await tester.tap(find.text('频道聊天'));
+      expect(find.byTooltip('频道列表'),findsOneWidget);
+      expect(find.byKey(const Key('chat_input_field')),findsOneWidget);
       await tester.pumpAndSettle();
       await tester.showKeyboard(find.byKey(const Key('chat_input_field')));
       tester.view.viewInsets = const FakeViewPadding(bottom: 270);
@@ -853,9 +862,13 @@ void main() {
       // 点击离房，回到首页并释放房间定时器
       await tester.tap(find.byKey(const Key('leave_room_button')));
       await tester.pumpAndSettle();
-      expect(find.text('托梦'), findsOneWidget);
       expect(roomController.isInRoom, isFalse);
       expect(find.text('周五开黑车队'), findsOneWidget);
+      expect(find.byKey(const Key('chat_input_field')),findsOneWidget);
+      await tester.tap(find.byTooltip('频道列表'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const Key('server_home')));
+      await tester.pumpAndSettle();
       expect(find.text('我的服务器'), findsOneWidget);
     },
   );

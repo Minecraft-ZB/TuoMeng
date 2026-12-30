@@ -10,6 +10,7 @@ import 'api_client.dart';
 import 'channel_sounds.dart';
 import 'livekit_adapter.dart';
 import 'local_voice_activity.dart';
+import 'member_latency.dart';
 import 'mic_policy.dart';
 import 'models.dart';
 import 'profile_store.dart';
@@ -151,6 +152,14 @@ class VoiceRoomController extends ChangeNotifier {
   RoomServerSnapshot? _serverSnapshot;
   RoomConnectionPhase _connectionPhase = RoomConnectionPhase.idle;
   NetworkMetricsSnapshot _networkMetrics = const NetworkMetricsSnapshot();
+  late final _memberLatency = MemberLatency(
+    onChanged: _safeNotify,
+    publish: (bytes) => _liveKit.publishData(
+      topic: MemberLatency.topic,
+      payload: bytes,
+      reliable: false,
+    ),
+  );
 
   final Set<String> _activeSpeakers = <String>{};
   final Map<String, LiveKitRemoteParticipantSnapshot> _liveKitRemotes =
@@ -199,7 +208,14 @@ class VoiceRoomController extends ChangeNotifier {
   RoomSessionData? get session => _session;
   RoomServerSnapshot? get serverSnapshot => _serverSnapshot;
   RoomConnectionPhase get connectionPhase => _connectionPhase;
-  NetworkMetricsSnapshot get networkMetrics => _networkMetrics;
+  NetworkMetricsSnapshot get networkMetrics {
+    // Don't leave the call status showing a frozen RTT after the badge expires.
+    if (_networkMetrics.rttMs != null &&
+        _memberLatency.read(_session?.participantId ?? '') == null) {
+      return const NetworkMetricsSnapshot();
+    }
+    return _networkMetrics;
+  }
 
   bool get isInRoom => _session != null;
   bool get isInActiveCall =>
@@ -273,6 +289,7 @@ class VoiceRoomController extends ChangeNotifier {
             : (peerState?.inputMode ?? VoiceInputMode.vad),
         volume: _memberVolumes[m.participantId] ?? 1.0,
         isLiveKitConnected: isLocal || lkRemote != null,
+        rttMs: _memberLatency.read(m.participantId),
       );
     }
 
@@ -291,6 +308,7 @@ class VoiceRoomController extends ChangeNotifier {
         inputMode: _policy.inputMode,
         volume: 1.0,
         isLiveKitConnected: true,
+        rttMs: _memberLatency.read(currentSession.participantId),
       ),
     );
 
@@ -312,6 +330,7 @@ class VoiceRoomController extends ChangeNotifier {
           inputMode: peerState?.inputMode ?? VoiceInputMode.vad,
           volume: _memberVolumes[remote.identity] ?? 1.0,
           isLiveKitConnected: true,
+          rttMs: _memberLatency.read(remote.identity),
         );
       }
     }
@@ -415,6 +434,10 @@ class VoiceRoomController extends ChangeNotifier {
           ..clear()
           ..addEntries(list.map((p) => MapEntry(p.identity, p)));
         _remotePeerStates.removeWhere((id, _) => !_liveKitRemotes.containsKey(id));
+        _memberLatency.retain(
+          _session!.participantId,
+          _liveKitRemotes.containsKey,
+        );
         if (!_reconnectingSession &&
             _connectionPhase == RoomConnectionPhase.connected) {
           if (joined) unawaited(refreshRoomState());
@@ -429,8 +452,14 @@ class VoiceRoomController extends ChangeNotifier {
     );
     _subscriptions.add(
       _liveKit.networkMetricsStream.listen((metrics) {
-        if (_disposed || !isInRoom) return;
+        if (!_readyForAudioFeedback) return;
         _networkMetrics = metrics;
+        _memberLatency.sample(
+          _session!.participantId,
+          metrics,
+          share: _liveKitRemotes.isNotEmpty &&
+              (_liveKit is! RealLiveKitAdapter || _liveKit.canShareLatency),
+        );
         _safeNotify();
       }),
     );
@@ -448,6 +477,7 @@ class VoiceRoomController extends ChangeNotifier {
         if (phase != RoomConnectionPhase.connected) {
           _stopMicFeedback();
           _networkMetrics = const NetworkMetricsSnapshot();
+          _memberLatency.clear();
         }
         if (phase != RoomConnectionPhase.connected) _channelSounds.suspend();
         if (wasReconnecting && phase == RoomConnectionPhase.connected &&
@@ -906,6 +936,7 @@ class VoiceRoomController extends ChangeNotifier {
     _liveKitRemotes.clear();
     _remotePeerStates.clear();
     _networkMetrics = const NetworkMetricsSnapshot();
+    _memberLatency.clear();
 
     _policy.resetForLeave();
     _policy.setManualMuted(muted || _needsMobileUnmute);
@@ -994,6 +1025,7 @@ class VoiceRoomController extends ChangeNotifier {
     _remotePeerStates.clear();
     _chatMessages.clear();
     _networkMetrics = const NetworkMetricsSnapshot();
+    _memberLatency.clear();
     _policy.resetForLeave();
 
     if (_bridge.supportsGlobalPtt) {
@@ -1692,6 +1724,8 @@ class VoiceRoomController extends ChangeNotifier {
     _openingMedia = true;
     _channelSounds.suspend();
     _connectionPhase = RoomConnectionPhase.reconnecting;
+    _networkMetrics = const NetworkMetricsSnapshot();
+    _memberLatency.clear();
     _statusMessage = '网络波动，正在续期凭证并尝试自动重连...';
     await _syncBackgroundAndTray();
     _safeNotify();
@@ -1798,6 +1832,14 @@ class VoiceRoomController extends ChangeNotifier {
   void _handleIncomingDataMessage(LiveKitDataMessage msg) {
     final current = _session;
     if (current == null) {
+      return;
+    }
+    if (msg.topic == MemberLatency.topic) {
+      if (_readyForAudioFeedback &&
+          msg.senderIdentity != current.participantId &&
+          _liveKitRemotes.containsKey(msg.senderIdentity)) {
+        _memberLatency.receive(msg.senderIdentity, msg.data);
+      }
       return;
     }
     if (msg.topic == ChatMessage.topic) {
@@ -2069,6 +2111,7 @@ class VoiceRoomController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    _memberLatency.clear();
     _stopMicFeedback();
     _watchDevices();
     if (_gainSave?.isActive ?? false) {

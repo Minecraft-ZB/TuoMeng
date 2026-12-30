@@ -3,19 +3,18 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
-import '../../core/lobby_controller.dart';
 import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
 import 'channel_chat.dart';
+import 'latency.dart';
 
 part 'space_forms.dart';
 part 'space_people.dart';
 
 const _caption = TextStyle(fontSize: 12, color: starlight);
-const _sidebar = Color(0xff101a2c);
-const _accent = Color(0xff163638);
+const _accent = Color(0xff213c3c);
 
 void _notify(BuildContext context, String message) {
   ScaffoldMessenger.of(context)
@@ -46,253 +45,6 @@ Future<bool> authorizeVoiceChannel(
       !granted.isText;
 }
 
-/// This route never starts the microphone. Returning a channel ID is an
-/// explicit join, distinct from opening its chat or inspecting the roster.
-Future<void> showSpacePanel(
-  BuildContext context,
-  LobbyController lobby,
-  Space space,
-) async {
-  final live = lobby.room.isSpaceCall && lobby.activeSpace?.id == space.id;
-  final generation = lobby.room.callGeneration;
-  final navigator = Navigator.of(context);
-  final route = MaterialPageRoute<String>(
-    builder: (_) => SpacePanelView(
-      client: lobby.access(space),
-      current: live ? lobby.activeChannel : null,
-      call: live ? lobby.room : null,
-    ),
-  );
-  // Rejoining from a second device can end this call while the dashboard
-  // or one of its editors is open. Let the underlying lobby show why.
-  void onRoomChanged() {
-    if (lobby.room.isInRoom && generation == lobby.room.callGeneration) return;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!navigator.mounted || !route.isActive) return;
-      navigator.popUntil(
-        (item) => item == route || item.isFirst || item is! PopupRoute,
-      );
-      if (route.isActive) navigator.removeRoute(route);
-    });
-  }
-
-  if (live) lobby.room.addListener(onRoomChanged);
-  String? choice;
-  try {
-    choice = await navigator.push(route);
-  } finally {
-    if (live) lobby.room.removeListener(onRoomChanged);
-  }
-  if (generation != lobby.room.callGeneration || !lobby.signedIn) return;
-  if (choice == null) {
-    if (!live) await lobby.refresh();
-  } else if (live) {
-    await lobby.switchChannel(choice);
-  } else {
-    await lobby.voice(space, channel: choice);
-  }
-}
-
-class SpaceStrip extends StatefulWidget {
-  const SpaceStrip({
-    super.key,
-    required this.lobby,
-    required this.client,
-    required this.compact,
-  });
-  final LobbyController lobby;
-  final SpaceClient client;
-  final bool compact;
-  @override
-  State<SpaceStrip> createState() => _SpaceStripState();
-}
-
-class _SpaceStripState extends State<SpaceStrip> {
-  SpaceDetail? _detail;
-  Timer? _timer;
-  bool _loading = false, _switching = false;
-  String? _problem;
-
-  @override
-  void initState() {
-    super.initState();
-    unawaited(_refresh());
-    _timer = Timer.periodic(
-      const Duration(seconds: 4),
-      (_) => unawaited(_refresh()),
-    );
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  Future<void> _refresh() async {
-    if (_loading || _switching) return;
-    _loading = true;
-    final lobby = widget.lobby;
-    final room = lobby.room;
-    final generation = room.callGeneration;
-    try {
-      final next = await widget.client.detail();
-      if (!mounted || generation != room.callGeneration || _switching) return;
-      final me = next.me;
-      setState(() {
-        _detail = next;
-        _problem = null;
-      });
-      if (me != null &&
-          me.participant == room.session?.participantId &&
-          me.pending != null &&
-          !room.isBusy &&
-          !lobby.busy &&
-          room.connectionPhase == RoomConnectionPhase.connected) {
-        final target = _channel(next, me.pending);
-        // Never interrupt a call or repeatedly prompt on a pending move.
-        if (target != null &&
-            !target.isText &&
-            target.allowed &&
-            target.unlocked) {
-          await _switch(target.id, moved: true);
-        }
-      }
-    } catch (e) {
-      if (!mounted || generation != room.callGeneration) return;
-      if (e is ApiException && [401, 403, 404].contains(e.statusCode)) {
-        _timer?.cancel();
-        await room.leaveRoom(notice: '已失去访问权限，请刷新服务器列表。');
-        if (lobby.signedIn) await lobby.refresh();
-      } else {
-        setState(() => _problem = '频道同步失败，正在重试');
-      }
-    } finally {
-      _loading = false;
-    }
-  }
-
-  Future<void> _switch(String id, {bool moved = false}) async {
-    if (_switching) return;
-    final lobby = widget.lobby;
-    final generation = lobby.room.callGeneration;
-    setState(() => _switching = true);
-    try {
-      if (!moved) {
-        final fresh = await widget.client.detail();
-        if (!mounted || generation != lobby.room.callGeneration) return;
-        setState(() => _detail = fresh);
-        final channel = _channel(fresh, id);
-        if (channel == null) {
-          _notify(context, '频道已经删除');
-          return;
-        }
-        if (!await authorizeVoiceChannel(context, widget.client, channel)) {
-          return;
-        }
-      }
-      if (mounted && generation == lobby.room.callGeneration) {
-        await lobby.switchChannel(id, moved: moved);
-      }
-    } catch (e) {
-      if (mounted) _notify(context, spaceError(e));
-    } finally {
-      if (mounted) setState(() => _switching = false);
-    }
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final lobby = widget.lobby;
-    final space = lobby.spaces
-        .where((s) => s.id == widget.client.id)
-        .firstOrNull;
-    final channels =
-        _detail?.channels.where((c) => !c.isText).toList() ??
-        const <VoiceChannel>[];
-    return SizedBox(
-      height: widget.compact ? 32 : 47,
-      child: Row(
-        children: [
-          const SizedBox(width: 10),
-          Expanded(
-            child: _detail == null
-                ? Text(_problem ?? '正在同步频道…', style: _caption)
-                : ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.symmetric(vertical: 4),
-                    itemCount: channels.length,
-                    separatorBuilder: (_, _) => const SizedBox(width: 5),
-                    itemBuilder: (_, i) {
-                      final c = channels[i];
-                      final selected = c.id == lobby.activeChannel;
-                      return TextButton.icon(
-                        key: ValueKey('voice-channel-${c.id}'),
-                        onPressed: selected || _switching || !c.allowed
-                            ? null
-                            : () => _switch(c.id),
-                        style: TextButton.styleFrom(
-                          backgroundColor: selected
-                              ? _accent
-                              : Colors.transparent,
-                          disabledForegroundColor: selected
-                              ? dreamMint
-                              : starlight.withValues(alpha: .55),
-                          foregroundColor: starlight,
-                          padding: const EdgeInsets.symmetric(horizontal: 11),
-                          minimumSize: Size.zero,
-                          shape: RoundedRectangleBorder(
-                            borderRadius: BorderRadius.circular(10),
-                          ),
-                        ),
-                        icon: Icon(
-                          selected
-                              ? Icons.graphic_eq_rounded
-                              : !c.allowed || !c.unlocked
-                              ? Icons.lock_outline_rounded
-                              : Icons.volume_up_rounded,
-                          size: 16,
-                        ),
-                        label: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 186),
-                          child: Text(
-                            '${c.name}  ${c.people}',
-                            maxLines: 1,
-                            overflow: TextOverflow.ellipsis,
-                            style: const TextStyle(fontSize: 13),
-                          ),
-                        ),
-                      );
-                    },
-                  ),
-          ),
-          if (_problem != null && _detail != null)
-            Tooltip(
-              message: _problem!,
-              child: const Icon(
-                Icons.sync_problem_rounded,
-                size: 16,
-                color: dreamCoral,
-              ),
-            ),
-          if (space != null)
-            TextButton.icon(
-              onPressed: _switching
-                  ? null
-                  : () => showSpacePanel(context, lobby, space),
-              icon: const Icon(Icons.forum_outlined, size: 17),
-              label: Text(
-                _detail?.manages == true ? '频道与管理' : '频道与成员',
-                style: const TextStyle(fontSize: 13),
-              ),
-            ),
-          const SizedBox(width: 6),
-        ],
-      ),
-    );
-  }
-}
-
 /// Dashboard for a single team. A conversation is keyed to its channel, so
 /// drafts, attachment previews and requests never carry across channels.
 class SpacePanelView extends StatefulWidget {
@@ -301,7 +53,30 @@ class SpacePanelView extends StatefulWidget {
     required this.client,
     this.current,
     this.call,
+    this.rail,
+    this.dock,
+    this.personal,
+    this.onJoin,
+    this.onHome,
+    this.onDetail,
+    this.onChanged,
+    this.onDeleted,
+    this.onServerAction,
+    this.lostVoice,
+    this.initialChannel,
+    this.onChat,
+    this.voiceRequest = 0,
   });
+  final Widget Function(bool small, VoidCallback? close)? rail;
+  final Widget Function(bool compact)? dock;
+  final Widget? personal;
+  final Future<void> Function(String)? onJoin, onServerAction;
+  final VoidCallback? onHome;
+  final Future<void> Function(SpaceDetail)? onDetail;
+  final Future<void> Function()? onDeleted, onChanged, lostVoice;
+  final String? initialChannel;
+  final ValueChanged<String>? onChat;
+  final int voiceRequest;
   final SpaceClient client;
   final String? current;
   final VoiceRoomController? call;
@@ -322,15 +97,17 @@ class _SpacePanelState extends State<SpacePanelView> {
   @override
   void initState() {
     super.initState();
+    _selected = widget.initialChannel;
     unawaited(_refresh());
     _poll = Timer.periodic(
-      const Duration(seconds: 6),
+      const Duration(seconds: 4),
       (_) => unawaited(_refresh()),
     );
   }
 
   @override
   void dispose() {
+    _searchField.dispose();
     _poll?.cancel();
     super.dispose();
   }
@@ -347,6 +124,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     setState(() {
       _data = data;
       _selected = current?.id;
+      if (current != null) widget.onChat?.call(current.id);
       _problem = null;
     });
   }
@@ -355,9 +133,15 @@ class _SpacePanelState extends State<SpacePanelView> {
     if (_busy || _refreshing) return;
     _refreshing = true;
     final revision = _revision;
+    final generation = widget.call?.callGeneration;
     try {
       final data = await client.detail();
-      if (mounted && revision == _revision) _apply(data);
+      if (mounted && revision == _revision) {
+        _apply(data);
+        if (generation != null && generation == widget.call?.callGeneration) {
+          await widget.onDetail?.call(data);
+        }
+      }
     } catch (e) {
       if (!mounted || revision != _revision) return;
       setState(() {
@@ -369,6 +153,12 @@ class _SpacePanelState extends State<SpacePanelView> {
           _frame.currentState?.closeEndDrawer();
         }
       });
+      if (e is ApiException &&
+          [401, 403, 404].contains(e.statusCode) &&
+          generation != null &&
+          generation == widget.call?.callGeneration) {
+        await widget.lostVoice?.call();
+      }
     } finally {
       _refreshing = false;
     }
@@ -399,7 +189,8 @@ class _SpacePanelState extends State<SpacePanelView> {
   }
 
   void _select(VoiceChannel c) {
-    _frame.currentState?.closeDrawer();
+    _closeLeft();
+    widget.onChat?.call(c.id);
     setState(() => _selected = c.id);
     if (c.allowed && !c.unlocked) {
       unawaited(_action(() => _unlockChannel(context, client, c)));
@@ -408,6 +199,8 @@ class _SpacePanelState extends State<SpacePanelView> {
 
   Future<void> _join(VoiceChannel channel) async {
     if (_busy || channel.isText || channel.id == widget.current) return;
+    final previousCall = widget.call;
+    final generation = previousCall?.callGeneration;
     _revision++;
     setState(() => _busy = true);
     try {
@@ -420,7 +213,16 @@ class _SpacePanelState extends State<SpacePanelView> {
         return;
       }
       if (!await authorizeVoiceChannel(context, client, target)) return;
-      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      // Access checks and password entry can outlive a device takeover.
+      if (previousCall != widget.call ||
+          generation != widget.call?.callGeneration) {
+        _notify(context, '通话已改变，请重新选择频道。');
+        return;
+      }
+      if (widget.onJoin != null) {
+        await widget.onJoin!(target.id);
+      } else {
         Navigator.of(context).pop(target.id);
       }
     } catch (e) {
@@ -466,7 +268,13 @@ class _SpacePanelState extends State<SpacePanelView> {
     setState(() => _busy = true);
     try {
       final deleted = await confirmDeleteSpace(context, client);
-      if (mounted && deleted) Navigator.of(context).pop();
+      if (mounted && deleted) {
+        if (widget.onDeleted != null) {
+          await widget.onDeleted!();
+        } else {
+          Navigator.of(context).pop();
+        }
+      }
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -492,7 +300,7 @@ class _SpacePanelState extends State<SpacePanelView> {
           onTap: () => _copyId(id),
           borderRadius: BorderRadius.circular(10),
           child: Padding(
-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 9),
+            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
             child: Row(
               mainAxisSize: MainAxisSize.min,
               children: [
@@ -507,9 +315,9 @@ class _SpacePanelState extends State<SpacePanelView> {
                     maxLines: 1,
                     overflow: TextOverflow.ellipsis,
                     style: const TextStyle(
-                      fontSize: 14,
-                      fontWeight: FontWeight.w800,
-                      letterSpacing: .8,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: .3,
                       color: dreamMint,
                     ),
                   ),
@@ -570,39 +378,121 @@ class _SpacePanelState extends State<SpacePanelView> {
     },
   );
 
-  Widget _header(
-    SpaceDetail? data, {
-    required bool narrow,
-    required bool short,
-  }) {
+  bool _hideRoster = false, _hideText = false, _hideVoice = false;
+  String _query = '';
+  bool _search = false;
+  final _searchField = FocusNode();
+
+  @override
+  void didUpdateWidget(SpacePanelView oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.voiceRequest != oldWidget.voiceRequest &&
+        widget.current != null) {
+      _selected = widget.current;
+      _hideVoice = false;
+      _query = '';
+      _search = false;
+    }
+    if (widget.current != oldWidget.current || widget.call != oldWidget.call) {
+      _revision++;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_refresh());
+      });
+    }
+  }
+
+  void _closeLeft() {
+    if (_frame.currentState?.isDrawerOpen == true) {
+      _frame.currentState?.closeDrawer();
+    }
+  }
+
+  Future<void> _serverAction(String option, SpaceDetail? data) async {
+    _closeLeft();
+    switch (option) {
+      case 'home':
+        widget.onHome?.call();
+      case 'refresh':
+        await _refresh();
+        await widget.onChanged?.call();
+      case 'id':
+        if (data?.inviteCode != null) await _copyId(data!.inviteCode!);
+      case 'settings':
+        if (data != null) {
+          await _action(() => _editServer(context, client, data));
+          await widget.onChanged?.call();
+        }
+      case 'delete':
+        if (data != null) await _deleteSpace(data);
+      default:
+        await widget.onServerAction?.call(option);
+        if (mounted) await _refresh();
+    }
+  }
+
+  Widget _serverName(SpaceDetail? data) {
     final name = data?.name.isNotEmpty == true ? data!.name : client.name;
-    final invite = data?.inviteCode;
-    final inline = !narrow && !short;
-    return ColoredBox(
-      color: nightPanel,
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: narrow ? 4 : 12,
-              vertical: short ? 0 : 5,
-            ),
-            child: Row(
-              children: [
-                IconButton(
-                  tooltip: widget.current == null ? '返回大厅' : '返回通话',
-                  onPressed: () => Navigator.of(context).maybePop(),
-                  icon: const Icon(Icons.arrow_back_rounded),
-                ),
-                if (inline) ...[
-                  const SizedBox(width: 6),
-                  DreamAvatar(name, size: 34),
-                  const SizedBox(width: 12),
+    return SizedBox(
+      height: 53,
+      child: Material(
+        color: channelBase,
+        child: Row(
+          children: [
+            if (widget.rail == null)
+              IconButton(
+                tooltip: widget.call == null ? '返回' : '返回通话',
+                onPressed: () => Navigator.maybePop(context),
+                icon: const Icon(Icons.arrow_back_rounded, size: 19),
+              ),
+            Expanded(
+              child: PopupMenuButton<String>(
+                tooltip: '服务器菜单',
+                position: PopupMenuPosition.under,
+                enabled: !_busy,
+                onSelected: (v) => _serverAction(v, data),
+                itemBuilder: (_) => [
+                  if (widget.onHome != null)
+                    const PopupMenuItem(value: 'home', child: Text('我的服务器')),
+                  if (data?.inviteCode != null) ...[
+                    const PopupMenuItem(value: 'id', child: Text('复制加入 ID')),
+                    if (widget.onServerAction != null)
+                      const PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
+                  ],
+                  const PopupMenuItem(value: 'refresh', child: Text('刷新服务器')),
+                  if (data?.owner == true) ...[
+                    const PopupMenuItem(
+                      value: 'settings',
+                      child: Text('服务器设置与身份'),
+                    ),
+                    if (widget.onServerAction != null)
+                      const PopupMenuItem(
+                        value: 'rotate',
+                        child: Text('更换邀请码'),
+                      ),
+                    const PopupMenuDivider(),
+                    const PopupMenuItem(
+                      value: 'delete',
+                      child: Text('删除服务器', style: TextStyle(color: dreamCoral)),
+                    ),
+                  ] else if (data != null && widget.onServerAction != null)
+                    const PopupMenuItem(
+                      value: 'leave',
+                      child: Text('退出服务器', style: TextStyle(color: dreamCoral)),
+                    ),
                 ],
-                Expanded(
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 13, right: 3),
                   child: Row(
                     children: [
+                      if (data?.locked == true)
+                        const Padding(
+                          padding: EdgeInsets.only(right: 5),
+                          child: Icon(
+                            Icons.lock_rounded,
+                            size: 14,
+                            color: workspaceSubtle,
+                          ),
+                        ),
                       Flexible(
                         child: Text(
                           name,
@@ -611,261 +501,405 @@ class _SpacePanelState extends State<SpacePanelView> {
                           style: const TextStyle(
                             color: moonlight,
                             fontWeight: FontWeight.w800,
-                            fontSize: 18,
+                            fontSize: 16,
                           ),
                         ),
                       ),
-                      if (data?.locked == true)
-                        const Padding(
-                          padding: EdgeInsets.only(left: 5),
-                          child: Tooltip(
-                            message: '加入服务器需要密码',
-                            child: Icon(
-                              Icons.lock_outline_rounded,
-                              size: 16,
-                              color: starlight,
-                            ),
-                          ),
-                        ),
+                      const SizedBox(width: 5),
+                      const Icon(
+                        Icons.expand_more_rounded,
+                        color: workspaceSubtle,
+                        size: 19,
+                      ),
                     ],
                   ),
                 ),
-                if (inline && invite != null) ...[
-                  _joinId(invite),
-                  const SizedBox(width: 10),
-                ],
-                if (widget.call case final room?) _callControls(room),
-                if (inline || (data == null && widget.call == null))
-                  IconButton(
-                    tooltip: '刷新服务器',
-                    onPressed: _busy ? null : _refresh,
-                    icon: const Icon(Icons.refresh_rounded),
-                  ),
-                if (data != null)
-                  PopupMenuButton<String>(
-                    enabled: !_busy,
-                    tooltip: '服务器菜单',
-                    icon: const Icon(Icons.more_horiz_rounded),
-                    onSelected: (value) {
-                      switch (value) {
-                        case 'refresh':
-                          _refresh();
-                        case 'id':
-                          _copyId(invite!);
-                        case 'settings':
-                          _action(() => _editServer(context, client, data));
-                        case 'delete':
-                          _deleteSpace(data);
-                      }
-                    },
-                    itemBuilder: (_) => [
-                      if (!inline)
-                        const PopupMenuItem(
-                          value: 'refresh',
-                          child: Text('刷新服务器'),
-                        ),
-                      if (invite != null)
-                        const PopupMenuItem(
-                          value: 'id',
-                          child: Text('复制加入 ID'),
-                        ),
-                      if (data.owner) ...[
-                        const PopupMenuItem(
-                          value: 'settings',
-                          child: Text('服务器设置与身份'),
-                        ),
-                        const PopupMenuDivider(),
-                        const PopupMenuItem(
-                          value: 'delete',
-                          child: Text(
-                            '删除服务器',
-                            style: TextStyle(color: dreamCoral),
-                          ),
-                        ),
-                      ],
-                      if (inline && invite == null && !data.owner)
-                        const PopupMenuItem(
-                          value: 'refresh',
-                          child: Text('刷新服务器'),
-                        ),
-                    ],
-                  ),
-              ],
-            ),
-          ),
-          if (narrow && !short && invite != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(14, 0, 14, 10),
-              child: Align(
-                alignment: Alignment.centerLeft,
-                child: _joinId(invite),
               ),
             ),
-        ],
+            if (data?.inviteCode != null && widget.onServerAction != null)
+              IconButton(
+                tooltip: '邀请好友',
+                onPressed: () => _serverAction('link', data),
+                icon: const Icon(
+                  Icons.person_add_alt_1_rounded,
+                  size: 18,
+                  color: workspaceSubtle,
+                ),
+              ),
+          ],
+        ),
       ),
     );
   }
 
   Widget _channels(SpaceDetail data) {
-    Widget section(String kind) {
-      final text = kind == 'text';
-      final channels = data.channels.where((item) => item.isText == text);
+    Widget section(bool text) {
+      final channels = data.channels.where(
+        (item) =>
+            item.isText == text && item.name.toLowerCase().contains(_query),
+      );
       final label = text ? '文字频道' : '语音频道';
+      final folded = _query.isEmpty && (text ? _hideText : _hideVoice);
+      if (_query.isNotEmpty && channels.isEmpty) return const SizedBox.shrink();
       return Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 10, top: 12, bottom: 4),
+          SizedBox(
+            height: 35,
             child: Row(
               children: [
                 Expanded(
-                  child: Text(
-                    '$label  ·  ${channels.length}',
-                    style: const TextStyle(
-                      color: starlight,
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: .4,
+                  child: InkWell(
+                    onTap: () => setState(() {
+                      if (text) {
+                        _hideText = !_hideText;
+                      } else {
+                        _hideVoice = !_hideVoice;
+                      }
+                    }),
+                    child: Row(
+                      children: [
+                        Icon(
+                          folded
+                              ? Icons.chevron_right_rounded
+                              : Icons.expand_more_rounded,
+                          color: workspaceSubtle,
+                          size: 17,
+                        ),
+                        const SizedBox(width: 2),
+                        Flexible(
+                          child: Text(
+                            label,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: workspaceSubtle,
+                              fontSize: 12,
+                              fontWeight: FontWeight.w700,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 6),
+                        Text(
+                          '${channels.length}',
+                          style: const TextStyle(
+                            color: Color(0xff8f929c),
+                            fontSize: 11,
+                          ),
+                        ),
+                      ],
                     ),
                   ),
                 ),
                 if (data.manages)
                   IconButton(
                     tooltip: '新建$label',
-                    onPressed: _busy ? null : () => _edit(kind: kind),
+                    onPressed: _busy
+                        ? null
+                        : () => _edit(kind: text ? 'text' : 'voice'),
                     visualDensity: VisualDensity.compact,
                     icon: const Icon(
                       Icons.add_rounded,
-                      color: starlight,
-                      size: 20,
+                      size: 18,
+                      color: workspaceSubtle,
                     ),
                   ),
               ],
             ),
           ),
-          if (channels.isEmpty)
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: Text('还没有频道', style: _caption),
-            ),
-          for (final c in channels) _channelRow(data, c),
+          if (!folded) ...[
+            if (channels.isEmpty)
+              const Padding(
+                padding: EdgeInsets.fromLTRB(22, 6, 0, 6),
+                child: Text('还没有频道', style: _caption),
+              ),
+            for (final c in channels) _channelRow(data, c),
+          ],
         ],
       );
     }
 
-    return ColoredBox(
-      color: _sidebar,
-      child: ListView(
-        key: const PageStorageKey('space_channels'),
-        padding: const EdgeInsets.fromLTRB(10, 0, 10, 12),
-        children: [
-          section('text'),
-          const Padding(
-            padding: EdgeInsets.only(top: 12),
-            child: Divider(height: 1, color: nightLine),
+    return ListView(
+      key: PageStorageKey('space_channels_${client.id}'),
+      padding: const EdgeInsets.fromLTRB(8, 6, 8, 10),
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+      children: [
+        if (data.inviteCode != null)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(3, 2, 3, 6),
+            child: _joinId(data.inviteCode!),
           ),
-          section('voice'),
+        section(true),
+        const SizedBox(height: 10),
+        section(false),
+        if (_query.isNotEmpty &&
+            !data.channels.any((c) => c.name.toLowerCase().contains(_query)))
+          const Padding(
+            padding: EdgeInsets.all(14),
+            child: Text('没有匹配的频道', style: _caption),
+          ),
+      ],
+    );
+  }
+
+  void _toggleSearch(bool narrow) {
+    setState(() {
+      _search = !_search;
+      _query = '';
+      if (_search) {
+        _hideText = _hideVoice = false;
+      }
+    });
+    if (_search) {
+      if (narrow) _frame.currentState?.openDrawer();
+      _searchField.requestFocus();
+    }
+  }
+
+  Widget _channelPane(
+    SpaceDetail? data, {
+    required bool narrow,
+    required bool compact,
+  }) {
+    return Material(
+      color: channelBase,
+      child: Column(
+        children: [
+          _serverName(data),
+          const Divider(height: 1, color: workspaceLine),
+          if (_search)
+            Padding(
+              padding: const EdgeInsets.all(9),
+              child: SizedBox(
+                height: 36,
+                child: TextField(
+                  focusNode: _searchField,
+                  key: const Key('channel_filter'),
+                  onChanged: (v) =>
+                      setState(() => _query = v.trim().toLowerCase()),
+                  style: const TextStyle(fontSize: 13),
+                  decoration: InputDecoration(
+                    hintText: '查找频道',
+                    isDense: true,
+                    contentPadding: const EdgeInsets.fromLTRB(12, 9, 4, 8),
+                    fillColor: railBase,
+                    suffixIcon: IconButton(
+                      tooltip: '关闭查找',
+                      icon: const Icon(Icons.close_rounded, size: 16),
+                      onPressed: () => _toggleSearch(narrow),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          Expanded(
+            child: data == null ? const SizedBox.shrink() : _channels(data),
+          ),
+          if (widget.dock != null && !compact)
+            widget.dock!(false)
+          else if (widget.personal != null)
+            widget.personal!
+          else if (!narrow && widget.rail == null && widget.call != null)
+            _callControls(widget.call!),
         ],
       ),
     );
   }
 
   Widget _channelRow(SpaceDetail data, VoiceChannel c) {
+    final current = widget.current == c.id;
     final selected = _selected == c.id;
-    final here = widget.current == c.id;
-    final raised = selected
-        ? dreamMint
-        : here
-        ? dreamLilac
-        : moonlight;
+    final usable = c.allowed && c.unlocked;
+    final room = current ? widget.call : null;
+    final peers = room?.members ?? const <RoomMemberView>[];
     final present = data.members.where((m) => m.channel == c.id && !m.blocked);
+    final count = current && peers.isNotEmpty ? peers.length : c.people;
+    final icon = c.isText
+        ? Icons.tag_rounded
+        : current
+        ? Icons.graphic_eq_rounded
+        : Icons.volume_up_rounded;
+    final color = selected
+        ? moonlight
+        : current
+        ? voiceGreen
+        : usable
+        ? const Color(0xffbec0cb)
+        : const Color(0xff999ca8);
+    final canEdit = data.owner || (data.manages && usable && c.canWrite);
     return Padding(
-      padding: const EdgeInsets.only(bottom: 4),
-      child: Material(
-        color: selected ? _accent : Colors.transparent,
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          key: ValueKey('space_channel_${c.id}'),
-          onTap: _busy ? null : () => _select(c),
-          borderRadius: BorderRadius.circular(10),
-          child: Padding(
-            padding: const EdgeInsets.fromLTRB(10, 10, 8, 10),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              children: [
-                Row(
-                  children: [
-                    Icon(
-                      c.isText
-                          ? Icons.tag_rounded
-                          : here
-                          ? Icons.graphic_eq_rounded
-                          : Icons.volume_up_rounded,
-                      size: 18,
-                      color: selected || here ? raised : starlight,
-                    ),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        c.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontSize: 14,
-                          fontWeight: selected
-                              ? FontWeight.w700
-                              : FontWeight.w500,
-                          color: c.allowed ? raised : starlight,
-                        ),
-                      ),
-                    ),
-                    if (!c.allowed || c.locked || c.access != 'member')
-                      Padding(
-                        padding: const EdgeInsets.only(left: 4),
-                        child: Tooltip(
-                          message: !c.allowed
-                              ? '身份受限'
-                              : !c.unlocked
-                              ? '需要频道密码'
-                              : c.locked
-                              ? '已解锁'
-                              : '限制身份',
-                          child: Icon(
-                            !c.allowed || !c.unlocked
-                                ? Icons.lock_outline_rounded
-                                : c.locked
-                                ? Icons.lock_open_rounded
-                                : Icons.shield_outlined,
-                            size: 15,
-                            color: starlight,
-                          ),
-                        ),
-                      ),
-                    if (!c.isText)
-                      Padding(
-                        padding: const EdgeInsets.only(left: 7),
+      padding: const EdgeInsets.only(bottom: 2),
+      child: Column(
+        children: [
+          Material(
+            color: selected ? const Color(0xff393b47) : Colors.transparent,
+            borderRadius: BorderRadius.circular(7),
+            child: InkWell(
+              key: ValueKey('space_channel_${c.id}'),
+              borderRadius: BorderRadius.circular(7),
+              hoverColor: const Color(0xff2e303a),
+              onTap: _busy ? null : () => _select(c),
+              onDoubleTap: (_busy || c.isText || widget.onJoin == null)
+                  ? null
+                  : () {
+                      _closeLeft();
+                      setState(() => _selected = c.id);
+                      widget.onChat?.call(c.id);
+                      if (!current) unawaited(_join(c));
+                    },
+              onSecondaryTap: canEdit && !_busy
+                  ? () => _edit(channel: c)
+                  : null,
+              onLongPress: canEdit && !_busy ? () => _edit(channel: c) : null,
+              child: SizedBox(
+                height: 38,
+                child: Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 9),
+                  child: Row(
+                    children: [
+                      Icon(icon, size: 20, color: current ? voiceGreen : color),
+                      const SizedBox(width: 8),
+                      Expanded(
                         child: Text(
-                          '${c.people}',
+                          c.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
                           style: TextStyle(
-                            fontSize: 12,
-                            color: c.people > 0 ? dreamMint : starlight,
+                            fontWeight: selected
+                                ? FontWeight.w700
+                                : FontWeight.w500,
+                            color: color,
+                            fontSize: 14,
                           ),
                         ),
                       ),
-                  ],
-                ),
-                if (!c.isText && c.allowed && c.unlocked && present.isNotEmpty)
-                  Padding(
-                    padding: const EdgeInsets.only(left: 26, top: 5),
-                    child: Text(
-                      present.map((m) => m.name).join('、'),
-                      style: _caption,
-                      maxLines: 2,
-                      overflow: TextOverflow.ellipsis,
-                    ),
+                      if (!usable || c.locked || c.access != 'member')
+                        Padding(
+                          padding: const EdgeInsets.only(left: 5),
+                          child: Tooltip(
+                            message: !c.allowed
+                                ? '身份受限'
+                                : !c.unlocked
+                                ? '需要频道密码'
+                                : c.locked
+                                ? '已解锁'
+                                : '限制身份',
+                            child: Icon(
+                              !usable
+                                  ? Icons.lock_outline_rounded
+                                  : c.locked
+                                  ? Icons.lock_open_rounded
+                                  : Icons.shield_outlined,
+                              color: workspaceSubtle,
+                              size: 14,
+                            ),
+                          ),
+                        ),
+                      if (!c.isText && count > 0)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: Text(
+                            '$count',
+                            style: const TextStyle(
+                              color: voiceGreen,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                    ],
                   ),
-              ],
+                ),
+              ),
             ),
           ),
+          if (!c.isText && usable) ...[
+            if (peers.isNotEmpty)
+              for (final member in peers) _voiceRow(room!, member)
+            else
+              for (final m in present)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(28, 5, 8, 5),
+                  child: Row(
+                    children: [
+                      DreamAvatar(m.name, size: 21),
+                      const SizedBox(width: 8),
+                      Expanded(
+                        child: Text(
+                          m.name,
+                          style: const TextStyle(
+                            color: workspaceSubtle,
+                            fontSize: 13,
+                          ),
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ),
+                      if (m.voiceMuted)
+                        const Icon(
+                          Icons.mic_off_rounded,
+                          size: 14,
+                          color: dreamCoral,
+                        ),
+                    ],
+                  ),
+                ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _voiceRow(
+    VoiceRoomController room,
+    RoomMemberView m, {
+    bool small = false,
+  }) {
+    final speaking = m.isSpeaking;
+    return InkWell(
+      key: ValueKey('voice_peer_${m.participantId}'),
+      borderRadius: BorderRadius.circular(7),
+      onTap: () => showVoiceVolume(context, room, m),
+      onSecondaryTap: () => showVoiceVolume(context, room, m),
+      child: Padding(
+        padding: EdgeInsets.fromLTRB(small ? 4 : 22, 5, 6, 5),
+        child: Row(
+          children: [
+            Tooltip(
+              message: speaking
+                  ? '正在说话'
+                  : m.isMuted
+                  ? '已闭麦'
+                  : m.isLocal
+                  ? '我的麦克风'
+                  : '调整收听音量',
+              child: DreamAvatar(m.nickname, size: 23, speaking: speaking),
+            ),
+            const SizedBox(width: 7),
+            Expanded(
+              child: Text(
+                m.nickname,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  color: speaking ? voiceGreen : const Color(0xffd4d5de),
+                  fontSize: 13,
+                  fontWeight: speaking ? FontWeight.w700 : FontWeight.w500,
+                ),
+              ),
+            ),
+            if (m.isDeafened || m.isMuted || m.isHostMuted)
+              Padding(
+                padding: const EdgeInsets.only(right: 4),
+                child: Icon(
+                  m.isDeafened
+                      ? Icons.headset_off_rounded
+                      : Icons.mic_off_rounded,
+                  size: 14,
+                  color: m.isHostMuted ? dreamCoral : workspaceSubtle,
+                ),
+              ),
+            VoicePing(rttMs: m.rttMs),
+          ],
         ),
       ),
     );
@@ -876,6 +910,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     required bool narrow,
     required bool rosterDrawer,
     required bool short,
+    required bool tiny,
   }) {
     final c = _channel(data, _selected);
     final canOpen = c != null && c.allowed && c.unlocked;
@@ -893,122 +928,143 @@ class _SpacePanelState extends State<SpacePanelView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Material(
-          color: nightBase,
-          child: Padding(
-            padding: EdgeInsets.symmetric(
-              horizontal: narrow ? 2 : 12,
-              vertical: short ? 0 : 3,
-            ),
-            child: Row(
-              children: [
-                if (narrow)
-                  IconButton(
-                    tooltip: '频道列表',
-                    onPressed: () => _frame.currentState?.openDrawer(),
-                    icon: const Icon(Icons.menu_rounded),
-                  ),
-                if (c != null && !narrow) ...[
-                  Icon(
-                    c.isText ? Icons.tag_rounded : Icons.volume_up_rounded,
-                    size: 21,
-                    color: dreamMint,
-                  ),
-                  const SizedBox(width: 8),
-                ],
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        title,
-                        style: const TextStyle(
-                          fontSize: 16,
-                          fontWeight: FontWeight.w700,
-                        ),
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      if (!short && canOpen && (!c.isText || !c.canWrite))
+        if (!tiny)
+          Material(
+            color: conversationBase,
+            child: Padding(
+              padding: EdgeInsets.symmetric(
+                horizontal: narrow ? 2 : 12,
+                vertical: short ? 0 : 3,
+              ),
+              child: Row(
+                children: [
+                  if (narrow && short)
+                    IconButton(
+                      tooltip: '频道列表',
+                      onPressed: () => _frame.currentState?.openDrawer(),
+                      icon: const Icon(Icons.menu_rounded),
+                    ),
+                  if (c != null && (!narrow || !short)) ...[
+                    Icon(
+                      c.isText ? Icons.tag_rounded : Icons.volume_up_rounded,
+                      size: 21,
+                      color: workspaceSubtle,
+                    ),
+                    const SizedBox(width: 8),
+                  ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
                         Text(
-                          !c.canWrite
-                              ? '${c.isText ? '只读' : '仅收听'} · 当前身份不能发言'
-                              : '${c.people} 人在语音',
-                          style: _caption,
+                          title,
+                          style: const TextStyle(
+                            fontSize: 16,
+                            fontWeight: FontWeight.w700,
+                          ),
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                    ],
+                        if (!short && canOpen && (!c.isText || !c.canWrite))
+                          Text(
+                            !c.canWrite
+                                ? '${c.isText ? '只读' : '仅收听'} · 当前身份不能发言'
+                                : '${c.people} 人在语音',
+                            style: _caption,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
+                      ],
+                    ),
                   ),
-                ),
-                if (join)
-                  narrow || short
-                      ? Tooltip(
-                          message: joinLabel,
-                          child: FilledButton.tonal(
+                  if (join)
+                    narrow || short
+                        ? Tooltip(
+                            message: joinLabel,
+                            child: FilledButton.tonal(
+                              key: const Key('space_voice_join'),
+                              style: FilledButton.styleFrom(
+                                minimumSize: const Size(54, 36),
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 9,
+                                ),
+                                foregroundColor: dreamMint,
+                                backgroundColor: _accent,
+                              ),
+                              onPressed: here || _busy ? null : () => _join(c),
+                              child: Text(
+                                here
+                                    ? '通话中'
+                                    : widget.current == null
+                                    ? '加入'
+                                    : '切换',
+                              ),
+                            ),
+                          )
+                        : FilledButton.tonalIcon(
                             key: const Key('space_voice_join'),
                             style: FilledButton.styleFrom(
-                              minimumSize: const Size(54, 36),
                               padding: const EdgeInsets.symmetric(
-                                horizontal: 9,
+                                horizontal: 14,
                               ),
-                              foregroundColor: dreamMint,
-                              backgroundColor: _accent,
+                              minimumSize: const Size(64, 36),
                             ),
                             onPressed: here || _busy ? null : () => _join(c),
+                            icon: const Icon(
+                              Icons.headphones_rounded,
+                              size: 17,
+                            ),
+                            label: Text(joinLabel),
+                          ),
+                  if (canEdit)
+                    PopupMenuButton<String>(
+                      tooltip: '调整频道',
+                      icon: const Icon(Icons.tune_rounded, size: 21),
+                      enabled: !_busy,
+                      onSelected: (option) => option == 'edit'
+                          ? _edit(channel: c)
+                          : _removeChannel(c),
+                      itemBuilder: (_) => [
+                        const PopupMenuItem(
+                          value: 'edit',
+                          child: Text('名称、密码与权限'),
+                        ),
+                        if (!c.isDefault)
+                          const PopupMenuItem(
+                            value: 'delete',
                             child: Text(
-                              here
-                                  ? '通话中'
-                                  : widget.current == null
-                                  ? '加入'
-                                  : '切换',
+                              '删除频道',
+                              style: TextStyle(color: dreamCoral),
                             ),
                           ),
-                        )
-                      : FilledButton.tonalIcon(
-                          key: const Key('space_voice_join'),
-                          style: FilledButton.styleFrom(
-                            padding: const EdgeInsets.symmetric(horizontal: 14),
-                            minimumSize: const Size(64, 36),
-                          ),
-                          onPressed: here || _busy ? null : () => _join(c),
-                          icon: const Icon(Icons.headphones_rounded, size: 17),
-                          label: Text(joinLabel),
-                        ),
-                if (canEdit)
-                  PopupMenuButton<String>(
-                    tooltip: '调整频道',
-                    icon: const Icon(Icons.tune_rounded, size: 21),
-                    enabled: !_busy,
-                    onSelected: (option) => option == 'edit'
-                        ? _edit(channel: c)
-                        : _removeChannel(c),
-                    itemBuilder: (_) => [
-                      const PopupMenuItem(
-                        value: 'edit',
-                        child: Text('名称、密码与权限'),
-                      ),
-                      if (!c.isDefault)
-                        const PopupMenuItem(
-                          value: 'delete',
-                          child: Text(
-                            '删除频道',
-                            style: TextStyle(color: dreamCoral),
-                          ),
-                        ),
-                    ],
-                  ),
-                if (rosterDrawer)
+                      ],
+                    ),
+                  if (!narrow)
+                    IconButton(
+                      tooltip: '查找频道 · Ctrl+K',
+                      icon: const Icon(Icons.search_rounded, size: 21),
+                      onPressed: () => _toggleSearch(narrow),
+                    ),
                   IconButton(
                     tooltip: '成员与权限',
-                    onPressed: () => _frame.currentState?.openEndDrawer(),
-                    icon: const Icon(Icons.people_alt_outlined),
+                    onPressed: rosterDrawer
+                        ? () => _frame.currentState?.openEndDrawer()
+                        : () => setState(() => _hideRoster = !_hideRoster),
+                    icon: Icon(
+                      !rosterDrawer && !_hideRoster
+                          ? Icons.people_alt_rounded
+                          : Icons.people_alt_outlined,
+                      size: 21,
+                      color: !rosterDrawer && !_hideRoster
+                          ? moonlight
+                          : workspaceSubtle,
+                    ),
                   ),
-              ],
+                ],
+              ),
             ),
           ),
-        ),
-        const Divider(height: 1, color: nightLine),
+        if (!tiny) const Divider(height: 1, color: workspaceLine),
         Expanded(
           child: canOpen
               ? ChannelChat(
@@ -1016,6 +1072,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                   client: client,
                   channel: c.id,
                   self: data.self,
+                  channelName: c.name,
                   title: '',
                 )
               : _gate(c),
@@ -1062,109 +1119,206 @@ class _SpacePanelState extends State<SpacePanelView> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) {
+  Widget _layout(BuildContext context, BoxConstraints box) {
     final data = _data;
-    return LayoutBuilder(
-      builder: (context, size) {
-        final narrow = size.maxWidth < 710;
-        final rosterDrawer = size.maxWidth < 980;
-        final leftWidth = (size.maxWidth * .218).clamp(214.0, 292.0);
-        final rightWidth = (size.maxWidth * .225).clamp(235.0, 312.0);
-        final roster = data == null
-            ? null
-            : _SpacePeople(
-                data: data,
-                client: client,
-                busy: _busy,
-                onAction: _action,
-              );
-        return Scaffold(
-          key: _frame,
-          backgroundColor: nightBase,
-          drawer: narrow && data != null
-              ? Drawer(child: SafeArea(child: _channels(data)))
-              : null,
-          endDrawer: rosterDrawer && roster != null
-              ? Drawer(child: SafeArea(child: roster))
-              : null,
-          body: SafeArea(
-            child: LayoutBuilder(
-              builder: (context, bounds) {
-                final short = bounds.maxHeight < 394;
-                return Column(
+    final narrow = box.maxWidth < 740;
+    final hasRail = widget.rail != null;
+    final drawerRoster = box.maxWidth < 980;
+    final showRoster = !drawerRoster && !_hideRoster;
+    final compact = narrow || box.maxHeight < 374;
+    final short = box.maxHeight < 265;
+    final tiny = box.maxHeight < 190;
+    final left = (box.maxWidth * .207).clamp(219.0, 252.0);
+    final right = (box.maxWidth * .202).clamp(219.0, 255.0);
+    final roster = data == null
+        ? null
+        : _SpacePeople(
+            data: data,
+            client: client,
+            busy: _busy,
+            onAction: _action,
+            call: widget.call,
+          );
+    final sidebar = _channelPane(data, narrow: narrow, compact: compact);
+    final members = widget.call?.members ?? const <RoomMemberView>[];
+    final content = Column(
+      children: [
+        if (_problem != null && !tiny)
+          Material(
+            color: const Color(0xff482936),
+            child: Row(
+              children: [
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    _problem!,
+                    style: const TextStyle(color: dreamCoral, fontSize: 13),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                ),
+                TextButton(onPressed: _refresh, child: const Text('重试')),
+              ],
+            ),
+          ),
+        Expanded(
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (!narrow) ...[
+                if (hasRail) widget.rail!(false, null),
+                SizedBox(width: left, child: sidebar),
+                const VerticalDivider(width: 1, color: workspaceLine),
+              ],
+              Expanded(
+                child: Column(
                   children: [
-                    if (bounds.maxHeight >= 236 || data == null)
-                      _header(data, narrow: narrow, short: short),
-                    if (_problem != null)
-                      ColoredBox(
-                        color: const Color(0xff362031),
-                        child: Row(
-                          children: [
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                _problem!,
-                                style: const TextStyle(
-                                  color: dreamCoral,
-                                  fontSize: 13,
-                                ),
-                                overflow: TextOverflow.ellipsis,
-                                maxLines: 1,
+                    if (narrow && !short && data != null) _mobileHeader(data),
+                    if (narrow &&
+                        !short &&
+                        widget.dock == null &&
+                        widget.call != null)
+                      Row(
+                        children: [
+                          IconButton(
+                            tooltip: '返回通话',
+                            onPressed: () => Navigator.maybePop(context),
+                            icon: const Icon(Icons.arrow_back_rounded),
+                          ),
+                          const Spacer(),
+                          _callControls(widget.call!),
+                        ],
+                      ),
+                    if (narrow && !short && members.isNotEmpty)
+                      Material(
+                        color: channelBase,
+                        child: SizedBox(
+                          height: 39,
+                          child: ListView.separated(
+                            padding: const EdgeInsets.symmetric(horizontal: 8),
+                            scrollDirection: Axis.horizontal,
+                            itemCount: members.length,
+                            separatorBuilder: (_, _) => const VerticalDivider(
+                              width: 13,
+                              indent: 8,
+                              endIndent: 8,
+                              color: workspaceLine,
+                            ),
+                            itemBuilder: (context, i) => SizedBox(
+                              width: 161,
+                              child: _voiceRow(
+                                widget.call!,
+                                members[i],
+                                small: true,
                               ),
                             ),
-                            TextButton(
-                              onPressed: _refresh,
-                              child: const Text('重试'),
-                            ),
-                          ],
+                          ),
                         ),
                       ),
-                    const Divider(height: 1, color: nightLine),
                     Expanded(
                       child: data == null
                           ? Center(
                               child: _problem == null
                                   ? const CircularProgressIndicator()
-                                  : null,
+                                  : TextButton(
+                                      onPressed:
+                                          widget.onHome ??
+                                          () => Navigator.maybePop(context),
+                                      child: const Text('我的服务器'),
+                                    ),
                             )
-                          : Row(
-                              children: [
-                                if (!narrow) ...[
-                                  SizedBox(
-                                    width: leftWidth,
-                                    child: _channels(data),
-                                  ),
-                                  const VerticalDivider(
-                                    width: 1,
-                                    color: nightLine,
-                                  ),
-                                ],
-                                Expanded(
-                                  child: _conversation(
-                                    data,
-                                    narrow: narrow,
-                                    rosterDrawer: rosterDrawer,
-                                    short: short,
-                                  ),
-                                ),
-                                if (!rosterDrawer) ...[
-                                  const VerticalDivider(
-                                    width: 1,
-                                    color: nightLine,
-                                  ),
-                                  SizedBox(width: rightWidth, child: roster),
-                                ],
-                              ],
+                          : _conversation(
+                              data,
+                              narrow: narrow,
+                              rosterDrawer: drawerRoster,
+                              short: short,
+                              tiny: tiny,
                             ),
                     ),
                   ],
-                );
-              },
-            ),
+                ),
+              ),
+              if (showRoster && roster != null) ...[
+                const VerticalDivider(width: 1, color: workspaceLine),
+                SizedBox(width: right, child: roster),
+              ],
+            ],
           ),
-        );
+        ),
+        if (compact && widget.dock != null && box.maxHeight >= 126)
+          widget.dock!(true),
+      ],
+    );
+    return CallbackShortcuts(
+      bindings: {
+        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
+            _toggleSearch(narrow),
       },
+      child: Scaffold(
+        key: _frame,
+        backgroundColor: conversationBase,
+        resizeToAvoidBottomInset: false,
+        drawer: narrow
+            ? Drawer(
+                width: (box.maxWidth - 26).clamp(250.0, 331.0),
+                child: SafeArea(
+                  child: Row(
+                    children: [
+                      if (hasRail) widget.rail!(true, _closeLeft),
+                      Expanded(child: sidebar),
+                    ],
+                  ),
+                ),
+              )
+            : null,
+        endDrawer: drawerRoster && roster != null
+            ? Drawer(child: SafeArea(child: roster))
+            : null,
+        body: SafeArea(child: content),
+      ),
     );
   }
+
+  Widget _mobileHeader(SpaceDetail data) {
+    return Material(
+      color: channelBase,
+      child: SizedBox(
+        height: 42,
+        child: Row(
+          children: [
+            IconButton(
+              tooltip: '频道列表',
+              onPressed: () => _frame.currentState?.openDrawer(),
+              icon: const Icon(Icons.menu_rounded, size: 21),
+            ),
+            Expanded(
+              child: InkWell(
+                onTap: () => _frame.currentState?.openDrawer(),
+                child: Text(
+                  data.name.isEmpty ? client.name : data.name,
+                  overflow: TextOverflow.ellipsis,
+                  maxLines: 1,
+                  style: const TextStyle(
+                    fontSize: 15,
+                    fontWeight: FontWeight.w700,
+                  ),
+                ),
+              ),
+            ),
+            if (data.inviteCode != null)
+              Flexible(
+                flex: 2,
+                child: Padding(
+                  padding: const EdgeInsets.only(right: 10),
+                  child: _joinId(data.inviteCode!),
+                ),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => LayoutBuilder(builder: _layout);
 }

@@ -6,22 +6,18 @@ import '../../core/room_controller.dart';
 import '../../core/update_service.dart';
 import '../../platform/platform_bridge.dart';
 import '../dream_ui.dart';
-import '../../core/lobby_controller.dart';
-import 'space_panel.dart';
-import 'channel_chat.dart';
+import 'latency.dart';
 import '../settings/settings_page.dart';
 
 /// 托梦实时语音房间主界面（成员列表、说话高亮、单人音量、网络指标、房主管控、临时聊天与底部语控栏）。
 class RoomPage extends StatefulWidget {
   const RoomPage({
     super.key,
-    this.lobby,
     required this.controller,
     required this.updateService,
   });
 
   final VoiceRoomController controller;
-  final LobbyController? lobby;
   final TuoMengUpdateService updateService;
 
   @override
@@ -102,100 +98,6 @@ class _RoomPageState extends State<RoomPage> {
     controller.showAudioSettings(false);
   }
 
-  ({String delay, String rate, String loss}) _readings(
-    VoiceRoomController ctrl,
-  ) {
-    final metrics = ctrl.networkMetrics;
-    final connected = ctrl.connectionPhase == RoomConnectionPhase.connected;
-    String sample(double? value, String unit, int precision) {
-      if (!connected) return '—';
-      if (value == null || !value.isFinite || value < 0) return '采样中';
-      return '${value.toStringAsFixed(precision)}$unit';
-    }
-
-    return (
-      delay: sample(metrics.rttMs, ' ms', 0),
-      rate: !connected
-          ? '—'
-          : !ctrl.isMicActivelyPublishing
-          ? '未发送'
-          : sample(metrics.sendKbps, ' kbps', 1),
-      loss: sample(metrics.packetLossPercent, '%', 1),
-    );
-  }
-
-  Future<void> _showNetwork() async {
-    final ctrl = widget.controller;
-    final settings = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        scrollable: true,
-        title: const Text('实时通话状态'),
-        content: AnimatedBuilder(
-          animation: ctrl,
-          builder: (_, _) {
-            if (!ctrl.isInRoom) return const Text('通话已结束');
-            final stats = _readings(ctrl);
-            final quality = ctrl.settings.voiceQuality;
-            Widget line(String label, String value) => Padding(
-              padding: const EdgeInsets.only(bottom: 12),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: Text(
-                      label,
-                      style: const TextStyle(color: starlight),
-                    ),
-                  ),
-                  Text(
-                    value,
-                    style: const TextStyle(fontWeight: FontWeight.w600),
-                  ),
-                ],
-              ),
-            );
-            return SizedBox(
-              width: 320,
-              child: Column(
-                mainAxisSize: MainAxisSize.min,
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  line('网络往返延迟', stats.delay),
-                  line('实际发送码率', stats.rate),
-                  line('丢包率', stats.loss),
-                  const Divider(height: 24, color: nightLine),
-                  line('语音音质', quality.label),
-                  line('发送上限', '${quality.kbps} kbps'),
-                  if (ctrl.voiceQualityError case final error?)
-                    Text(error, style: const TextStyle(color: dreamCoral)),
-                  const Text(
-                    '延迟只计算网络往返时间。实际码率随说话和网络状况变化，静音时不发送语音。',
-                    style: TextStyle(
-                      fontSize: 13,
-                      color: starlight,
-                      height: 1.6,
-                    ),
-                  ),
-                ],
-              ),
-            );
-          },
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('关闭'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('调整音质'),
-          ),
-        ],
-      ),
-    );
-    if (settings == true && mounted && ctrl.isInRoom) await _openSettings();
-  }
-
   Widget _header(VoiceRoomController ctrl, double width, bool short) {
     final session = ctrl.session!;
     final stats = _readings(ctrl);
@@ -220,7 +122,7 @@ class _RoomPageState extends State<RoomPage> {
       message: '查看实时通话状态',
       child: InkWell(
         key: const Key('voice_network'),
-        onTap: _showNetwork,
+        onTap: () => showVoiceNetwork(context, ctrl, _openSettings),
         borderRadius: BorderRadius.circular(6),
         child: Padding(
           padding: const EdgeInsets.symmetric(vertical: 4),
@@ -398,20 +300,12 @@ class _RoomPageState extends State<RoomPage> {
                 final short = box.maxHeight < 365;
                 final wide = box.maxWidth >= 740;
                 final members = _MembersPane(controller: ctrl);
-                final lobby = widget.lobby;
-                final space = ctrl.isSpaceCall ? lobby?.activeSpace : null;
-                final chat = space != null && lobby != null
-                    ? ChannelChat(
-                        key: ValueKey((space.id, lobby.activeChannel)),
-                        client: space,
-                        channel: lobby.activeChannel,
-                      )
-                    : _ChatPane(
-                        controller: ctrl,
-                        inputController: _chatInputController,
-                        scrollController: _chatScrollController,
-                        onSend: _sendChat,
-                      );
+                final chat = _ChatPane(
+                  controller: ctrl,
+                  inputController: _chatInputController,
+                  scrollController: _chatScrollController,
+                  onSend: _sendChat,
+                );
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
@@ -420,16 +314,6 @@ class _RoomPageState extends State<RoomPage> {
                     else
                       const SizedBox.shrink(),
                     const Divider(height: 1, color: nightLine),
-                    if (space != null && lobby != null)
-                      Offstage(
-                        offstage: box.maxHeight < 340,
-                        child: SpaceStrip(
-                          key: ValueKey((space.id, lobby.activeChannel)),
-                          lobby: lobby,
-                          client: space,
-                          compact: short,
-                        ),
-                      ),
                     if (notice != null && !short)
                       Container(
                         color: ctrl.errorMessage != null
@@ -495,9 +379,8 @@ class _RoomPageState extends State<RoomPage> {
                                       ),
                                       Tab(
                                         height: short ? 34 : 46,
-                                        text: space == null
-                                            ? '临时聊天 (${ctrl.chatMessages.length})'
-                                            : '频道聊天',
+                                        text:
+                                            '临时聊天 (${ctrl.chatMessages.length})',
                                       ),
                                     ],
                                   ),
@@ -521,37 +404,7 @@ class _RoomPageState extends State<RoomPage> {
             ),
           ),
         );
-        final lobby = widget.lobby;
-        if (lobby == null || !ctrl.isSpaceCall) return page;
-        // Tie the notice to this room's lifetime. A disconnect removes it
-        // immediately and can never leave a dialog over the next room.
-        return ListenableBuilder(
-          listenable: lobby,
-          child: page,
-          builder: (context, child) => Stack(
-            fit: StackFit.expand,
-            children: [
-              child!,
-              if (lobby.firstVoiceMuted &&
-                  ctrl.connectionPhase == RoomConnectionPhase.connected) ...[
-                const ModalBarrier(dismissible: false, color: Color(0xb3070d1c)),
-                AlertDialog(
-                  key: const Key('first_voice_notice'),
-                  scrollable: true,
-                  icon: const Icon(Icons.mic_off_rounded, size: 38, color: dreamMint),
-                  title: const Text('首次进服，已为你闭麦'),
-                  content: Text('你已进入「${lobby.activeSpace?.name ?? '服务器'}」。现在可以听到大家说话，其他人听不到你。准备好后，点下方的麦克风按钮解除静音。'),
-                  actions: [
-                    FilledButton(
-                      onPressed: lobby.acknowledgeFirstVoice,
-                      child: const Text('知道了，保持闭麦'),
-                    ),
-                  ],
-                ),
-              ],
-            ],
-          ),
-        );
+        return page;
       },
     );
   }
@@ -606,11 +459,29 @@ class _MembersPane extends StatelessWidget {
                       showInputMode: controller.supportsPushToTalk,
                       grid: columns > 1,
                       canModerate: controller.isHost && !member.isLocal,
-                      volumeControl:
-                          member.isLocal &&
-                              controller.bridge.platformName != 'windows'
+                      onVolume:
+                          controller.bridge.platformName != 'windows' &&
+                              !member.isLocal
+                          ? () => showVoiceVolume(context, controller, member)
+                          : null,
+                      volumeControl: controller.bridge.platformName == 'windows'
+                          ? RoomVolume(controller: controller, member: member)
+                          : member.isLocal
                           ? null
-                          : _RoomVolume(controller: controller, member: member),
+                          : TextButton.icon(
+                              key: ValueKey(
+                                'open_volume_${member.participantId}',
+                              ),
+                              onPressed: () =>
+                                  showVoiceVolume(context, controller, member),
+                              icon: const Icon(
+                                Icons.volume_up_rounded,
+                                size: 17,
+                              ),
+                              label: Text(
+                                '收听音量  ${(member.volume * 100).round()}%',
+                              ),
+                            ),
                       onToggleHostMute: () => controller.setMemberHostMuted(
                         member.participantId,
                         !member.isHostMuted,
@@ -634,6 +505,7 @@ class _MemberCard extends StatelessWidget {
     required this.grid,
     required this.canModerate,
     required this.volumeControl,
+    required this.onVolume,
     required this.onToggleHostMute,
     required this.onKick,
   });
@@ -643,16 +515,21 @@ class _MemberCard extends StatelessWidget {
   final bool grid;
   final bool canModerate;
   final Widget? volumeControl;
+  final VoidCallback? onVolume;
   final VoidCallback onToggleHostMute;
   final VoidCallback onKick;
 
   @override
   Widget build(BuildContext context) {
     final speaking = member.isSpeaking;
-    final avatar = DreamAvatar(
-      member.nickname,
-      size: grid ? 62 : 44,
-      speaking: speaking,
+    final avatar = InkWell(
+      onTap: onVolume,
+      customBorder: const CircleBorder(),
+      child: DreamAvatar(
+        member.nickname,
+        size: grid ? 62 : 44,
+        speaking: speaking,
+      ),
     );
     final status = member.isHostMuted
         ? '已被房主禁麦'
@@ -686,6 +563,8 @@ class _MemberCard extends StatelessWidget {
                 ),
               ),
             ),
+            const SizedBox(width: 6),
+            VoicePing(rttMs: member.rttMs),
             if (member.isHost)
               const Padding(
                 padding: EdgeInsets.only(left: 6),
@@ -843,120 +722,99 @@ class _MemberCard extends StatelessWidget {
   }
 }
 
-class _RoomVolume extends StatelessWidget {
-  const _RoomVolume({required this.controller, required this.member});
-  final VoiceRoomController controller;
-  final RoomMemberView member;
+({String delay, String rate, String loss}) _readings(VoiceRoomController ctrl) {
+  final metrics = ctrl.networkMetrics;
+  final connected = ctrl.connectionPhase == RoomConnectionPhase.connected;
+  String sample(double? value, String unit, int precision) {
+    if (!connected) return '—';
+    if (value == null || !value.isFinite || value < 0) return '采样中';
+    return '${value.toStringAsFixed(precision)}$unit';
+  }
 
-  @override
-  Widget build(BuildContext context) {
-    final local = member.isLocal;
-    final percent = local
-        ? controller.settings.microphoneGainPercent
-        : (member.volume * 100).round();
-    final color = percent == 0
-        ? dreamCoral
-        : local
-        ? dreamMint
-        : dreamLilac;
-    final label = local ? '我的麦克风' : '收听音量';
-    final hint = local
-        ? '调整队友听到的声音，超过 100% 可能失真'
-        : '只调整你听到的${member.nickname}的声音，超过 100% 可能失真';
-    final error = local ? controller.microphoneGainError : null;
-    void change(double value) {
-      if (local) {
-        controller.setMicrophoneGainPercent(value.round());
-      } else {
-        controller.setMemberVolume(member.participantId, value.round() / 100);
-      }
-    }
+  return (
+    delay: sample(
+      metrics.rttMs != null && metrics.rttMs!.isFinite && metrics.rttMs! > 0
+          ? metrics.rttMs!.ceilToDouble()
+          : null,
+      ' ms',
+      0,
+    ),
+    rate: !connected
+        ? '—'
+        : !ctrl.isMicActivelyPublishing
+        ? '未发送'
+        : sample(metrics.sendKbps, ' kbps', 1),
+    loss: sample(metrics.packetLossPercent, '%', 1),
+  );
+}
 
-    return Container(
-      decoration: BoxDecoration(
-        color: const Color(0x66091427),
-        borderRadius: BorderRadius.circular(12),
-      ),
-      padding: const EdgeInsets.symmetric(horizontal: 3),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Padding(
-            padding: const EdgeInsets.only(left: 9, right: 2, top: 3),
+Future<void> showVoiceNetwork(
+  BuildContext context,
+  VoiceRoomController ctrl,
+  Future<void> Function() openSettings,
+) async {
+  final settings = await showDialog<bool>(
+    context: context,
+    builder: (context) => AlertDialog(
+      scrollable: true,
+      title: const Text('实时通话状态'),
+      content: AnimatedBuilder(
+        animation: ctrl,
+        builder: (_, _) {
+          if (!ctrl.isInRoom) return const Text('通话已结束');
+          final stats = _readings(ctrl);
+          final quality = ctrl.settings.voiceQuality;
+          Widget line(String label, String value) => Padding(
+            padding: const EdgeInsets.only(bottom: 12),
             child: Row(
               children: [
-                Icon(
-                  local
-                      ? Icons.mic_none_rounded
-                      : percent == 0
-                      ? Icons.volume_off_rounded
-                      : Icons.volume_up_rounded,
-                  size: 17,
-                  color: color,
-                ),
-                const SizedBox(width: 6),
                 Expanded(
-                  child: Tooltip(
-                    message: hint,
-                    child: Text(
-                      label,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(fontSize: 12, color: moonlight),
-                    ),
-                  ),
+                  child: Text(label, style: const TextStyle(color: starlight)),
                 ),
-                Tooltip(
-                  message: '还原到 100%',
-                  child: TextButton(
-                    key: ValueKey('volume_reset_${member.participantId}'),
-                    style: TextButton.styleFrom(
-                      minimumSize: const Size(48, 32),
-                      tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      padding: const EdgeInsets.symmetric(horizontal: 6),
-                      foregroundColor: color,
-                    ),
-                    onPressed: () => change(100),
-                    child: Text('$percent%'),
-                  ),
+                Text(
+                  value,
+                  style: const TextStyle(fontWeight: FontWeight.w600),
                 ),
               ],
             ),
-          ),
-          SizedBox(
-            height: 36,
-            child: SliderTheme(
-              data: SliderTheme.of(context).copyWith(
-                trackHeight: 4,
-                activeTrackColor: color,
-                inactiveTrackColor: const Color(0xFF374766),
-                thumbColor: moonlight,
-                thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 6),
-                overlayShape: const RoundSliderOverlayShape(overlayRadius: 16),
-              ),
-              child: Semantics(
-                label: local ? label : '${member.nickname}的$label',
-                child: Slider(
-                  key: ValueKey('room_volume_${member.participantId}'),
-                  value: percent.toDouble(),
-                  max: local ? 200 : RoomMemberView.maxListeningVolume * 100,
-                  semanticFormatterCallback: (v) => '${v.round()}%',
-                  onChanged: change,
+          );
+          return SizedBox(
+            width: 320,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                line('网络往返延迟', stats.delay),
+                line('实际发送码率', stats.rate),
+                line('丢包率', stats.loss),
+                const Divider(height: 24, color: nightLine),
+                line('语音音质', quality.label),
+                line('发送上限', '${quality.kbps} kbps'),
+                if (ctrl.voiceQualityError case final error?)
+                  Text(error, style: const TextStyle(color: dreamCoral)),
+                const Text(
+                  '延迟只计算网络往返时间，不含收音和播放。实际发送量会随声音、网络和防丢包的额外数据变化。',
+                  style: TextStyle(fontSize: 13, color: starlight, height: 1.6),
                 ),
-              ),
+              ],
             ),
-          ),
-          if (error != null)
-            Padding(
-              padding: const EdgeInsets.fromLTRB(10, 0, 10, 9),
-              child: Text(
-                error,
-                style: const TextStyle(fontSize: 12, color: dreamCoral),
-              ),
-            ),
-        ],
+          );
+        },
       ),
-    );
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('关闭'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(context, true),
+          child: const Text('调整音质'),
+        ),
+      ],
+    ),
+  );
+  if (settings == true && context.mounted && ctrl.isInRoom) {
+    await openSettings();
   }
 }
 

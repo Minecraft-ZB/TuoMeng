@@ -11,6 +11,9 @@ import '../../core/space_client.dart';
 import '../dream_ui.dart';
 import 'attachment_view.dart';
 
+const _composerColor = Color(0xff33343e);
+const _highlight = Color(0xffb6b9ff);
+
 class ChannelChat extends StatefulWidget {
   const ChannelChat({
     super.key,
@@ -18,10 +21,11 @@ class ChannelChat extends StatefulWidget {
     required this.channel,
     this.title = '频道聊天',
     this.self,
+    this.channelName,
   });
   final SpaceClient client;
   final String channel, title;
-  final String? self;
+  final String? self, channelName;
   @override
   State<ChannelChat> createState() => _ChannelChatState();
 }
@@ -182,73 +186,393 @@ class _ChannelChatState extends State<ChannelChat> {
     }
   }
 
-  String _when(DateTime t) {
-    final now = DateTime.now();
+  String _clock(DateTime t) {
     String pad(int n) => n.toString().padLeft(2, '0');
-    final day = DateUtils.isSameDay(now, t)
-        ? ''
-        : t.year == now.year
-        ? '${t.month}/${t.day} '
-        : '${t.year}/${t.month}/${t.day} ';
-    return '$day${pad(t.hour)}:${pad(t.minute)}';
+    return '${pad(t.hour)}:${pad(t.minute)}';
   }
 
-  Widget _item(SpaceMessage m) {
-    final mine = m.author == widget.self;
-    return Padding(
+  String _day(DateTime t) {
+    final now = DateTime.now();
+    if (DateUtils.isSameDay(now, t)) return '今天';
+    if (DateUtils.isSameDay(DateTime(now.year, now.month, now.day - 1), t)) {
+      return '昨天';
+    }
+    return '${t.year == now.year ? '' : '${t.year}年'}${t.month}月${t.day}日';
+  }
+
+  Widget _message(List<SpaceMessage> messages, int index, bool compact) {
+    final m = messages[index];
+    final prev = index == 0 ? null : messages[index - 1];
+    final sameDay = prev != null && DateUtils.isSameDay(prev.at, m.at);
+    // Keep consecutive posts separate selectable rows (including files). A
+    // display name alone does not identify an author, even within one minute.
+    final grouped =
+        sameDay &&
+        prev.author == m.author &&
+        prev.name == m.name &&
+        !m.at.isBefore(prev.at) &&
+        m.at.difference(prev.at) < const Duration(minutes: 5);
+    final showDay = !sameDay && (prev != null || !_more);
+    final avatarSize = compact ? 31.0 : 36.0;
+    final time = _clock(m.at);
+    return Column(
       key: ValueKey(m.id),
-      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-      child: Row(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          DreamAvatar(m.name, size: 29),
-          const SizedBox(width: 9),
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        if (showDay)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 14, 16, 3),
+            child: Row(
               children: [
-                Row(
-                  children: [
-                    Expanded(
-                      child: Text(
-                        m.name,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          fontWeight: FontWeight.w700,
-                          fontSize: 13,
-                          color: mine ? dreamMint : dreamLilac,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 4),
-                    Text(
-                      _when(m.at),
-                      style: const TextStyle(fontSize: 11, color: starlight),
-                    ),
-                  ],
-                ),
-                const SizedBox(height: 4),
-                if (m.text.isNotEmpty)
-                  SelectableText(
-                    m.text,
+                const Expanded(child: Divider(height: 1, color: workspaceLine)),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 12),
+                  child: Text(
+                    _day(m.at),
                     style: const TextStyle(
-                      fontSize: 14,
-                      height: 1.45,
-                      color: moonlight,
+                      fontSize: 11,
+                      color: workspaceSubtle,
+                      fontWeight: FontWeight.w500,
                     ),
                   ),
-                if (m.file case final file?)
-                  SharedFileTile(
-                    key: ValueKey(file.id),
-                    client: widget.client,
-                    channel: widget.channel,
-                    file: file,
-                  ),
+                ),
+                const Expanded(child: Divider(height: 1, color: workspaceLine)),
               ],
             ),
           ),
+        Padding(
+          padding: EdgeInsets.fromLTRB(
+            compact ? 11 : 18,
+            grouped ? 2 : 12,
+            compact ? 10 : 16,
+            1,
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              if (grouped)
+                SizedBox(
+                  width: avatarSize,
+                  height: 20,
+                  child: Tooltip(
+                    message: '${m.name} · $time',
+                    child: const ColoredBox(color: Colors.transparent),
+                  ),
+                )
+              else
+                DreamAvatar(m.name, size: avatarSize),
+              SizedBox(width: compact ? 9 : 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    if (!grouped) ...[
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Text(
+                              m.name,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                fontSize: 14,
+                                fontWeight: FontWeight.w700,
+                                height: 1.25,
+                                color: m.author == widget.self
+                                    ? _highlight
+                                    : moonlight,
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Text(
+                            time,
+                            style: const TextStyle(
+                              fontSize: 11,
+                              color: workspaceSubtle,
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 3),
+                    ],
+                    if (m.text.isNotEmpty)
+                      SelectableText(
+                        m.text,
+                        style: TextStyle(
+                          fontSize: compact ? 14 : 15,
+                          height: 1.4,
+                          color: const Color(0xffe2e3e9),
+                        ),
+                      ),
+                    if (m.file case final file?)
+                      SharedFileTile(
+                        key: ValueKey(file.id),
+                        client: widget.client,
+                        channel: widget.channel,
+                        file: file,
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ],
+    );
+  }
+
+  Widget _welcome({required bool compact, required bool empty}) {
+    final name = widget.channelName;
+    return Padding(
+      key: const Key('channel_welcome'),
+      padding: EdgeInsets.fromLTRB(compact ? 12 : 18, 24, 14, empty ? 15 : 4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          if (name != null) ...[
+            CircleAvatar(
+              radius: compact ? 22 : 28,
+              backgroundColor: const Color(0xff3b3c47),
+              child: Icon(
+                Icons.tag_rounded,
+                size: compact ? 28 : 35,
+                color: moonlight,
+              ),
+            ),
+            const SizedBox(height: 11),
+            Text(
+              '欢迎来到 #$name',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+              style: TextStyle(
+                fontSize: compact ? 20 : 24,
+                height: 1.28,
+                color: moonlight,
+                fontWeight: FontWeight.w800,
+              ),
+            ),
+            const SizedBox(height: 6),
+          ],
+          Text(
+            empty ? '还没有消息，来打个招呼吧' : '这是频道的起点，消息和附件会长期保留。',
+            style: const TextStyle(color: workspaceSubtle, fontSize: 13),
+          ),
         ],
+      ),
+    );
+  }
+
+  Widget _history(List<SpaceMessage> messages, bool compact) {
+    if (messages.isEmpty) {
+      if (!_done) {
+        return const Center(
+          child: SizedBox.square(
+            dimension: 22,
+            child: CircularProgressIndicator(strokeWidth: 2, color: _highlight),
+          ),
+        );
+      }
+      if (_denied) {
+        return const Center(
+          child: Text(
+            '已停止同步',
+            style: TextStyle(color: workspaceSubtle, fontSize: 13),
+          ),
+        );
+      }
+      if (_refreshError != null) return const SizedBox.shrink();
+      return Align(
+        alignment: Alignment.bottomLeft,
+        child: SingleChildScrollView(
+          child: _welcome(compact: compact, empty: true),
+        ),
+      );
+    }
+    final positions = <int, int>{
+      for (var i = 0; i < messages.length; i++)
+        messages[i].id: messages.length - 1 - i,
+    };
+    return ListView.builder(
+      key: const Key('channel_history'),
+      reverse: true,
+      controller: _scroll,
+      findChildIndexCallback: (key) =>
+          key is ValueKey<int> ? positions[key.value] : null,
+      padding: const EdgeInsets.only(bottom: 10),
+      itemCount:
+          messages.length + (_more || widget.channelName != null ? 1 : 0),
+      itemBuilder: (_, i) {
+        if (i < messages.length) {
+          return _message(messages, messages.length - i - 1, compact);
+        }
+        if (!_more) {
+          return _welcome(compact: compact, empty: false);
+        }
+        return TextButton(
+          onPressed: _older ? null : () => _refresh(older: true),
+          child: Text(
+            _older ? '加载中…' : '加载更早的消息',
+            style: const TextStyle(color: _highlight),
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _composer(BoxConstraints box) {
+    final tiny = box.maxHeight < 135;
+    final compact = box.maxWidth < 430;
+    final hint = widget.channelName;
+    final maySend = !_sending && _done;
+    final buttonSize = tiny
+        ? 34.0
+        : compact
+        ? 38.0
+        : 40.0;
+    final iconBounds = BoxConstraints.tightFor(
+      width: buttonSize,
+      height: buttonSize,
+    );
+    return Padding(
+      padding: EdgeInsets.symmetric(
+        horizontal: compact ? 8 : 14,
+        vertical: tiny ? 0 : 4,
+      ),
+      child: Material(
+        color: _composerColor,
+        borderRadius: BorderRadius.circular(10),
+        child: Padding(
+          padding: EdgeInsets.symmetric(
+            horizontal: compact ? 1 : 4,
+            vertical: tiny ? 0 : 3,
+          ),
+          child: Row(
+            crossAxisAlignment: CrossAxisAlignment.end,
+            children: [
+              SizedBox.square(
+                dimension: buttonSize,
+                child: PopupMenuButton<bool>(
+                  key: const Key('chat_attach_button'),
+                  tooltip: '添加附件',
+                  enabled: maySend,
+                  padding: EdgeInsets.zero,
+                  icon: const Icon(
+                    Icons.add_circle_rounded,
+                    color: Color(0xffc8cad4),
+                    size: 22,
+                  ),
+                  color: channelBase,
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  onSelected: (image) => _send(file: true, image: image),
+                  itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value: true,
+                      child: Row(
+                        children: [
+                          Icon(Icons.image_outlined, size: 19),
+                          SizedBox(width: 10),
+                          Text('发送图片'),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: false,
+                      child: Row(
+                        children: [
+                          Icon(Icons.attach_file_rounded, size: 19),
+                          SizedBox(width: 10),
+                          Text('发送文件 · 最大 10 MB'),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: TextField(
+                  key: const Key('chat_input_field'),
+                  controller: _text,
+                  focusNode: _focus,
+                  inputFormatters: [LengthLimitingTextInputFormatter(2000)],
+                  minLines: 1,
+                  maxLines: tiny
+                      ? 1
+                      : box.maxHeight < 240
+                      ? 2
+                      : 4,
+                  textInputAction: TextInputAction.send,
+                  onSubmitted: (_) => _send(),
+                  style: const TextStyle(
+                    color: moonlight,
+                    fontSize: 14,
+                    height: 1.4,
+                  ),
+                  cursorColor: _highlight,
+                  decoration: InputDecoration(
+                    hintText: hint == null || box.maxWidth < 258
+                        ? '给频道发消息'
+                        : '发消息给 # $hint',
+                    hintStyle: const TextStyle(
+                      fontSize: 14,
+                      color: workspaceSubtle,
+                    ),
+                    hintMaxLines: 1,
+                    filled: false,
+                    isDense: true,
+                    contentPadding: EdgeInsets.symmetric(
+                      horizontal: 4,
+                      vertical: tiny ? 6 : 9,
+                    ),
+                    enabledBorder: InputBorder.none,
+                    focusedBorder: InputBorder.none,
+                  ),
+                ),
+              ),
+              if (box.maxWidth >= 300)
+                IconButton(
+                  tooltip: '发送图片',
+                  onPressed: maySend
+                      ? () => _send(file: true, image: true)
+                      : null,
+                  padding: EdgeInsets.zero,
+                  constraints: iconBounds,
+                  icon: const Icon(
+                    Icons.image_outlined,
+                    color: Color(0xffc8cad4),
+                    size: 21,
+                  ),
+                ),
+              if (!compact)
+                IconButton(
+                  tooltip: '发送文件，最大 10 MB',
+                  onPressed: maySend ? () => _send(file: true) : null,
+                  padding: EdgeInsets.zero,
+                  constraints: iconBounds,
+                  icon: const Icon(
+                    Icons.attach_file_rounded,
+                    color: Color(0xffc8cad4),
+                    size: 20,
+                  ),
+                ),
+              IconButton(
+                key: const Key('chat_send_button'),
+                tooltip: '发送',
+                padding: EdgeInsets.zero,
+                constraints: iconBounds,
+                onPressed: maySend ? () => _send() : null,
+                icon: const Icon(
+                  Icons.send_rounded,
+                  color: _highlight,
+                  size: 20,
+                ),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }
@@ -257,202 +581,102 @@ class _ChannelChatState extends State<ChannelChat> {
   Widget build(BuildContext context) {
     final messages = _messages.values.toList(growable: false);
     final reason = _sendError ?? _refreshError;
-    return LayoutBuilder(
-      builder: (context, box) {
-        final small = box.maxHeight < 265;
-        final tiny = box.maxHeight < 185;
-        return Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (!small && widget.title.isNotEmpty)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(15, 14, 12, 3),
-                child: Text(
-                  widget.title,
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 1,
-                  style: const TextStyle(
-                    fontWeight: FontWeight.w700,
-                    fontSize: 16,
-                  ),
-                ),
-              ),
-            if (!tiny || box.maxHeight >= 90)
-              Padding(
-                padding: EdgeInsets.fromLTRB(14, small ? 3 : 0, 10, 6),
-                child: const Text(
-                  '长期保存 · 有频道权限的新老成员均可查看历史',
-                  style: TextStyle(color: starlight, fontSize: 11),
-                ),
-              ),
-            if (_sending) const LinearProgressIndicator(minHeight: 2),
-            Expanded(
-              child: messages.isEmpty
-                  ? Center(
-                      child: !_done
-                          ? const CircularProgressIndicator()
-                          : Text(
-                              _denied ? '已停止同步' : '还没有消息，来打个招呼吧',
-                              style: const TextStyle(
-                                color: starlight,
-                                fontSize: 13,
-                              ),
-                            ),
-                    )
-                  : ListView.builder(
-                      controller: _scroll,
-                      reverse: true,
-                      key: const Key('channel_history'),
-                      findChildIndexCallback: (key) {
-                        if (key is! ValueKey<int>) return null;
-                        final index = messages.indexWhere(
-                          (m) => m.id == key.value,
-                        );
-                        return index < 0 ? null : messages.length - index - 1;
-                      },
-                      padding: const EdgeInsets.symmetric(vertical: 5),
-                      itemCount: messages.length + (_more ? 1 : 0),
-                      itemBuilder: (context, i) => i == messages.length
-                          ? TextButton(
-                              onPressed: _older
-                                  ? null
-                                  : () => _refresh(older: true),
-                              child: Text(_older ? '加载中…' : '加载更早的消息'),
-                            )
-                          : _item(messages[messages.length - i - 1]),
-                    ),
-            ),
-            if (reason != null && (!tiny || _denied))
-              Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 12,
-                  vertical: 3,
-                ),
-                child: Text(
-                  reason,
-                  maxLines: 2,
-                  overflow: TextOverflow.ellipsis,
-                  style: const TextStyle(color: dreamCoral, fontSize: 12),
-                ),
-              ),
-            if (!_denied && !_muted && tiny)
-              Row(
-                children: [
-                  IconButton(
-                    tooltip: '发送文件',
-                    onPressed: _sending ? null : () => _send(file: true),
-                    icon: const Icon(Icons.attach_file_rounded, size: 19),
-                  ),
-                  Expanded(
-                    child: TextField(
-                      key: const Key('chat_input_field'),
-                      controller: _text,
-                      focusNode: _focus,
-                      inputFormatters: [LengthLimitingTextInputFormatter(2000)],
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _send(),
-                      decoration: const InputDecoration(
-                        hintText: '消息长期保存',
-                        isDense: true,
-                        contentPadding: EdgeInsets.symmetric(
-                          horizontal: 8,
-                          vertical: 8,
-                        ),
-                      ),
+    return ColoredBox(
+      color: conversationBase,
+      child: LayoutBuilder(
+        builder: (context, box) {
+          final tiny = box.maxHeight < 115;
+          final showTitle = box.maxHeight >= 260 && widget.title.isNotEmpty;
+          return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              if (showTitle)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(15, 13, 12, 5),
+                  child: Text(
+                    widget.title,
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                    style: const TextStyle(
+                      color: moonlight,
+                      fontWeight: FontWeight.w700,
+                      fontSize: 16,
                     ),
                   ),
-                  IconButton(
-                    key: const Key('chat_send_button'),
-                    tooltip: '发送',
-                    onPressed: _sending ? null : () => _send(),
-                    icon: const Icon(Icons.send_rounded, size: 19),
-                  ),
-                ],
-              )
-            else if (!_denied && !_muted)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
-                child: DecoratedBox(
-                  decoration: BoxDecoration(
-                    border: Border.all(color: nightLine),
-                    color: nightBase,
-                    borderRadius: BorderRadius.circular(14),
-                  ),
+                ),
+              Expanded(child: _history(messages, box.maxWidth < 380)),
+              // A soft keyboard can leave less space than a single input line.
+              // Keep the draft and its focus when the available height changes.
+              ConstrainedBox(
+                constraints: BoxConstraints(
+                  maxHeight: showTitle ? box.maxHeight - 72 : box.maxHeight,
+                ),
+                child: SingleChildScrollView(
+                  reverse: true,
+                  primary: false,
                   child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      TextField(
-                        key: const Key('chat_input_field'),
-                        controller: _text,
-                        focusNode: _focus,
-                        inputFormatters: [
-                          LengthLimitingTextInputFormatter(2000),
-                        ],
-                        minLines: 1,
-                        maxLines: small ? 1 : 3,
-                        textInputAction: TextInputAction.send,
-                        onSubmitted: (_) => _send(),
-                        style: const TextStyle(fontSize: 14),
-                        decoration: const InputDecoration(
-                          isDense: true,
-                          hintText: '给频道发消息',
-                          filled: false,
-                          contentPadding: EdgeInsets.fromLTRB(12, 10, 12, 6),
-                          enabledBorder: InputBorder.none,
-                          focusedBorder: InputBorder.none,
+                      if (_sending)
+                        const LinearProgressIndicator(
+                          minHeight: 2,
+                          color: _highlight,
+                          backgroundColor: workspaceLine,
                         ),
-                      ),
-                      Row(
-                        children: [
-                          IconButton(
-                            tooltip: '发送图片',
-                            onPressed: _sending
-                                ? null
-                                : () => _send(file: true, image: true),
-                            icon: const Icon(
-                              Icons.image_outlined,
-                              size: 20,
-                              color: starlight,
+                      if (reason != null && (!tiny || _denied))
+                        Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 3,
+                          ),
+                          child: Text(
+                            reason,
+                            maxLines: box.maxHeight < 210 ? 1 : 2,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                              color: dreamCoral,
+                              fontSize: 12,
                             ),
                           ),
-                          IconButton(
-                            tooltip: '发送文件，最大 10 MB',
-                            onPressed: _sending
-                                ? null
-                                : () => _send(file: true),
-                            icon: const Icon(
-                              Icons.attach_file_rounded,
-                              size: 20,
-                              color: starlight,
+                        ),
+                      if (!_denied && !_muted)
+                        _composer(box)
+                      else if (!_denied)
+                        const Padding(
+                          padding: EdgeInsets.symmetric(
+                            horizontal: 14,
+                            vertical: 8,
+                          ),
+                          child: Text(
+                            '已被文字禁言，仍可查看聊天记录。',
+                            style: TextStyle(
+                              color: workspaceSubtle,
+                              fontSize: 12,
                             ),
                           ),
-                          const Spacer(),
-                          IconButton(
-                            tooltip: '发送',
-                            key: const Key('chat_send_button'),
-                            onPressed: _sending ? null : () => _send(),
-                            icon: const Icon(
-                              Icons.send_rounded,
-                              size: 20,
-                              color: dreamMint,
+                        ),
+                      if (!_denied && box.maxHeight >= 112)
+                        const Padding(
+                          padding: EdgeInsets.fromLTRB(15, 1, 10, 7),
+                          child: Text(
+                            '长期保存 · 有频道权限的新老成员均可查看历史',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              color: workspaceSubtle,
+                              fontSize: 11,
                             ),
                           ),
-                        ],
-                      ),
+                        ),
                     ],
                   ),
                 ),
               ),
-            if (!_denied && _muted)
-              const Padding(
-                padding: EdgeInsets.all(16),
-                child: Text(
-                  '已被文字禁言，仍可查看聊天记录。',
-                  style: TextStyle(color: starlight, fontSize: 13),
-                ),
-              ),
-          ],
-        );
-      },
+            ],
+          );
+        },
+      ),
     );
   }
 }

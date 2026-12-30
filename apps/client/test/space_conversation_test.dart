@@ -1,0 +1,274 @@
+import 'package:flutter/gestures.dart';
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tuomeng/core/models.dart';
+import 'package:tuomeng/core/room_controller.dart';
+import 'package:tuomeng/core/space_client.dart';
+import 'package:tuomeng/features/dream_ui.dart';
+import 'package:tuomeng/features/room/channel_chat.dart';
+import 'package:tuomeng/features/room/latency.dart';
+import 'package:tuomeng/features/room/space_panel.dart';
+import 'package:tuomeng/platform/platform_bridge.dart';
+
+class _Chat extends Fake implements SpaceClient {
+  _Chat({this.empty = false, this.paged = false});
+  final bool empty, paged;
+  @override
+  String get id => 'team';
+  @override
+  String get name => '小队';
+  @override
+  Future<HistoryPage> history(String channel, {int? before, int? after}) async {
+    final first = DateTime(2026, 2, 1, 23, 57);
+    final rows = [
+      ('u1', '小满', 0),
+      ('u1', '小满', 1),
+      ('u2', '小满', 2),
+      ('u2', '小满', 3),
+      ('u2', '小满', 8),
+      ('u2', '新昵称', 9),
+    ];
+    return HistoryPage({
+      'hasMore': paged && before == null && after == null,
+      'messages': [
+        for (var i = 0; i < rows.length; i++)
+          if (!empty &&
+              after == null &&
+              (!paged || (before == null ? i > 0 : i == 0)))
+            {
+              'id': i + 1,
+              'userId': rows[i].$1,
+              'nickname': rows[i].$2,
+              'text': '这是一条消息 $i',
+              'createdAt': first
+                  .add(Duration(minutes: rows[i].$3))
+                  .toIso8601String(),
+            },
+      ],
+    });
+  }
+
+  @override
+  Future<SpaceDetail> detail() async => SpaceDetail({
+    'name': name,
+    'selfId': 'me',
+    'role': 'owner',
+    'totalMembers': 4,
+    'channels': [
+      {'id': 'chat', 'kind': 'text', 'name': '讨论'},
+      {
+        'id': 'default',
+        'kind': 'voice',
+        'name': '语音大厅',
+        'isDefault': true,
+        'voiceCount': 3,
+      },
+    ],
+    'members': [
+      {'id': 'me', 'nickname': '自己', 'role': 'owner'},
+      for (final id in ['a', 'b', 'other'])
+        {
+          'id': id,
+          'nickname': '同一个昵称',
+          'role': 'member',
+          'channelId': 'default',
+          'participantId': 'p-$id',
+        },
+    ],
+  });
+}
+
+class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
+  @override
+  int get callGeneration => 1;
+  @override
+  final bridge = FallbackPlatformBridge(profileId: 'test');
+  @override
+  bool get isInRoom => true;
+  @override
+  bool get isHostMuted => false;
+  @override
+  bool get isManualMuted => true;
+  @override
+  bool get isDeafened => false;
+  @override
+  bool get isMicActivelyPublishing => false;
+  @override
+  Future<void> toggleMute() async {}
+  @override
+  Future<void> toggleDeafen() async {}
+  @override
+  List<RoomMemberView> members = [];
+  void roster({bool rejoined = false}) {
+    members = [
+      for (final id in ['b', rejoined ? 'replacement' : 'a'])
+        RoomMemberView(
+          participantId: 'p-$id',
+          nickname: '同一个昵称',
+          role: 'member',
+          isLocal: false,
+          isSpeaking: id == 'a',
+          isMuted: id == 'b',
+          isHostMuted: false,
+          isDeafened: false,
+          inputMode: VoiceInputMode.vad,
+          volume: 1,
+          rttMs: id == 'b' ? 42.6 : 0.8,
+        ),
+    ];
+    notifyListeners();
+  }
+}
+
+void main() {
+  testWidgets(
+    'only adjacent posts from the same account, name and day within five minutes share an avatar',
+    (t) async {
+      await t.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: ChannelChat(
+              client: _Chat(),
+              channel: 'chat',
+              channelName: '讨论',
+              title: '',
+            ),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      expect(find.byType(DreamAvatar), findsNWidgets(5));
+      expect(find.text('小满'), findsNWidgets(4));
+      expect(find.text('新昵称'), findsOneWidget);
+      expect(find.text('23:57'), findsOneWidget);
+      expect(find.text('00:00'), findsOneWidget);
+      expect(
+        t.getTopLeft(find.text('这是一条消息 0')).dx,
+        t.getTopLeft(find.text('这是一条消息 1')).dx,
+      );
+      expect(find.textContaining('长期保存'), findsOneWidget);
+      expect(
+        find.byKey(const Key('chat_send_button')).hitTestable(),
+        findsOneWidget,
+      );
+    },
+  );
+
+  testWidgets(
+    'welcome appears once on an empty channel and at the actual beginning of history',
+    (t) async {
+      for (final isEmpty in [true, false]) {
+        await t.pumpWidget(
+          MaterialApp(
+            home: Scaffold(
+              body: ChannelChat(
+                key: ValueKey(isEmpty),
+                client: _Chat(empty: isEmpty, paged: !isEmpty),
+                channel: 'chat',
+                channelName: '茶话间',
+                title: '',
+              ),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        if (!isEmpty) {
+          expect(find.text('欢迎来到 #茶话间'), findsNothing);
+          await t.tap(find.text('加载更早的消息'));
+          await t.pumpAndSettle();
+          expect(find.text('这是一条消息 0'), findsOneWidget);
+        }
+        expect(find.text('欢迎来到 #茶话间'), findsOneWidget);
+        expect(
+          find.text('还没有消息，来打个招呼吧'),
+          isEmpty ? findsOneWidget : findsNothing,
+        );
+      }
+    },
+  );
+
+  testWidgets('compact composer keeps draft when dismissing attachment menu', (
+    t,
+  ) async {
+    await t.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 214,
+            height: 108,
+            child: ChannelChat(client: _Chat(), channel: 'chat', title: ''),
+          ),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    await t.enterText(find.byKey(const Key('chat_input_field')), '未发草稿');
+    await t.tap(find.byKey(const Key('chat_attach_button')));
+    await t.pumpAndSettle();
+    expect(find.text('发送图片'), findsOneWidget);
+    expect(find.textContaining('10 MB'), findsOneWidget);
+    await t.tapAt(const Offset(700, 500));
+    await t.pumpAndSettle();
+    expect(find.text('未发草稿'), findsOneWidget);
+    expect(
+      find.byKey(const Key('chat_send_button')).hitTestable(),
+      findsOneWidget,
+    );
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets(
+    'voice roster sorts by presence and matches ping and controls by live participant ID',
+    (t) async {
+      t.view.physicalSize = const Size(1200, 760);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      final call = _Call()..roster();
+      await t.pumpWidget(
+        MaterialApp(
+          home: SpacePanelView(client: _Chat(), call: call, current: 'default'),
+        ),
+      );
+      await t.pumpAndSettle();
+      Finder row(String who) => find.byKey(ValueKey('space-person-$who'));
+      double? ping(String who) =>
+          t.widget<VoicePing>(find.byKey(ValueKey('space-ping-$who'))).rttMs;
+      expect(t.getTopLeft(row('a')).dy, lessThan(t.getTopLeft(row('me')).dy));
+      expect(ping('a'), .8);
+      expect(ping('b'), 42.6);
+      expect(ping('other'), isNull);
+      expect(
+        find.descendant(
+          of: row('b'),
+          matching: find.byIcon(Icons.mic_off_rounded),
+        ),
+        findsOneWidget,
+      );
+      await t.longPress(
+        find.descendant(of: row('b'), matching: find.byType(DreamAvatar)),
+      );
+      await t.pumpAndSettle();
+      expect(find.text('调整收听音量'), findsOneWidget);
+      expect(find.text('禁止开麦'), findsOneWidget);
+      await t.tap(find.text('调整收听音量'));
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('room_volume_p-b')), findsOneWidget);
+      await t.tap(find.text('完成'));
+      await t.pumpAndSettle();
+      await t.tapAt(
+        t.getCenter(row('a')),
+        kind: PointerDeviceKind.mouse,
+        buttons: kSecondaryMouseButton,
+      );
+      await t.pumpAndSettle();
+      expect(find.text('调整收听音量'), findsOneWidget);
+      await t.tapAt(const Offset(12, 12));
+      await t.pumpAndSettle();
+      call.roster(rejoined: true);
+      await t.pumpAndSettle();
+      expect(ping('a'), isNull);
+      expect(ping('b'), 42.6);
+    },
+  );
+}

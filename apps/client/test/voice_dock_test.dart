@@ -1,0 +1,309 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tuomeng/core/api_client.dart';
+import 'package:tuomeng/core/livekit_adapter.dart';
+import 'package:tuomeng/core/models.dart';
+import 'package:tuomeng/core/profile_store.dart';
+import 'package:tuomeng/core/room_controller.dart';
+import 'package:tuomeng/features/room/voice_dock.dart';
+import 'package:tuomeng/platform/platform_bridge.dart';
+
+class _Bridge extends FallbackPlatformBridge {
+  _Bridge(this.platformName);
+  @override
+  final String platformName;
+  @override
+  bool get supportsAudioOutputRouteSwitch => platformName != 'windows';
+}
+
+class _Call extends VoiceRoomController {
+  _Call(String platform)
+    : super(
+        platformBridge: _Bridge(platform),
+        profileStore: InMemoryProfileStore(),
+        apiClient: TuoMengApiClient(),
+        liveKitAdapter: RealLiveKitAdapter(),
+      );
+
+  @override
+  RoomSessionData get session => RoomSessionData(
+    roomId: 'room',
+    roomName: '房间',
+    participantId: 'local',
+    nickname: '这是一个很长很长的昵称',
+    role: 'member',
+    isLocked: false,
+    isHostMuted: false,
+    sessionToken: '',
+    sessionExpiresAt: DateTime.utc(2050),
+    livekitUrl: '',
+    livekitToken: '',
+  );
+  @override
+  UserProfileSettings settings = const UserProfileSettings(clientId: 'test');
+  @override
+  bool isInRoom = true;
+  @override
+  bool isBusy = false;
+  @override
+  RoomConnectionPhase connectionPhase = RoomConnectionPhase.connected;
+  @override
+  NetworkMetricsSnapshot networkMetrics = const NetworkMetricsSnapshot(
+    rttMs: 23.6,
+  );
+  @override
+  bool isManualMuted = false;
+  @override
+  bool isHostMuted = false;
+  @override
+  bool isDeafened = false;
+  @override
+  VoiceInputMode inputMode = VoiceInputMode.vad;
+  @override
+  bool isPttTransmitting = false;
+  @override
+  AudioOutputRoute currentOutputRoute = AudioOutputRoute.unknown;
+
+  final actions = <String>[];
+  void refresh() => notifyListeners();
+
+  @override
+  Future<void> setMicrophoneGainPercent(int percent) async {
+    settings = settings.copyWith(microphoneGainPercent: percent);
+    refresh();
+  }
+
+  @override
+  Future<void> toggleMute() async {
+    isManualMuted = !isManualMuted;
+    refresh();
+  }
+
+  @override
+  Future<void> toggleDeafen() async {
+    isDeafened = !isDeafened;
+    refresh();
+  }
+
+  @override
+  Future<void> leaveRoom({String? notice, bool keepForMove = false}) async {
+    actions.add('leave');
+  }
+
+  @override
+  Future<void> setManualPttHeld(bool pressed) async {
+    isPttTransmitting = pressed;
+    actions.add(pressed ? 'down' : 'up');
+    refresh();
+  }
+
+  @override
+  Future<void> setInputMode(VoiceInputMode mode) async {
+    inputMode = mode;
+    refresh();
+  }
+
+  @override
+  Future<void> selectAudioOutputRoute(AudioOutputRoute route) async {
+    currentOutputRoute = route;
+    refresh();
+  }
+}
+
+_Call _fixture(WidgetTester tester, [String platform = 'windows']) {
+  final room = _Call(platform);
+  addTearDown(() async {
+    room.dispose();
+    await room.bridge.dispose();
+  });
+  return room;
+}
+
+Future<void> _render(
+  WidgetTester tester,
+  _Call room,
+  double width, {
+  bool compact = false,
+  bool short = false,
+}) async {
+  await tester.pumpWidget(
+    MaterialApp(
+      home: Scaffold(
+        body: Align(
+          alignment: Alignment.bottomLeft,
+          child: SizedBox(
+            width: width,
+            child: MediaQuery(
+              data: MediaQueryData(
+                size: Size(width, short ? 320 : 568),
+                viewInsets: EdgeInsets.only(bottom: short ? 180 : 0),
+                textScaler: TextScaler.linear(width == 300 ? 1.5 : 1),
+              ),
+              child: WorkspaceVoiceDock(
+                room: room,
+                serverName: '很长的名字也不会挡住语音控制',
+                channelName: '今晚一起开黑吧',
+                openSettings: () => room.actions.add('settings'),
+                openVoice: () => room.actions.add('channel'),
+                openNetwork: () => room.actions.add('network'),
+                compact: compact,
+              ),
+            ),
+          ),
+        ),
+      ),
+    ),
+  );
+  await tester.pumpAndSettle();
+}
+
+Finder _key(String value) => find.byKey(Key(value));
+
+void main() {
+  testWidgets(
+    'persistent dock keeps controls and gain accessible in a 210px rail',
+    (tester) async {
+      final room = _fixture(tester);
+      await _render(tester, room, 210);
+      expect(
+        tester.getSize(find.byType(WorkspaceVoiceDock)).height,
+        lessThanOrEqualTo(140),
+      );
+      expect(find.textContaining('24 ms'), findsOneWidget);
+      room
+        ..networkMetrics = const NetworkMetricsSnapshot(rttMs: 0.2)
+        ..refresh();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('1 ms'), findsOneWidget);
+      expect(find.textContaining('0 ms'), findsNothing);
+      for (final key in [
+        'voice_network',
+        'workspace_voice_channel',
+        'workspace_voice_settings',
+      ]) {
+        await tester.tap(_key(key));
+      }
+      await tester.drag(_key('room_volume_local'), const Offset(300, 0));
+      await tester.pumpAndSettle();
+      expect(room.settings.microphoneGainPercent, 200);
+      await tester.tap(_key('volume_reset_local'));
+      await tester.tap(_key('mute_toggle_button'));
+      await tester.pumpAndSettle();
+      expect(room.settings.microphoneGainPercent, 100);
+      expect(find.text('已手动静音'), findsOneWidget);
+      await tester.tap(_key('deafen_toggle_button'));
+      await tester.pumpAndSettle();
+      expect(room.isDeafened, isTrue);
+      expect(room.isManualMuted, isTrue);
+      await tester.tap(_key('leave_room_button'));
+      expect(room.actions, ['network', 'channel', 'settings', 'leave']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'busy or muted calls cannot open the microphone, reconnect hides stale delay',
+    (tester) async {
+      final room = _fixture(tester)..isHostMuted = true;
+      await _render(tester, room, 230);
+      expect(find.text('房主禁麦中'), findsOneWidget);
+      expect(
+        tester.widget<IconButton>(_key('mute_toggle_button')).onPressed,
+        isNull,
+      );
+      room
+        ..isHostMuted = false
+        ..isBusy = true
+        ..connectionPhase = RoomConnectionPhase.reconnecting
+        ..refresh();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('24 ms'), findsNothing);
+      expect(find.text('正在重连'), findsOneWidget);
+      for (final key in [
+        'mute_toggle_button',
+        'deafen_toggle_button',
+        'leave_room_button',
+      ]) {
+        expect(tester.widget<IconButton>(_key(key)).onPressed, isNull);
+      }
+      expect(
+        tester.widget<Slider>(_key('room_volume_local')).onChanged,
+        isNull,
+      );
+      room
+        ..isBusy = false
+        ..connectionPhase = RoomConnectionPhase.connected
+        ..networkMetrics = NetworkMetricsSnapshot(
+          rttMs: 12,
+          updatedAt: DateTime.now().subtract(const Duration(minutes: 1)),
+        )
+        ..refresh();
+      await tester.pumpAndSettle();
+      expect(find.textContaining('采样中'), findsOneWidget);
+      expect(find.textContaining('12 ms'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'PTT releases only the matching pointer and survives compact resizing safely',
+    (tester) async {
+      final room = _fixture(tester)..inputMode = VoiceInputMode.ptt;
+      await _render(tester, room, 224);
+      final hold = _key('ptt_hold_button');
+      final finger = await tester.startGesture(tester.getCenter(hold));
+      await tester.pump();
+      expect(room.isPttTransmitting, isTrue);
+      await finger.cancel();
+      await tester.pump();
+      expect(room.isPttTransmitting, isFalse);
+      final another = await tester.startGesture(tester.getCenter(hold));
+      await tester.pump();
+      await _render(tester, room, 300, compact: true, short: true);
+      expect(room.isPttTransmitting, isFalse);
+      await another.up();
+      await tester.pumpAndSettle();
+      expect(room.actions, ['down', 'up', 'down', 'up']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  for (final platform in ['android', 'ios', 'windows']) {
+    testWidgets(
+      '$platform controls fit a narrow phone, resized window and keyboard',
+      (tester) async {
+        final room = _fixture(tester, platform);
+        for (final width in [300.0, 320.0, 375.0, 460.0, 568.0]) {
+          for (final short in [false, true]) {
+            await _render(tester, room, width, compact: true, short: short);
+            expect(
+              tester.getSize(find.byType(WorkspaceVoiceDock)).height,
+              lessThanOrEqualTo(short ? 44 : 84),
+            );
+            for (final key in [
+              'mute_toggle_button',
+              'deafen_toggle_button',
+              'leave_room_button',
+              'workspace_voice_settings',
+              'workspace_voice_channel',
+              'voice_network',
+            ]) {
+              expect(
+                _key(key).hitTestable(),
+                findsOneWidget,
+                reason: '$key @ $width',
+              );
+            }
+            if (platform != 'windows') {
+              expect(find.byTooltip('切换音频输出路由'), findsOneWidget);
+              expect(find.byTooltip('切换说话模式'), findsNothing);
+              expect(find.byType(Slider), findsNothing);
+            } else {
+              expect(_key('room_volume_local').hitTestable(), findsOneWidget);
+            }
+            expect(tester.takeException(), isNull);
+          }
+        }
+      },
+    );
+  }
+}

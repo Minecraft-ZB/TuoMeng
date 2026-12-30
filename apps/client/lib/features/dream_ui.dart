@@ -2,6 +2,14 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 
+const railBase = Color(0xff121318);
+const channelBase = Color(0xff1b1c22);
+const conversationBase = Color(0xff25262e);
+const workspaceLine = Color(0xff34353e);
+const workspaceSubtle = Color(0xffa5a8b2);
+const voiceGreen = Color(0xff43d694);
+const linkPurple = Color(0xff6669e8);
+
 const nightBase = Color(0xFF0B1120);
 const nightPanel = Color(0xFF121C30);
 const nightLine = Color(0xFF25334B);

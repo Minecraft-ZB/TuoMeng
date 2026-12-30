@@ -199,7 +199,17 @@ class LobbyController extends ChangeNotifier {
     _refresh();
   }
   String activeChannel = 'default';
-  SpaceClient access(Space s) => SpaceClient(room.api, endpoint, _token!, s.id, s.name);
+  // Speaking indicators and RTT redraw the sidebar many times per minute.
+  // Keep one client until its account or destination changes, so in-flight
+  // image downloads and previews survive those unrelated updates.
+  SpaceClient? _view;
+  SpaceClient access(Space s) {
+    final current = _view;
+    if (_token != null && current != null && current.id == s.id && current.name == s.name) {
+      return current;
+    }
+    return _view = SpaceClient(room.api, endpoint, _token!, s.id, s.name);
+  }
   String? _poll;
   bool signedIn = false;
   bool _disposed = false;
@@ -217,8 +227,9 @@ class LobbyController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  Future<void> _run(Future<void> Function() fn) async {
-    if (busy || _disposed || room.isInRoom) return;
+  // Only allow server-list operations during a call. Login and voice changes stay exclusive.
+  Future<void> _run(Future<void> Function() fn, {bool listOnly = false}) async {
+    if (busy || _disposed || (room.isInRoom && !listOnly)) return;
     _revision++;
     busy = true;
     error = null;
@@ -275,6 +286,7 @@ class LobbyController extends ChangeNotifier {
     activeSpace = null;
     activeChannel = 'default';
     beta = false;
+    _view = null;
     _token = null;
     savedName = null;
     if (endpoint.isEmpty) {
@@ -404,6 +416,7 @@ class LobbyController extends ChangeNotifier {
       });
 
   Future<void> _accept(Map<String, dynamic> result) async {
+    _view = null;
     _token = result['token'] as String;
     await _saveName(result['user']['nickname'] as String);
     await _rememberLocal();
@@ -458,6 +471,7 @@ class LobbyController extends ChangeNotifier {
         endpoint, 'auth/renew', token: _deviceKey, body: {},
       );
       _checkIdentity(_userId, next['user']['id'] as String);
+      _view = null;
       _token = next['token'] as String;
       await _saveName(next['user']['nickname'] as String);
     } on ApiException catch (e) {
@@ -482,6 +496,7 @@ class LobbyController extends ChangeNotifier {
 
   void _use(_Login? login) {
     savedName = login?.nickname;
+    _view = null;
     _token = login?.token;
     _deviceKey = login?.deviceKey;
     _userId = login?.id;
@@ -674,6 +689,19 @@ class LobbyController extends ChangeNotifier {
 
   Future<void> refresh() => _run(_fetch);
 
+  /// A server can be deleted while listening to another one. Refresh only
+  /// membership here, never replace the active login from a background read.
+  Future<void> refreshMemberships() async {
+    if (!room.isInRoom) return refresh();
+    await _run(() async {
+      final data=await room.api.lobby(endpoint,'spaces',token:_token);
+      _checkIdentity(_userId,data['user']['id'] as String);
+      spaces=_readSpaces(data);
+    }, listOnly: true);
+  }
+
+  Object get accountScope => (endpoint, _userId, room.bridge.profileId);
+
   Future<void> refreshOnResume() async {
     if (_refreshing || !signedIn || busy || _disposed || room.isInRoom) return;
     final revision = _revision;
@@ -715,10 +743,10 @@ class LobbyController extends ChangeNotifier {
       _run(() => _saveSpace('spaces', {
         'name': name.trim(),
         if (password.isNotEmpty) 'password': password,
-      }, secret));
+      }, secret), listOnly: true);
 
   Future<void> rotate(Space space) =>
-      _run(() => _saveSpace('spaces/${space.id}/rotate', {}));
+      _run(() => _saveSpace('spaces/${space.id}/rotate', {}), listOnly: true);
 
   Future<void> leave(Space space) => _run(() async {
     await room.api.lobby(
@@ -742,6 +770,10 @@ class LobbyController extends ChangeNotifier {
     }
     final code = invite.inviteCode.toUpperCase();
     if (code.startsWith('TM-')) {
+      if (room.isInRoom) {
+        error = '请先离开当前语音，再加入临时房间。';
+        return;
+      }
       await room.joinRoom(
         serverUrl: endpoint,
         inviteCode: code,
@@ -754,7 +786,7 @@ class LobbyController extends ChangeNotifier {
       });
     }
     pendingCode = null;
-  });
+  },listOnly:true);
 
   Future<void> voice(Space space, {String channel='default', bool muted=false, bool deafened=false, String? expectedParticipantId}) => _run(() async {
     final client = access(space);

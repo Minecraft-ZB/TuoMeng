@@ -1,12 +1,21 @@
 part of 'space_panel.dart';
 
+const _peopleBase = Color(0xff202128);
+const _peopleSub = TextStyle(
+  fontSize: 11.5,
+  color: workspaceSubtle,
+  height: 1.25,
+);
+
 class _SpacePeople extends StatefulWidget {
   const _SpacePeople({
     required this.client,
     required this.data,
     required this.busy,
     required this.onAction,
+    this.call,
   });
+  final VoiceRoomController? call;
   final SpaceClient client;
   final SpaceDetail data;
   final bool busy;
@@ -104,7 +113,7 @@ class _SpacePeopleState extends State<_SpacePeople> {
     );
   }
 
-  Widget _menu(SpaceMember m) {
+  List<PopupMenuEntry<String>> _menuItems(SpaceMember m, bool volume) {
     final mayMove =
         m.channel != null &&
         data.channels.any(
@@ -114,13 +123,10 @@ class _SpacePeopleState extends State<_SpacePeople> {
               c.unlocked &&
               (c.id != m.channel || m.pending != null),
         );
-    return PopupMenuButton<String>(
-      tooltip: '管理 ${m.name}',
-      enabled: !widget.busy,
-      onSelected: (v) => _change(m, v),
-      icon: const Icon(Icons.more_vert_rounded, size: 18, color: starlight),
-      padding: EdgeInsets.zero,
-      itemBuilder: (_) => [
+    return [
+      if (volume) const PopupMenuItem(value: 'volume', child: Text('调整收听音量')),
+      if (data.mayManage(m)) ...[
+        if (volume) const PopupMenuDivider(),
         if (!m.blocked) ...[
           if (data.owner && data.roles.isNotEmpty)
             const PopupMenuItem(value: 'roles', child: Text('分配身份')),
@@ -149,97 +155,320 @@ class _SpacePeopleState extends State<_SpacePeople> {
           ),
         ),
       ],
+    ];
+  }
+
+  void _openVolume(SpaceMember m) {
+    final call = widget.call;
+    if (call == null || m.participant == null) return;
+    final person = call.members
+        .where((v) => v.participantId == m.participant && !v.isLocal)
+        .firstOrNull;
+    if (person != null) unawaited(showVoiceVolume(context, call, person));
+  }
+
+  void _select(SpaceMember m, String action) {
+    if (!mounted || widget.busy) return;
+    if (action == 'volume') {
+      _openVolume(m);
+    } else if (data.mayManage(m)) {
+      unawaited(_change(m, action));
+    }
+  }
+
+  Future<void> _contextMenu(SpaceMember m, Offset global, bool volume) async {
+    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
+    final point = overlay.globalToLocal(global);
+    final value = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        point & const Size(1, 1),
+        Offset.zero & overlay.size,
+      ),
+      items: _menuItems(m, volume),
+      color: channelBase,
+      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
+    );
+    if (value != null && mounted) _select(m, value);
+  }
+
+  Widget _avatar(SpaceMember person, RoomMemberView? live, bool online) {
+    final deaf = live?.isDeafened == true;
+    final muted =
+        live?.isMuted == true || live?.isHostMuted == true || person.voiceMuted;
+    final speaking = live?.isSpeaking == true && !muted && !deaf;
+    final state = deaf
+        ? '已闭耳'
+        : muted
+        ? '已闭麦'
+        : speaking
+        ? '正在说话'
+        : '在语音中';
+    return Stack(
+      clipBehavior: Clip.none,
+      children: [
+        AnimatedContainer(
+          duration: Duration(milliseconds: speaking ? 30 : 145),
+          padding: const EdgeInsets.all(2),
+          decoration: BoxDecoration(
+            shape: BoxShape.circle,
+            border: Border.all(
+              width: 1.6,
+              color: speaking ? voiceGreen : Colors.transparent,
+            ),
+          ),
+          child: DreamAvatar(person.name, size: 30),
+        ),
+        if (online)
+          Positioned(
+            right: 0,
+            bottom: 0,
+            child: Tooltip(
+              message: state,
+              child: DecoratedBox(
+                decoration: const BoxDecoration(
+                  shape: BoxShape.circle,
+                  color: _peopleBase,
+                ),
+                child: Padding(
+                  padding: const EdgeInsets.all(2),
+                  child: Icon(
+                    deaf
+                        ? Icons.headset_off_rounded
+                        : muted
+                        ? Icons.mic_off_rounded
+                        : speaking
+                        ? Icons.graphic_eq_rounded
+                        : Icons.circle,
+                    size: deaf || muted || speaking ? 12 : 9,
+                    color: deaf || muted ? dreamCoral : voiceGreen,
+                  ),
+                ),
+              ),
+            ),
+          ),
+      ],
     );
   }
 
-  Widget _person(SpaceMember m, {required bool former}) {
-    final here = m.channel != null && !former && !m.blocked;
+  Widget _person(SpaceMember m, RoomMemberView? live) {
+    final former = _group == _Group.former;
+    final online = m.channel != null && !former && !m.blocked;
+    final volume = online && live != null && !live.isLocal;
+    final manages = !former && data.mayManage(m);
+    final actions = (volume || manages) && !widget.busy;
+    final name = m.id == data.self ? '${m.name}（我）' : m.name;
     final status = former
         ? '已离开'
         : m.blocked
         ? '已拉黑'
         : [
-            m.badge,
-            if (here) data.nameOf(m.channel) ?? '在语音中',
-            if (m.pending != null) '正移至 ${data.nameOf(m.pending) ?? '其他频道'}',
-            if (m.voiceMuted) '禁麦',
+            if (m.pending != null)
+              '正移至 ${data.nameOf(m.pending) ?? '其他频道'}'
+            else if (online)
+              data.nameOf(m.channel) ?? '在语音中',
             if (m.textMuted) '文字禁言',
+            if (m.voiceMuted) '禁麦',
             ...m.roles,
+            if (!online && (m.roles.isEmpty || m.role != 'member')) m.badge,
           ].join(' · ');
-    final canManage = !former && data.mayManage(m);
-    final who = m.id == data.self ? '${m.name}（我）' : m.name;
+    final privileged = !former && !m.blocked && m.role != 'member';
+    final owner = m.role == 'owner';
     return Padding(
-      padding: EdgeInsets.fromLTRB(14, 8, canManage ? 3 : 14, 8),
-      child: Row(
-        children: [
-          Stack(
-            children: [
-              DreamAvatar(m.name, size: 34),
-              if (here)
-                const Positioned(
-                  right: 0,
-                  bottom: 0,
-                  child: DecoratedBox(
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: _sidebar,
-                    ),
-                    child: Padding(
-                      padding: EdgeInsets.all(1),
-                      child: Icon(
-                        Icons.graphic_eq_rounded,
-                        size: 13,
-                        color: dreamMint,
+      key: ValueKey('space-person-${m.id}'),
+      padding: const EdgeInsets.symmetric(horizontal: 5),
+      child: GestureDetector(
+        onSecondaryTapUp: actions
+            ? (info) => _contextMenu(m, info.globalPosition, volume)
+            : null,
+        onLongPressStart: actions
+            ? (info) => _contextMenu(m, info.globalPosition, volume)
+            : null,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(7),
+          onTap: volume ? () => _openVolume(m) : null,
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(4, 5, manages ? 0 : 10, 5),
+            child: Row(
+              children: [
+                _avatar(m, live, online),
+                const SizedBox(width: 7),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      Row(
+                        children: [
+                          Flexible(
+                            child: Tooltip(
+                              message: '$name\n$status',
+                              triggerMode: actions
+                                  ? TooltipTriggerMode.manual
+                                  : null,
+                              child: Text(
+                                name,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                style: TextStyle(
+                                  color: former || m.blocked
+                                      ? workspaceSubtle
+                                      : privileged
+                                      ? (owner
+                                            ? const Color(0xffffd492)
+                                            : const Color(0xffb6b9ff))
+                                      : moonlight,
+                                  fontSize: 14,
+                                  height: 1.22,
+                                  fontWeight: FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                          if (privileged)
+                            Padding(
+                              padding: const EdgeInsets.only(left: 4),
+                              child: Tooltip(
+                                message: m.badge,
+                                child: Icon(
+                                  owner
+                                      ? Icons.workspace_premium_rounded
+                                      : Icons.shield_rounded,
+                                  color: owner
+                                      ? const Color(0xffffd492)
+                                      : const Color(0xffb6b9ff),
+                                  size: 13,
+                                ),
+                              ),
+                            ),
+                        ],
                       ),
-                    ),
+                      const SizedBox(height: 3),
+                      Row(
+                        children: [
+                          if (online) ...[
+                            VoicePing(
+                              key: ValueKey('space-ping-${m.id}'),
+                              rttMs: live?.rttMs,
+                            ),
+                            const SizedBox(width: 6),
+                          ],
+                          Expanded(
+                            child: Text(
+                              status,
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: _peopleSub,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
                   ),
                 ),
-            ],
-          ),
-          const SizedBox(width: 10),
-          Expanded(
-            child: Tooltip(
-              message: '$who\n$status',
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    who,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: TextStyle(
-                      color: former || m.blocked
-                          ? starlight
-                          : m.role == 'owner'
-                          ? dreamMint
-                          : m.role == 'admin'
-                          ? dreamLilac
-                          : moonlight,
-                      fontSize: 14,
-                      fontWeight: FontWeight.w600,
+                if (manages)
+                  SizedBox(
+                    width: 28,
+                    height: 36,
+                    child: PopupMenuButton<String>(
+                      tooltip: '管理 ${m.name}',
+                      enabled: !widget.busy,
+                      color: channelBase,
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      onSelected: (v) => _select(m, v),
+                      padding: EdgeInsets.zero,
+                      icon: const Icon(
+                        Icons.more_horiz_rounded,
+                        size: 17,
+                        color: workspaceSubtle,
+                      ),
+                      itemBuilder: (_) => _menuItems(m, volume),
                     ),
                   ),
-                  const SizedBox(height: 3),
-                  Text(
-                    status,
-                    maxLines: 2,
-                    overflow: TextOverflow.ellipsis,
-                    style: _caption,
-                  ),
-                ],
-              ),
+              ],
             ),
           ),
-          if (canManage) _menu(m),
-        ],
+        ),
       ),
+    );
+  }
+
+  Widget _section(String label, int count, bool online) => Padding(
+    padding: const EdgeInsets.fromLTRB(15, 15, 10, 4),
+    child: Row(
+      children: [
+        if (online) ...[
+          const Icon(Icons.graphic_eq_rounded, size: 14, color: voiceGreen),
+          const SizedBox(width: 5),
+        ],
+        Flexible(
+          child: Text(
+            '$label  ·  $count',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: TextStyle(
+              color: online ? voiceGreen : workspaceSubtle,
+              fontSize: 11.5,
+              fontWeight: FontWeight.w700,
+            ),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  Widget _rows(List<SpaceMember> visible) {
+    if (visible.isEmpty) {
+      return Center(
+        child: Text(_query.isEmpty ? '暂无记录' : '没有匹配的成员', style: _peopleSub),
+      );
+    }
+    final grouped = _group == _Group.members;
+    final online = grouped
+        ? visible.where((m) => m.channel != null).toList()
+        : const <SpaceMember>[];
+    final others = grouped
+        ? visible.where((m) => m.channel == null).toList()
+        : visible;
+    final call = widget.call;
+    final order = <SpaceMember?>[
+      if (online.isNotEmpty) ...[null, ...online],
+      if (others.isNotEmpty) ...[if (grouped) null, ...others],
+    ];
+    Widget list(Map<String, RoomMemberView> live) => ListView.builder(
+      key: ValueKey(_group),
+      padding: const EdgeInsets.only(bottom: 14),
+      itemCount: order.length,
+      itemBuilder: (_, i) {
+        final person = order[i];
+        if (person == null) {
+          final active = online.isNotEmpty && i == 0;
+          return _section(
+            active ? '语音中' : '其他成员',
+            active ? online.length : others.length,
+            active,
+          );
+        }
+        return _person(person, live[person.participant]);
+      },
+    );
+    if (call == null || !online.any((m) => m.participant != null)) {
+      return list(const {});
+    }
+    // One snapshot per update. Never use a nickname, account or local RTT in
+    // place of the participant ID for this live session.
+    return ListenableBuilder(
+      listenable: call,
+      builder: (_, _) => list({
+        for (final person in call.members) person.participantId: person,
+      }),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final members = data.members.where((m) => !m.blocked);
-    final former = _group == _Group.former;
     final blocked = data.members.where((m) => m.blocked);
     final heading = switch (_group) {
       _Group.members => '成员 ${members.length}',
@@ -254,20 +483,21 @@ class _SpacePeopleState extends State<_SpacePeople> {
     };
     final visible = rows
         .where(
-          (person) =>
+          (p) =>
               _query.isEmpty ||
-              person.name.toLowerCase().contains(_query) ||
-              person.roles.any((role) => role.toLowerCase().contains(_query)),
+              p.name.toLowerCase().contains(_query) ||
+              p.roles.any((role) => role.toLowerCase().contains(_query)) ||
+              p.badge.toLowerCase().contains(_query),
         )
         .toList();
-    return ColoredBox(
-      color: _sidebar,
+    return Material(
+      color: _peopleBase,
       child: LayoutBuilder(
         builder: (context, box) => Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             Padding(
-              padding: const EdgeInsets.fromLTRB(14, 6, 6, 4),
+              padding: const EdgeInsets.fromLTRB(15, 10, 6, 6),
               child: Row(
                 children: [
                   Expanded(
@@ -279,11 +509,13 @@ class _SpacePeopleState extends State<_SpacePeople> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                           style: const TextStyle(
+                            fontSize: 14,
+                            color: moonlight,
                             fontWeight: FontWeight.w700,
-                            fontSize: 15,
                           ),
                         ),
-                        Text('累计 ${data.totalMembers} 人来过', style: _caption),
+                        const SizedBox(height: 2),
+                        Text('累计 ${data.totalMembers} 人来过', style: _peopleSub),
                       ],
                     ),
                   ),
@@ -291,11 +523,12 @@ class _SpacePeopleState extends State<_SpacePeople> {
                     PopupMenuButton<_Group>(
                       tooltip: '成员与来访记录',
                       initialValue: _group,
+                      color: channelBase,
                       onSelected: (group) => setState(() => _group = group),
                       icon: const Icon(
                         Icons.manage_history_rounded,
-                        size: 21,
-                        color: starlight,
+                        size: 20,
+                        color: workspaceSubtle,
                       ),
                       itemBuilder: (_) => [
                         PopupMenuItem(
@@ -315,41 +548,47 @@ class _SpacePeopleState extends State<_SpacePeople> {
                 ],
               ),
             ),
-            if (box.maxHeight > 220)
+            if (box.maxHeight > 214)
               Padding(
-                padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-                child: TextField(
+                padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
+                child: TextFormField(
                   key: const Key('space_member_search'),
-                  onChanged: (s) =>
-                      setState(() => _query = s.trim().toLowerCase()),
-                  style: const TextStyle(fontSize: 13),
-                  decoration: const InputDecoration(
+                  initialValue: _query,
+                  onChanged: (value) =>
+                      setState(() => _query = value.trim().toLowerCase()),
+                  style: const TextStyle(fontSize: 13, color: moonlight),
+                  cursorColor: const Color(0xffb6b9ff),
+                  decoration: InputDecoration(
                     hintText: '搜索成员或身份',
-                    isDense: true,
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 10,
-                      vertical: 10,
+                    fillColor: const Color(0xff17181e),
+                    filled: true,
+                    hintStyle: const TextStyle(
+                      fontSize: 12,
+                      color: workspaceSubtle,
                     ),
-                    prefixIcon: Icon(Icons.search_rounded, size: 18),
-                    prefixIconConstraints: BoxConstraints(minWidth: 36),
+                    enabledBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(7),
+                      borderSide: BorderSide.none,
+                    ),
+                    focusedBorder: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(7),
+                      borderSide: const BorderSide(color: linkPurple),
+                    ),
+                    isDense: true,
+                    contentPadding: const EdgeInsets.symmetric(
+                      horizontal: 8,
+                      vertical: 9,
+                    ),
+                    prefixIcon: const Icon(
+                      Icons.search_rounded,
+                      size: 17,
+                      color: workspaceSubtle,
+                    ),
+                    prefixIconConstraints: const BoxConstraints(minWidth: 34),
                   ),
                 ),
               ),
-            Expanded(
-              child: visible.isEmpty
-                  ? Center(
-                      child: Text(
-                        _query.isEmpty ? '暂无记录' : '没有匹配的成员',
-                        style: _caption,
-                      ),
-                    )
-                  : ListView.builder(
-                      key: ValueKey(_group),
-                      itemCount: visible.length,
-                      itemBuilder: (_, i) =>
-                          _person(visible[i], former: former),
-                    ),
-            ),
+            Expanded(child: _rows(visible)),
           ],
         ),
       ),

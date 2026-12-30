@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -11,6 +13,9 @@ import '../../platform/platform_bridge.dart';
 import '../desktop_frame.dart';
 import '../dream_ui.dart';
 import '../room/space_panel.dart';
+import '../room/room_page.dart';
+import '../room/voice_dock.dart';
+import 'server_rail.dart';
 import '../settings/settings_page.dart';
 import '../update/update_dialog.dart';
 
@@ -43,11 +48,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     lobby.addListener(_onReady);
+    _moveCheck = Timer.periodic(
+      const Duration(seconds: 4),
+      (_) => unawaited(_watchCall()),
+    );
     WidgetsBinding.instance.addPostFrameCallback((_) => _onReady());
   }
 
   @override
   void dispose() {
+    _moveCheck?.cancel();
     lobby.removeListener(_onReady);
     WidgetsBinding.instance.removeObserver(this);
     _nickname.dispose();
@@ -57,6 +67,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   void _onReady() {
     if (!mounted || !room.initialized || lobby.busy) return;
+    final scope = lobby.signedIn ? lobby.accountScope : null;
+    if (scope != _signedAccount) {
+      // Keep the account suffix visible after switching between saved logins.
+      final changedAccount = scope != null && _signedAccount != null;
+      _signedAccount = scope;
+      _chats.clear();
+      _browsing = !changedAccount && lobby.pendingCode == null ? null : '';
+    }
     if (_loginEndpoint != lobby.endpoint || lobby.savedName != null) {
       _loginEndpoint = lobby.endpoint;
       _betaCode.clear();
@@ -204,6 +222,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     } else {
       await lobby.join(values.$1, password: values.$3);
     }
+    if (mounted && lobby.error == null && lobby.spaces.isNotEmpty) {
+      _browse(lobby.spaces.first);
+    }
   }
 
   Future<void> _talk(Space space) async {
@@ -213,16 +234,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final generation = room.callGeneration;
     try {
       final detail = await client.detail();
-      final channel = detail.channels.where((c) => c.isDefault && !c.isText).firstOrNull;
-      if (!mounted || generation != room.callGeneration || !lobby.signedIn) return;
-      if (channel == null || !channel.allowed) {
-        message('默认语音频道暂不可进，请在频道列表选择其他频道。');
-        await showSpacePanel(context, lobby, space);
+      final channel = detail.channels
+          .where((c) => c.isDefault && !c.isText)
+          .firstOrNull;
+      if (!mounted || generation != room.callGeneration || !lobby.signedIn) {
         return;
       }
-      if (!channel.unlocked && !await authorizeVoiceChannel(context, client, channel)) return;
-      if (!mounted || generation != room.callGeneration || !lobby.signedIn) return;
-      await lobby.voice(space, channel: channel.id);
+      if (channel == null || !channel.allowed) {
+        message('默认语音频道暂不可进，请在频道列表选择其他频道。');
+        _browse(space);
+        return;
+      }
+      if (!channel.unlocked &&
+          !await authorizeVoiceChannel(context, client, channel)) {
+        return;
+      }
+      if (!mounted || generation != room.callGeneration || !lobby.signedIn) {
+        return;
+      }
+      _browse(space);
+      _chats[space.id] = channel.id;
+      await _joinVoice(space, channel.id);
     } catch (e) {
       if (mounted) message(spaceError(e));
     } finally {
@@ -246,10 +278,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           await lobby.rotate(s);
         }
       case 'delete':
-        if (s.owner && await confirmDeleteSpace(context, lobby.access(s)) && mounted) {
-          await lobby.refresh();
+        if (s.owner &&
+            await confirmDeleteSpace(context, lobby.access(s)) &&
+            mounted) {
+          await lobby.refreshMemberships();
         }
       case 'leave':
+        if (room.isInRoom) {
+          message('请先断开语音，再退出服务器。');
+          return;
+        }
         if (await _confirm('退出「${s.name}」？', '下次加入需要重新获取邀请。', '退出') &&
             mounted) {
           await lobby.leave(s);
@@ -264,17 +302,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     hint: '输入 DLR 开头的恢复码',
     private: true,
     paste: true,
-    submit: (code, _) => lobby.recover(code, confirm: (preview) async {
-      if (!mounted) return false;
-      final first = preview.firstSpace;
-      return _confirm(
-        '切换到这个账号？',
-        '${preview.nickname} · 尾号 ${preview.suffix}\n'
-        '已加入 ${preview.spaceCount} 个服务器${first == null ? '' : '，包括「$first」'}。\n\n'
-        '当前账号会留在本机，可点头像切回。两个账号的小队不会合并。',
-        '确认切换',
-      );
-    }),
+    submit: (code, _) => lobby.recover(
+      code,
+      confirm: (preview) async {
+        if (!mounted) return false;
+        final first = preview.firstSpace;
+        return _confirm(
+          '切换到这个账号？',
+          '${preview.nickname} · 尾号 ${preview.suffix}\n'
+              '已加入 ${preview.spaceCount} 个服务器${first == null ? '' : '，包括「$first」'}。\n\n'
+              '当前账号会留在本机，可点头像切回。两个账号的小队不会合并。',
+          '确认切换',
+        );
+      },
+    ),
   );
 
   Widget _existingLoginButton() => TextButton.icon(
@@ -297,7 +338,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               '生成新的账号恢复码？',
               '在自己的另一台设备上选“登录已有账号”，输入这里生成的恢复码。它可以反复登录，请严格保密。生成新码后，旧码立即失效，已登录设备不受影响。',
               '生成恢复码',
-            ) || !mounted) {
+            ) ||
+            !mounted) {
           return;
         }
         final code = await lobby.rotateRecovery();
@@ -313,12 +355,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  if (lobby.accountSuffix != null) Text('账号尾号 ${lobby.accountSuffix}'),
+                  if (lobby.accountSuffix != null)
+                    Text('账号尾号 ${lobby.accountSuffix}'),
                   const Text('仅显示这一次，可以反复使用。拿到它的人就能登录你的账号。请私下保存，千万别当成邀请码发给朋友。'),
                   const SizedBox(height: 20),
                   SelectableText(
                     code,
-                    style: const TextStyle(color: dreamMint, fontSize: 18, fontFamily: 'monospace'),
+                    style: const TextStyle(
+                      color: dreamMint,
+                      fontSize: 18,
+                      fontFamily: 'monospace',
+                    ),
                   ),
                 ],
               ),
@@ -344,7 +391,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               '退出登录？',
               lobby.deviceLogin
                   ? '只会移除这个账号在本机的登录。为免丢失账号，请先私下保存恢复码。登录其他账号可直接选“登录已有账号”，不用退出。'
-                  : lobby.local ? '退出后无法用同一昵称找回账号。临时离开请直接关闭应用。' : '这台设备将不再记住本次登录。',
+                  : lobby.local
+                  ? '退出后无法用同一昵称找回账号。临时离开请直接关闭应用。'
+                  : '这台设备将不再记住本次登录。',
               '退出登录',
             ) &&
             mounted) {
@@ -374,7 +423,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         body: SafeArea(
           child: LayoutBuilder(
             builder: (_, bounds) =>
-                lobby.signedIn ? _dashboard(bounds.maxWidth) : _welcome(bounds),
+                lobby.signedIn ? _workspace(bounds) : _welcome(bounds),
           ),
         ),
       ),
@@ -394,7 +443,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             borderRadius: BorderRadius.circular(12),
             child: ListTile(
               leading: const Icon(Icons.info_outline_rounded, color: dreamMint),
-              title: Text(notice, style: const TextStyle(color: moonlight, fontSize: 14)),
+              title: Text(
+                notice,
+                style: const TextStyle(color: moonlight, fontSize: 14),
+              ),
               trailing: IconButton(
                 onPressed: room.clearMessages,
                 icon: const Icon(Icons.close_rounded, size: 18),
@@ -499,57 +551,25 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _topActions({bool signed = false}) {
-    final name = lobby.savedName ?? '';
-    return Row(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        if (room.bridge.profileId != 'default')
-          Flexible(
-            child: Text(
-              'Profile: ${room.bridge.profileId}',
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(fontSize: 12, color: starlight),
-            ),
+  Widget _topActions() => Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      if (room.bridge.profileId != 'default')
+        Flexible(
+          child: Text(
+            'Profile: ${room.bridge.profileId}',
+            maxLines: 1,
+            overflow: TextOverflow.ellipsis,
+            style: const TextStyle(fontSize: 12, color: starlight),
           ),
-        if (signed)
-          IconButton(
-            tooltip: '刷新服务器',
-            onPressed: lobby.busy ? null : lobby.refresh,
-            icon: const Icon(Icons.refresh_rounded, size: 21, color: starlight),
-          ),
-        IconButton(
-          tooltip: '设置与更新',
-          onPressed: _settings,
-          icon: const Icon(Icons.settings_outlined, size: 21, color: moonlight),
         ),
-        if (signed)
-          PopupMenuButton<String>(
-            tooltip: '个人资料',
-            enabled: !lobby.busy,
-            onSelected: _accountAction,
-            itemBuilder: (_) => [
-              const PopupMenuItem(value: 'rename', child: Text('修改昵称')),
-              if (lobby.deviceLogin) ...[
-                const PopupMenuItem(value: 'recovery', child: Text('账号恢复码')),
-                const PopupMenuItem(value: 'existing', child: Text('登录已有账号')),
-                for (final (i, name) in lobby.savedAccounts.indexed)
-                  PopupMenuItem(
-                    value: 'back:$i',
-                    child: Text('切回 $name', maxLines: 2, overflow: TextOverflow.ellipsis),
-                  ),
-              ],
-              const PopupMenuItem(value: 'logout', child: Text('退出登录')),
-            ],
-            child: Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
-              child: DreamAvatar(name, size: 33),
-            ),
-          ),
-      ],
-    );
-  }
+      IconButton(
+        tooltip: '设置与更新',
+        onPressed: _settings,
+        icon: const Icon(Icons.settings_outlined, size: 21, color: moonlight),
+      ),
+    ],
+  );
 
   Widget _welcome(BoxConstraints bounds) {
     final wide = bounds.maxWidth >= 740;
@@ -710,7 +730,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (busy || !room.initialized)
           const Text('正在连接托梦…', style: TextStyle(color: starlight))
         else if (lobby.endpoint.isEmpty && !lobby.fixedService)
-          const Text('还没有连接服务。请粘贴好友发来的完整邀请链接，或安装官方最新版。', style: TextStyle(color: starlight))
+          const Text(
+            '还没有连接服务。请粘贴好友发来的完整邀请链接，或安装官方最新版。',
+            style: TextStyle(color: starlight),
+          )
         else
           OutlinedButton.icon(
             onPressed: lobby.retryConnection,
@@ -768,7 +791,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           for (final (i, name) in lobby.savedAccounts.indexed)
             TextButton(
               onPressed: busy ? null : () => lobby.switchBack(i),
-              child: Text('切回 $name', maxLines: 2, overflow: TextOverflow.ellipsis),
+              child: Text(
+                '切回 $name',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
+              ),
             ),
         ],
         TextButton(
@@ -926,226 +953,290 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     ];
   }
 
-  Widget _dashboard(double width) {
-    final wide = width >= 760;
-    final busy = lobby.busy || room.isBusy || _checkingVoice;
-    final name = lobby.savedName ?? '';
-    final inset = wide ? 36.0 : 16.0;
-    final spaces = lobby.spaces;
-    return Align(
-      alignment: Alignment.topCenter,
-      child: ConstrainedBox(
-        constraints: const BoxConstraints(maxWidth: 1160),
-        child: Column(
+  String? _browsing;
+  Object? _signedAccount;
+  bool _switchingCall = false;
+  final Map<String, String> _chats = {};
+  int _openSignal = 0;
+  Timer? _moveCheck;
+  bool _checkingMove = false;
+
+  void _browse(Space? space) {
+    if (!mounted) return;
+    setState(() => _browsing = space?.id ?? '');
+  }
+
+  Space? get _selectedSpace {
+    final all = lobby.spaces;
+    if (_browsing == '') return null;
+    return all.where((s) => s.id == _browsing).firstOrNull ?? all.firstOrNull;
+  }
+
+  Future<void> _joinVoice(Space space, String channel) async {
+    if (!mounted || _switchingCall || lobby.busy || room.isBusy) return;
+    _switchingCall = true;
+    try {
+      if (room.isInRoom) {
+        if (lobby.activeSpace?.id == space.id) {
+          if (lobby.activeChannel != channel) {
+            await lobby.switchChannel(channel);
+          }
+          return;
+        }
+        final generation = room.callGeneration;
+        if (!await _confirm(
+          '切换语音服务器？',
+          '将离开当前语音，前往「${space.name}」。切换后先保持闭麦。',
+          '切换',
+        )) {
+          return;
+        }
+        if (!mounted || room.callGeneration != generation || !lobby.signedIn) {
+          return;
+        }
+        final deaf = room.isDeafened;
+        await room.leaveRoom();
+        if (!mounted ||
+            room.voiceReplaced ||
+            !lobby.signedIn ||
+            room.callGeneration != generation + 1) {
+          return;
+        }
+        await lobby.voice(space, channel: channel, muted: true, deafened: deaf);
+      } else {
+        await lobby.voice(space, channel: channel);
+      }
+    } finally {
+      _switchingCall = false;
+    }
+  }
+
+  // Keep watching the connected server even when a different one is on screen.
+  Future<void> _watchCall() async {
+    if (!mounted ||
+        !room.isSpaceCall ||
+        _checkingMove ||
+        _switchingCall ||
+        lobby.busy ||
+        room.isBusy) {
+      return;
+    }
+    final active = lobby.activeSpace;
+    if (active == null || _selectedSpace?.id == active.id) return;
+    _checkingMove = true;
+    final generation = room.callGeneration;
+    try {
+      final data = await active.detail();
+      if (mounted && generation == room.callGeneration) {
+        await _followMove(active.id, data);
+      }
+    } on ApiException catch (e) {
+      if (mounted &&
+          generation == room.callGeneration &&
+          [401, 403, 404].contains(e.statusCode)) {
+        await _lostVoiceSpace();
+      }
+    } catch (_) {
+      // The RTC connection and its own liveness checks continue independently.
+    } finally {
+      _checkingMove = false;
+    }
+  }
+
+  Future<void> _lostVoiceSpace() async {
+    await room.leaveRoom(notice: '已失去访问权限，请刷新服务器列表。');
+    if (mounted && lobby.signedIn) await lobby.refresh();
+  }
+
+  Future<void> _followMove(String id, SpaceDetail data) async {
+    if (!room.isSpaceCall ||
+        lobby.activeSpace?.id != id ||
+        lobby.busy ||
+        room.isBusy ||
+        _switchingCall ||
+        room.connectionPhase != RoomConnectionPhase.connected) {
+      return;
+    }
+    final me = data.me;
+    if (me == null ||
+        me.participant != room.session?.participantId ||
+        me.pending == null) {
+      return;
+    }
+    final target = data.channels.where((c) => c.id == me.pending).firstOrNull;
+    if (target == null ||
+        target.isText ||
+        !target.unlocked ||
+        !target.allowed) {
+      return;
+    }
+    await lobby.switchChannel(target.id, moved: true);
+  }
+
+  Widget _rail({bool small = false, VoidCallback? close}) => ServerRail(
+    spaces: lobby.spaces,
+    small: small,
+    selected: _selectedSpace?.id,
+    connected: room.isSpaceCall ? lobby.activeSpace?.id : null,
+    onSelect: (s) {
+      close?.call();
+      _browse(s);
+    },
+    create: () {
+      close?.call();
+      _create();
+    },
+    join: () {
+      close?.call();
+      _join();
+    },
+    settings: () {
+      close?.call();
+      _settings();
+    },
+  );
+
+  void _openActive() {
+    final target = lobby.spaces
+        .where((s) => s.id == lobby.activeSpace?.id)
+        .firstOrNull;
+    if (target == null) return;
+    _chats[target.id] = lobby.activeChannel;
+    _browse(target);
+    _openSignal++;
+  }
+
+  Widget _callDock(bool compact) => WorkspaceVoiceDock(
+    room: room,
+    serverName: lobby.activeSpace?.name ?? '',
+    channelName: room.session?.roomName ?? '语音频道',
+    openNetwork: () => showVoiceNetwork(context, room, _settings),
+    openSettings: _settings,
+    openVoice: _openActive,
+    compact: compact,
+  );
+
+  Widget _workspace(BoxConstraints bounds) {
+    final selected = _selectedSpace;
+    final live = room.isInRoom && room.isSpaceCall;
+    final here =
+        live && selected != null && lobby.activeSpace?.id == selected.id;
+    final notices = _notices();
+    final dashboard = selected == null;
+    final content = dashboard
+        ? _dashboard(bounds.maxWidth)
+        : SpacePanelView(
+            key: ValueKey((lobby.accountScope, selected.id)),
+            voiceRequest: _openSignal,
+            client: lobby.access(selected),
+            current: here ? lobby.activeChannel : null,
+            call: here ? room : null,
+            initialChannel: _chats[selected.id],
+            onChat: (id) => _chats[selected.id] = id,
+            rail: (small, close) => _rail(small: small, close: close),
+            onJoin: (id) => _joinVoice(selected, id),
+            onDetail: (data) => _followMove(selected.id, data),
+            lostVoice: _lostVoiceSpace,
+            onHome: () => _browse(null),
+            onChanged: () => lobby.refreshMemberships(),
+            onDeleted: () async {
+              _browse(null);
+              await lobby.refreshMemberships();
+            },
+            onServerAction: (value) => _spaceAction(selected, value),
+            personal: !live ? _profilePanel() : null,
+            dock: live ? _callDock : null,
+          );
+    final page = Column(
+      children: [
+        if (!dashboard && notices.isNotEmpty && bounds.maxHeight > 350)
+          ConstrainedBox(
+            constraints: BoxConstraints(maxHeight: bounds.maxHeight * .25),
+            child: SingleChildScrollView(
+              child: Padding(
+                padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
+                child: Column(children: notices),
+              ),
+            ),
+          ),
+        Expanded(child: content),
+      ],
+    );
+
+    // Tie the notice to this room's lifetime. A disconnect removes it
+    // immediately and can never leave a dialog over the next room.
+    return Stack(
+      fit: StackFit.expand,
+      children: [
+        page,
+        if (live &&
+            lobby.firstVoiceMuted &&
+            room.connectionPhase == RoomConnectionPhase.connected) ...[
+          const ModalBarrier(dismissible: false, color: Color(0xb3070d1c)),
+          AlertDialog(
+            key: const Key('first_voice_notice'),
+            scrollable: true,
+            icon: const Icon(Icons.mic_off_rounded, size: 38, color: dreamMint),
+            title: const Text('首次进服，已为你闭麦'),
+            content: Text(
+              '你已进入「${lobby.activeSpace?.name ?? '服务器'}」。现在可以听到大家说话，其他人听不到你。准备好后，点下方的麦克风按钮解除静音。',
+            ),
+            actions: [
+              FilledButton(
+                onPressed: lobby.acknowledgeFirstVoice,
+                child: const Text('知道了，保持闭麦'),
+              ),
+            ],
+          ),
+        ],
+      ],
+    );
+  }
+
+  Widget _profilePanel() {
+    final nickname = lobby.savedName ?? room.settings.nickname;
+    return Material(
+      color: const Color(0xff18191e),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(9, 7, 5, 7),
+        child: Row(
           children: [
-            Padding(
-              padding: EdgeInsets.fromLTRB(inset, 9, inset - 6, 10),
-              child: Row(
+            _accountMenu(nickname),
+            const SizedBox(width: 5),
+            Expanded(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  _brand(compact: !wide),
-                  Expanded(
-                    child: Align(
-                      alignment: Alignment.centerRight,
-                      child: _topActions(signed: true),
+                  Text(
+                    nickname,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: const TextStyle(
+                      fontWeight: FontWeight.w700,
+                      fontSize: 14,
                     ),
+                  ),
+                  const Row(
+                    children: [
+                      Icon(Icons.circle, size: 9, color: voiceGreen),
+                      SizedBox(width: 5),
+                      Text(
+                        '在线',
+                        style: TextStyle(fontSize: 11, color: workspaceSubtle),
+                      ),
+                    ],
                   ),
                 ],
               ),
             ),
-            Expanded(
-              child: SingleChildScrollView(
-                padding: EdgeInsets.fromLTRB(inset, wide ? 14 : 4, inset, 24),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    ..._notices(),
-                    ClipRRect(
-                      borderRadius: BorderRadius.circular(20),
-                      child: Stack(
-                        children: [
-                          const Positioned.fill(
-                            child: NightScene(banner: true),
-                          ),
-                          if (!wide)
-                            const Positioned.fill(
-                              child: DecoratedBox(
-                                decoration: BoxDecoration(
-                                  gradient: LinearGradient(
-                                    begin: Alignment.topCenter,
-                                    end: Alignment.bottomCenter,
-                                    colors: [
-                                      Colors.transparent,
-                                      Color(0x960B1120),
-                                    ],
-                                  ),
-                                ),
-                              ),
-                            ),
-                          Padding(
-                            padding: EdgeInsets.all(wide ? 22 : 18),
-                            child: Column(
-                              crossAxisAlignment: CrossAxisAlignment.start,
-                              children: [
-                                FractionallySizedBox(
-                                  widthFactor: wide ? .62 : .86,
-                                  child: Text(
-                                    '你好，$name',
-                                    maxLines: 1,
-                                    overflow: TextOverflow.ellipsis,
-                                    style: TextStyle(
-                                      color: moonlight,
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: wide ? 27 : 22,
-                                    ),
-                                  ),
-                                ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  lobby.accountSuffix != null
-                                      ? '账号尾号 ${lobby.accountSuffix}'
-                                      : wide ? '建个小队，或者用朋友的邀请加入。' : '今天和谁一起开麦？',
-                                  style: const TextStyle(
-                                    color: Color(0xFFCFD9F0),
-                                    fontSize: 13,
-                                  ),
-                                ),
-                                const SizedBox(height: 16),
-                                Wrap(
-                                  spacing: 10,
-                                  runSpacing: 10,
-                                  children: [
-                                    FilledButton.icon(
-                                      key: const Key('create_room_button'),
-                                      onPressed: busy ? null : _create,
-                                      icon: const Icon(
-                                        Icons.add_rounded,
-                                        size: 19,
-                                      ),
-                                      style: FilledButton.styleFrom(
-                                        backgroundColor: dreamMint,
-                                        foregroundColor: const Color(
-                                          0xFF093333,
-                                        ),
-                                        minimumSize: const Size(0, 44),
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: wide ? 19 : 11,
-                                        ),
-                                      ),
-                                      label: const Text('创建服务器'),
-                                    ),
-                                    FilledButton.icon(
-                                      key: const Key('join_room_button'),
-                                      onPressed: busy ? null : _join,
-                                      icon: const Icon(
-                                        Icons.login_rounded,
-                                        size: 18,
-                                      ),
-                                      style: FilledButton.styleFrom(
-                                        backgroundColor: const Color(
-                                          0xFF273A59,
-                                        ),
-                                        foregroundColor: moonlight,
-                                        minimumSize: const Size(0, 44),
-                                        padding: EdgeInsets.symmetric(
-                                          horizontal: wide ? 19 : 11,
-                                        ),
-                                      ),
-                                      label: const Text('加入服务器'),
-                                    ),
-                                  ],
-                                ),
-                              ],
-                            ),
-                          ),
-                        ],
-                      ),
-                    ),
-                    if (lobby.pendingCode != null)
-                      ListTile(
-                        leading: const Icon(Icons.mail_outline),
-                        title: const Text('你有一份待确认的邀请'),
-                        trailing: const Icon(Icons.chevron_right),
-                        onTap: busy ? null : _join,
-                      ),
-                    const SizedBox(height: 28),
-                    Row(
-                      children: [
-                        const Text(
-                          '我的服务器',
-                          style: TextStyle(
-                            fontWeight: FontWeight.w700,
-                            fontSize: 20,
-                            color: moonlight,
-                          ),
-                        ),
-                        const SizedBox(width: 10),
-                        Text(
-                          '${spaces.length}',
-                          style: const TextStyle(
-                            color: starlight,
-                            fontWeight: FontWeight.w600,
-                            fontSize: 16,
-                          ),
-                        ),
-                      ],
-                    ),
-                    const SizedBox(height: 16),
-                    if (spaces.isEmpty)
-                      Padding(
-                        padding: const EdgeInsets.symmetric(vertical: 22),
-                        child: Column(
-                          children: [
-                            const Icon(
-                              Icons.headphones_rounded,
-                              size: 42,
-                              color: dreamLilac,
-                            ),
-                            const SizedBox(height: 16),
-                            const Text(
-                              '还没有加入服务器',
-                              style: TextStyle(
-                                fontSize: 17,
-                                color: moonlight,
-                                fontWeight: FontWeight.w600,
-                              ),
-                            ),
-                            const SizedBox(height: 6),
-                            Text(
-                              lobby.deviceLogin
-                                  ? '其他设备上有小队？核对账号尾号，或用那台设备上的恢复码登录。'
-                                  : '加入后，小队会一直保留在这里。',
-                              textAlign: TextAlign.center,
-                              style: const TextStyle(color: starlight),
-                            ),
-                            if (lobby.deviceLogin) _existingLoginButton(),
-                          ],
-                        ),
-                      )
-                    else
-                      Material(
-                        color: nightPanel,
-                        shape: RoundedRectangleBorder(
-                          side: const BorderSide(color: nightLine),
-                          borderRadius: BorderRadius.circular(18),
-                        ),
-                        clipBehavior: Clip.antiAlias,
-                        child: Column(
-                          children: [
-                            for (final s in spaces) ...[
-                              if (s != spaces.first)
-                                const Divider(
-                                  height: 1,
-                                  indent: 18,
-                                  endIndent: 18,
-                                  color: nightLine,
-                                ),
-                              _space(s, wide, busy),
-                            ],
-                          ],
-                        ),
-                      ),
-                  ],
-                ),
+            IconButton(
+              tooltip: '语音设置',
+              onPressed: _settings,
+              icon: const Icon(
+                Icons.tune_rounded,
+                size: 19,
+                color: workspaceSubtle,
               ),
             ),
           ],
@@ -1154,8 +1245,203 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
+  Widget _accountMenu(String name) => PopupMenuButton<String>(
+    tooltip: '个人资料',
+    enabled: !lobby.busy && !room.isInRoom,
+    onSelected: _accountAction,
+    itemBuilder: (_) => [
+      const PopupMenuItem(value: 'rename', child: Text('修改昵称')),
+      if (lobby.deviceLogin) ...[
+        const PopupMenuItem(value: 'recovery', child: Text('账号恢复码')),
+        const PopupMenuItem(value: 'existing', child: Text('登录已有账号')),
+        for (final (i, name) in lobby.savedAccounts.indexed)
+          PopupMenuItem(
+            value: 'back:$i',
+            child: Text(
+              '切回 $name',
+              maxLines: 2,
+              overflow: TextOverflow.ellipsis,
+            ),
+          ),
+      ],
+      const PopupMenuItem(value: 'logout', child: Text('退出登录')),
+    ],
+    child: Padding(
+      padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
+      child: DreamAvatar(name, size: 33),
+    ),
+  );
+
+  Widget _dashboard(double width) {
+    final wide = width >= 810;
+    final busy = lobby.busy || room.isBusy || _checkingVoice;
+    final name = lobby.savedName ?? room.settings.nickname;
+    final live = room.isInRoom && room.isSpaceCall;
+    return ColoredBox(
+      color: conversationBase,
+      child: Row(
+        children: [
+          _rail(small: width < 620),
+          Expanded(
+            child: Column(
+              children: [
+                Material(
+                  color: channelBase,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(15, 4, 6, 4),
+                    child: Row(
+                      children: [
+                        const Expanded(
+                          child: Text(
+                            '我的服务器',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(
+                              fontSize: 17,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                        ),
+                        IconButton(
+                          onPressed: busy ? null : lobby.refreshMemberships,
+                          icon: const Icon(Icons.refresh_rounded, size: 20),
+                          tooltip: '刷新服务器',
+                        ),
+                        _accountMenu(name),
+                      ],
+                    ),
+                  ),
+                ),
+                Expanded(
+                  child: ListView(
+                    padding: EdgeInsets.symmetric(
+                      horizontal: wide ? 27 : 12,
+                      vertical: 17,
+                    ),
+                    children: [
+                      ..._notices(),
+                      Wrap(
+                        alignment: WrapAlignment.spaceBetween,
+                        crossAxisAlignment: WrapCrossAlignment.center,
+                        runSpacing: 12,
+                        spacing: 12,
+                        children: [
+                          Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                name,
+                                style: const TextStyle(
+                                  fontSize: 20,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              if (lobby.accountSuffix != null)
+                                Text(
+                                  '账号尾号 ${lobby.accountSuffix}',
+                                  style: const TextStyle(
+                                    fontSize: 12,
+                                    color: workspaceSubtle,
+                                  ),
+                                ),
+                            ],
+                          ),
+                          Wrap(
+                            spacing: 7,
+                            runSpacing: 7,
+                            children: [
+                              FilledButton.icon(
+                                key: const Key('create_room_button'),
+                                onPressed: busy ? null : _create,
+                                icon: const Icon(Icons.add_rounded, size: 17),
+                                label: const Text('创建服务器'),
+                                style: FilledButton.styleFrom(
+                                  backgroundColor: linkPurple,
+                                  foregroundColor: Colors.white,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                  ),
+                                  minimumSize: const Size(0, 38),
+                                ),
+                              ),
+                              TextButton.icon(
+                                key: const Key('join_room_button'),
+                                onPressed: busy ? null : _join,
+                                icon: const Icon(Icons.login_rounded, size: 17),
+                                label: const Text('加入服务器'),
+                                style: TextButton.styleFrom(
+                                  backgroundColor: workspaceLine,
+                                  foregroundColor: moonlight,
+                                  padding: const EdgeInsets.symmetric(
+                                    horizontal: 11,
+                                  ),
+                                  minimumSize: const Size(0, 38),
+                                ),
+                              ),
+                            ],
+                          ),
+                        ],
+                      ),
+                      if (lobby.pendingCode != null)
+                        ListTile(
+                          leading: const Icon(Icons.mail_outline),
+                          title: const Text('你有一份待确认的邀请'),
+                          onTap: busy ? null : _join,
+                        ),
+                      const SizedBox(height: 22),
+                      for (final s in lobby.spaces) ...[
+                        const Divider(height: 1, color: workspaceLine),
+                        Material(
+                          color: Colors.transparent,
+                          child: InkWell(
+                            onTap: () => _browse(s),
+                            child: _space(s, wide, busy),
+                          ),
+                        ),
+                      ],
+                      if (lobby.spaces.isEmpty)
+                        Padding(
+                          padding: const EdgeInsets.symmetric(vertical: 45),
+                          child: Column(
+                            children: [
+                              const Icon(
+                                Icons.headphones_rounded,
+                                size: 46,
+                                color: dreamLilac,
+                              ),
+                              const SizedBox(height: 18),
+                              const Text(
+                                '还没有加入服务器',
+                                style: TextStyle(
+                                  fontSize: 17,
+                                  fontWeight: FontWeight.w700,
+                                ),
+                              ),
+                              const SizedBox(height: 8),
+                              const Text(
+                                '创建一个服务器，或输入朋友给你的加入 ID。',
+                                textAlign: TextAlign.center,
+                                style: TextStyle(color: workspaceSubtle),
+                              ),
+                              if (lobby.deviceLogin) _existingLoginButton(),
+                            ],
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                if (live) _callDock(true),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _space(Space s, bool wide, bool busy) {
-    void open() => showSpacePanel(context, lobby, s);
+    void open() => _browse(s);
     final channels = OutlinedButton.icon(
       onPressed: busy ? null : open,
       icon: const Icon(Icons.tag_rounded, size: 17),
@@ -1163,7 +1449,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       style: OutlinedButton.styleFrom(
         padding: const EdgeInsets.symmetric(horizontal: 10),
         foregroundColor: dreamLilac,
-        minimumSize: const Size(0,42),
+        minimumSize: const Size(0, 42),
       ),
     );
     final details = Row(
@@ -1171,7 +1457,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         InkWell(
           borderRadius: BorderRadius.circular(30),
           onTap: busy ? null : open,
-          child: DreamAvatar(s.name, size: wide ? 49 : 42),
+          child: ServerMark(space: s, size: wide ? 46 : 36),
         ),
         const SizedBox(width: 12),
         Expanded(
@@ -1180,21 +1466,44 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             children: [
               InkWell(
                 onTap: busy ? null : open,
-                child: Row(children: [
-                  if (s.locked) const Padding(
-                    padding: EdgeInsets.only(right: 5),
-                    child: Tooltip(message: '加入需密码',child: Icon(Icons.lock_rounded,size: 16,color: dreamLilac)),
-                  ),
-                  Flexible(child: Text(
-                    s.name, maxLines: 1, overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(fontSize: 17, color: moonlight, fontWeight: FontWeight.w700),
-                  )),
-                ]),
+                child: Row(
+                  children: [
+                    if (s.locked)
+                      const Padding(
+                        padding: EdgeInsets.only(right: 5),
+                        child: Tooltip(
+                          message: '加入需密码',
+                          child: Icon(
+                            Icons.lock_rounded,
+                            size: 16,
+                            color: dreamLilac,
+                          ),
+                        ),
+                      ),
+                    Flexible(
+                      child: Text(
+                        s.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontSize: 17,
+                          color: moonlight,
+                          fontWeight: FontWeight.w700,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
               ),
               const SizedBox(height: 4),
               Text(
-                '${s.members} 位成员 · 累计 ${s.totalMembers} 人${s.owner ? ' · 房主' : s.admin ? ' · 管理员' : ''}',
-                maxLines: 2, overflow: TextOverflow.ellipsis,
+                '${s.members} 位成员 · 累计 ${s.totalMembers} 人${s.owner
+                    ? ' · 房主'
+                    : s.admin
+                    ? ' · 管理员'
+                    : ''}',
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12, color: starlight),
               ),
               if (wide && s.invite != null) _joinId(s, busy),
@@ -1215,7 +1524,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ],
         if (s.owner) ...[
           const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
-          const PopupMenuItem(value: 'delete', child: Text('删除服务器',style:TextStyle(color:dreamCoral))),
+          const PopupMenuItem(
+            value: 'delete',
+            child: Text('删除服务器', style: TextStyle(color: dreamCoral)),
+          ),
         ] else
           const PopupMenuItem(value: 'leave', child: Text('退出服务器')),
       ],
@@ -1250,10 +1562,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 Expanded(child: details),
                 channels,
                 const SizedBox(width: 10),
-                if (s.invite != null) ...[
-                  invite,
-                  const SizedBox(width: 12),
-                ],
+                if (s.invite != null) ...[invite, const SizedBox(width: 12)],
                 talk,
                 const SizedBox(width: 4),
                 menu,
@@ -1268,10 +1577,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     menu,
                   ],
                 ),
-                if (s.invite != null) Align(
-                  alignment: Alignment.centerLeft,
-                  child: _joinId(s, busy),
-                ),
+                if (s.invite != null)
+                  Align(
+                    alignment: Alignment.centerLeft,
+                    child: _joinId(s, busy),
+                  ),
                 const SizedBox(height: 12),
                 Row(
                   children: [
@@ -1300,14 +1610,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           borderRadius: BorderRadius.circular(8),
           child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 10),
-            child: Row(mainAxisSize: MainAxisSize.min, children: [
-              const Text('加入 ID', style: TextStyle(color: Color(0xFFB2DED9), fontSize: 12)),
-              const SizedBox(width: 9),
-              Flexible(child: FittedBox(fit: BoxFit.scaleDown,child: Text(space.invite!,
-                style: const TextStyle(fontFeatures:[FontFeature.tabularFigures()], fontWeight: FontWeight.w800, letterSpacing: .7, color: dreamMint, fontSize: 14)))),
-              const SizedBox(width: 9),
-              const Icon(Icons.copy_rounded, size: 15, color: dreamMint),
-            ]),
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                const Text(
+                  '加入 ID',
+                  style: TextStyle(color: Color(0xFFB2DED9), fontSize: 12),
+                ),
+                const SizedBox(width: 9),
+                Flexible(
+                  child: FittedBox(
+                    fit: BoxFit.scaleDown,
+                    child: Text(
+                      space.invite!,
+                      style: const TextStyle(
+                        fontFeatures: [FontFeature.tabularFigures()],
+                        fontWeight: FontWeight.w800,
+                        letterSpacing: .7,
+                        color: dreamMint,
+                        fontSize: 14,
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 9),
+                const Icon(Icons.copy_rounded, size: 15, color: dreamMint),
+              ],
+            ),
           ),
         ),
       ),
@@ -1373,8 +1702,11 @@ class _EntryDialogState extends State<_EntryDialog> {
             controller: _value,
             autofocus: true,
             textInputAction: widget.secret || widget.serverPassword
-                ? TextInputAction.next : TextInputAction.done,
-            onSubmitted: widget.secret || widget.serverPassword ? null : (_) => _submit(),
+                ? TextInputAction.next
+                : TextInputAction.done,
+            onSubmitted: widget.secret || widget.serverPassword
+                ? null
+                : (_) => _submit(),
             decoration: InputDecoration(
               labelText: widget.label,
               hintText: widget.hint,
@@ -1404,7 +1736,9 @@ class _EntryDialogState extends State<_EntryDialog> {
             TextField(
               controller: _secret,
               obscureText: true,
-              textInputAction: widget.serverPassword ? TextInputAction.next : TextInputAction.done,
+              textInputAction: widget.serverPassword
+                  ? TextInputAction.next
+                  : TextInputAction.done,
               onSubmitted: widget.serverPassword ? null : (_) => _submit(),
               decoration: const InputDecoration(labelText: '创建口令'),
             ),

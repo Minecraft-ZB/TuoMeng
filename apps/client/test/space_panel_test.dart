@@ -90,6 +90,10 @@ class _SpaceApi extends TuoMengApiClient {
 
 class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
   @override
+  int get callGeneration => 1;
+  @override
+  List<RoomMemberView> get members => const [];
+  @override
   bool get isInRoom => true;
   @override
   bool isDeafened = false;
@@ -351,4 +355,63 @@ void main() {
       expect(find.text('成员 2'), findsOneWidget);
     },
   );
+  for (final mobile in [false, true]) {
+    testWidgets(
+      'single tap previews chat, double tap joins once, protected channels still require access (mobile=$mobile)',
+      (t) async {
+        final requests = <String>[];
+        t.view.physicalSize = mobile
+            ? const Size(360, 740)
+            : const Size(1160, 720);
+        t.view.devicePixelRatio = 1;
+        addTearDown(t.view.resetPhysicalSize);
+        addTearDown(t.view.resetDevicePixelRatio);
+        await t.pumpWidget(
+          MaterialApp(
+            home: SpacePanelView(
+              client: client,
+              onJoin: (id) async {
+                requests.add(id);
+              },
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        Future<void> choose(String id, {bool twice = true}) async {
+          if (mobile) await tap(t, find.byTooltip('频道列表'));
+          final row = find.byKey(Key('space_channel_$id'));
+          await t.ensureVisible(row);
+          await t.pumpAndSettle();
+          await t.tap(row);
+          if (twice) {
+            await t.pump(const Duration(milliseconds: 75));
+            await t.tap(row);
+          }
+          await t.pump(const Duration(milliseconds: 350));
+          await t.pumpAndSettle();
+        }
+
+        await choose('default', twice: false);
+        expect(requests, isEmpty);
+        expect(find.text('default 的消息'), findsOneWidget);
+        await choose('default');
+        expect(requests, ['default']);
+        await choose('staff');
+        expect(requests, ['default']);
+        expect(api.history, isNot(contains('staff')));
+        await choose('team');
+        expect(find.byKey(const Key('space_password')), findsOneWidget);
+        await tap(t, find.text('取消'));
+        expect(requests, ['default']);
+        expect(api.history, isNot(contains('team')));
+        await choose('team');
+        await t.enterText(find.byKey(const Key('space_password')), '测试口令');
+        await tap(t, submit);
+        expect(requests, ['default', 'team']);
+        await choose('chat', twice: false);
+        expect(requests, ['default', 'team']);
+        expect(find.text('chat 的消息'), findsOneWidget);
+      },
+    );
+  }
 }
