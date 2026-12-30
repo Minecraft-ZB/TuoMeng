@@ -1,40 +1,45 @@
 # NEXT.md — 《托梦》（TuoMeng）进度账本
 
 > 最后更新：2026-12-30
-> 当前阶段：阶段 1 — 公开仓库初始化、协议冻结与三端+更新服务并行开发
+> 当前阶段：阶段 1 首个可安装闭环已达成（本地单节点 LiveKit 实测通 + 三端 CI 全绿 + Windows 真机两版本覆盖升级实测通），进入双端真机互听验收与后续广州单节点部署准备
 
 ## 1. 产品与工程冻结基线
 
 - **产品名**：《托梦》（TuoMeng）
-- **开源仓库**：`Minecraft-ZB/TuoMeng`（Apache-2.0）
-- **客户端应用标识**：
+- **公开仓库**：`https://github.com/Minecraft-ZB/TuoMeng`（Apache-2.0）
+- **固定应用标识**（首版即锁定，保障长期持续覆盖升级）：
   - Android `applicationId`：`io.github.minecraftzb.tuomeng`
   - iOS Bundle ID：`io.github.minecraftzb.tuomeng`
-  - Windows 安装器固定 AppId：`{B7A3F91C-4E6D-4A28-9C51-7F2E8D1B6A04}`（当前用户目录安装，默认普通权限）
-- **技术栈**：Flutter（Windows / Android / iOS 三端共用）+ `livekit_client` + 单节点自托管 `livekit-server` + Node.js 24 TypeScript 房间/凭证/更新服务。
-- **版本规则**：SemVer + 单调递增构建号（首版起步 `0.1.0+1`，升级测试验证版 `0.1.1+2`）。
-- **用户规模口径**：总用户约 ≤100 人 / 重点优化 5～10 人单房小队体验 / 支持多房间并发（总用户数、同时在线人数、单房人数分开统计）。
+  - Windows 安装器 AppId：`{B7A3F91C-4E6D-4A28-9C51-7F2E8D1B6A04}`（默认 `{localappdata}\TuoMeng` 当前用户目录普通权限安装）
+- **技术栈**：Flutter `3.44.0`（Windows / Android / iOS 三端共用）+ `livekit_client 2.16.0` + 单节点自托管 `livekit-server v1.8.4` + Node.js 24 TypeScript 房间/邀请/短期凭证/更新清单服务。
+- **版本与容量口径**：SemVer + 单调构建号（已验证 `0.1.0+1` → `0.1.1+2`）；面向朋友私下开黑（预计总用户 ≤100 人，重点优化 5～10 人小队并支持多房间；总用户数、同时在线人数、单房说话人数分开统计，单房默认可配置上限 `20`）。
 
-## 2. 已完成
+## 2. 已完成里程碑
 
-- [x] `2026-12-30` 阶段 0：完成基础目录整理与前序网络/客户端/安全评估。
-- [x] `2026-12-30` 确认《托梦》国内单节点 + Windows/Android/iOS 三端并行 + 自托管更新首版范围，完成 `AGENTS.md`、`.gitignore`、`LICENSE`、`README.md` 与 `docs/protocol-v1.md` 契约冻结。
+- [x] **仓库初始化与契约冻结**：完成 `AGENTS.md`、`.gitignore`、`LICENSE`（Apache-2.0）、`THIRD_PARTY_NOTICES.md`、`README.md` 与 `docs/protocol-v1.md`；建立 `Minecraft-ZB/TuoMeng` 公开仓库并接入 Shift Left 开源卫生扫描（`scripts/hygiene-check.mjs`，零外部依赖，全仓及产物扫描 0 泄漏）。
+- [x] **轨道 A（语音、房间与自托管更新服务）**：交付 `apps/server/`、`deploy/docker/`、`.env.example` 与 `scripts/dev-stack.ps1`。实测 `npm test` 6/6 全通过；本机真实 Docker `livekit-server:v1.8.4`（~45 MiB）+ `tuomeng-server`（~25 MiB）跑通 9/9 真实 LiveKit 端到端联调（双身份入房、硬禁麦、锁房、换码、踢人、清理），总内存约 70 MiB。
+- [x] **轨道 B（三端共用 Flutter 客户端 + Windows）**：交付 `apps/client/` 核心业务、LiveKit 音频（AEC/NS/AGC 独立开关、说话绿圈、单人 0%~100% 音量、网络 RTT/丢包标注、100 条内存临时聊天、房主管控）、`VoiceAudioPolicy` 手动静音最高优先级保护、RFC 1918 + loopback 传输安全门禁（公网强制 HTTPS/WSS）、Windows 后台全局按键说话（支持键盘与鼠标侧键、不吞键、普通权限）、系统托盘、设备热插拔、`--profile=<name>` 双开隔离及 Ed25519 自托管更新客户端。`flutter analyze` 零问题，`flutter test` 47/47 全通过。
+- [x] **轨道 C（Android 原生端）**：交付 `TuoMengVoiceService`（`microphone` 前台服务 + 锁屏/切游戏保活通知 + WakeLock/WifiLock）、`TuoMengAudioController`（通信模式、音频焦点/来电中断恢复、蓝牙/听筒/扬声器切换）、`TuoMengApkInstaller`（`FileProvider` 拉起系统确认覆盖安装）、`tuomeng://join` Deep Link、环境变量隔离的测试/正式签名配置，以及 AGP 9 `compileSdkMinor = 0` 修复。11/11 Android 原生桥接单测全通过；本地隔离测试密钥成功编出同签名递增 APK（`0.1.0+1` 与 `0.1.1+2`，`apksigner` 与 `aapt2` 全验通过）。
+- [x] **轨道 D（iOS 原生端）**：交付 `TuoMengAudioPlugin.swift`（`AVAudioSession` `.playAndRecord` + `.voiceChat` + 蓝牙/混音后台保活、来电与路由中断恢复）、`Info.plist`（`UIBackgroundModes: audio`、本地网络与麦克风说明、`tuomeng://` Scheme）、`project.pbxproj`（iOS 13.0 / SwiftPM）、`ios_platform.dart`（TestFlight 合规引导，禁止自下载替换二进制）与 `docs/ios-build-status.md` 四档缺口文档。12/12 iOS 桥接单测全通过；免费 GitHub Actions `macos-latest` 已通过 `--release --no-codesign` 与 `--simulator --debug` 实编验证。
+- [x] **轨道 E（更新、打包与三端 CI/CD）**：交付 `packaging/updates/`（Ed25519 密钥隔离、原子清单发布与单端失败保留旧端、独立验签器、15/15 自动化升级与防篡改测试）、`packaging/windows/`（Inno Setup + 便携包打包脚本）、`scripts/release-local-drill.mjs`、`.github/workflows/ci.yml`、`.github/workflows/release.yml`（仅 Draft 预发布）与 `docs/self-host-guangzhou.md` 单节点部署及回退文档。
+- [x] **三端 CI 全绿与真实两版本覆盖升级实测**：
+  - GitHub Actions CI（`52713665268`）6/6 全部通过：卫生/服务端测试、Flutter 47/47 单测、Windows x64 安装包与便携包、Android APK、iOS macOS 无签名与模拟器包。
+  - 修复并加固 Windows PowerShell 上传 Base64 密钥含 CRLF 换行导致 Linux `base64 -d` 失败的问题。
+  - 本机完成真实 `0.1.0+1 -> 0.1.1+2` Windows 覆盖升级实测：发布真实 `0.1.1+2` 到本地运行中的 Docker 更新服务 → 远程 HTTP Ed25519 + SHA-256 验签下载（错公钥拒收验证通过）→ 普通权限安装 `0.1.0+1` 并保存测试昵称/服务器/PTT 设置 → 静默覆盖升级至 `0.1.1+2` → 核验版本号递增为 `0.1.1+2`、用户配置完整保留、新版正常启动响应。
 
-## 3. 进行中（蜂群并行开发）
+## 3. 分平台验证矩阵（严格区分已测与缺口）
 
-- [ ] **GitHub 公开仓库与 CI 流水线**：初始化 Git、创建 `Minecraft-ZB/TuoMeng`、运行开源卫生扫描并推送首版。
-- [ ] **轨道 A（语音与房间服务）**：本地单节点 LiveKit + 房间/邀请/短期凭证/房主管控 + 更新清单后端，提供一键启停与自动化自测。
-- [ ] **轨道 B（共用 Flutter 客户端与 Windows）**：建房/进房、成员说话指示、静音/闭耳、双独立身份本地测试、Windows 全局按键说话（PTT）、托盘与音频设备选择、Windows 更新器。
-- [ ] **轨道 C（Android 端）**：麦克风权限与拒绝恢复、前台通话服务与常驻通知、锁屏/切游戏后台持续通话、蓝牙/听筒/扬声器切换、来电恢复、APK 签名分离与覆盖安装。
-- [ ] **轨道 D（iOS 端）**：麦克风权限、`AVAudioSession` 语音通话与后台保活、来电与设备中断恢复、通过免费 macOS CI 完成无签名与模拟器编译验证并列出签名/TestFlight 准确缺口。
-- [ ] **轨道 E（更新与交付体系）**：开源卫生静态扫描、Ed25519 签名与原子清单发布工具、Windows 安装包与三端自动构建流水线、两版本覆盖升级验证。
-
-## 4. 平台验证矩阵（持续更新，未测项保留缺口）
-
-| 平台 / 模块 | 编译构建 | 自动化测试 | 本地模拟/回环音频 | 双端真实互听 | 后台/锁屏与设备切换 | 弱网/断网重连 | 两版本覆盖升级 | 人工验收 |
+| 平台 / 模块 | 编译构建 | 自动化测试 | 模拟/接口级联调 | 真机双端互听 | 后台/锁屏/设备切换 | 弱网/断网重连 | 两版本覆盖升级 | 人工验收 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| 语音与房间服务 | 待验证 | 待验证 | 待验证 | 待验证 | — | 待验证 | — | 待验收 |
-| Windows | 待验证 | 待验证 | 待验证 | 待验证 | 待验证 | 待验证 | 待验证 | 待验收 |
-| Android | 待验证 | 待验证 | 待验证 | 待验证 | 待验证 | 待验证 | 待验证 | 待验收 |
-| iOS | 待验证（拟走 macOS CI 无签名/模拟器） | 待验证 | 待验证 | 待验证（缺真机/签名） | 待验证（缺真机） | 待验证 | 待验证（走 TestFlight） | 待验收 |
-| 更新与发布服务 | 待验证 | 待验证 | — | — | — | 待验证 | 待验证 | 待验收 |
+| 语音与房间服务 | 已通过（Docker/TS） | 已通过（6/6） | 已通过（9/9 真实 LiveKit） | 待人工双端实测 | — | 自动化已测续期，真机弱网待测 | — | 待验收 |
+| Windows | 已通过（CI 便携+安装器） | 已通过（47/47 共用+Win） | 已通过（本机双实例 `--profile` 启动） | **待人工实麦互听** | 待游戏后台 PTT/托盘真机实测 | 待真实断网重连实测 | **已通过（实机 `0.1.0+1 -> 0.1.1+2` 保留配置）** | 待验收 |
+| Android | 已通过（CI + 本地同签名双版 APK） | 已通过（11/11 桥接单测） | 仅 `aapt2`/`apksigner` 验包通过 | **待真机安装互听**（当前无 USB 真机） | **待真机切游戏/锁屏/蓝牙/来电实测** | 待真机断网重连实测 | 本地双版同签名 APK 已备齐，**待真机实装覆盖验证** | 待验收 |
+| iOS | **模拟器 & 无签名 Release 已通过**（`macos-latest` CI） | 已通过（12/12 桥接单测） | 无本地 Mac/真机 | **缺 Apple 签名与真机** | **缺真机实测** | **缺真机实测** | 走 TestFlight，**缺 Apple Developer 账号/证书/ASC Key** | 待验收 |
+| 更新与发布体系 | 已通过（Draft 预发布实跑） | 已通过（15/15） | 已通过（`release-local-drill` + 实时 Docker HTTP） | — | — | 已通过（断网/503/篡改/错公钥自动化验证） | 已通过（Windows 实机 + 本地双版演练） | 待验收 |
+
+## 4. 下一步建议（待你确认或真机试听后推进）
+
+1. **双端真机互听验收**：用本机已运行的单节点服务 + Windows 安装包/便携版 + Android 测试 APK，实际完成一次“两个真实麦克风/耳机互相听见说话、测试 PTT/降噪/静音/切游戏与锁屏”的人工验收，把任何听感、回声、按键或断流问题直接记成回归测试并修复。
+2. **Android 两版本真机覆盖升级实测**：在物理安卓手机上先装 `0.1.0+1` 保存昵称与本机地址，再用应用内检查更新或直接安装同签名 `0.1.1+2` 验证覆盖升级保留数据。
+3. **广州单节点正式部署与独立正式签名（下一阶段授权后执行）**：本地互听满意后，再单独推进广州单节点私有部署（配置放仓库外、密钥入 Infisical）及创建独立于 `test` 渠道的朋友正式内测签名。
+4. **iOS 真机签名与 TestFlight（待条件具备后补齐）**：如需 iPhone 朋友安装，补充 Apple Developer 账号、签名证书、Provisioning Profile 与 App Store Connect API Key 后接入已有 `release.yml` 流水线。
