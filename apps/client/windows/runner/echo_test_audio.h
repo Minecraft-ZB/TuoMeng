@@ -12,6 +12,27 @@ using Clip = std::vector<int16_t>;
 constexpr int kRate = 48000;
 constexpr int kFrames = 10 * kRate;
 
+// Voices differ in speed. Leave a full second for the last Bluetooth tail.
+// Keep normal speech at its original rate and fit longer utterances in full.
+inline bool PlacePhrase(Clip& prompt, int start, const Clip& samples) {
+  if (prompt.size() != kFrames || start < 0 || start > kFrames - 4 * kRate ||
+      samples.empty() || samples.size() > 24000 * 12) return false;
+  int peak = 0;
+  for (auto x : samples) peak = std::max(peak, std::abs(static_cast<int>(x)));
+  if (peak < 100) return false;
+  const int n = static_cast<int>(samples.size());
+  const int frames = std::min(4 * kRate, n * 2);
+  for (int j = 0; j < frames; ++j) {
+    const double at = static_cast<double>(j) * n / frames;
+    const int left = static_cast<int>(at);
+    const int right = std::min(left + 1, n - 1);
+    const double x = samples[left] + (at - left) * (samples[right] - samples[left]);
+    const double fade = std::min(1.0, (frames - j) / 600.0);
+    prompt[start + j] = static_cast<int16_t>(x * fade * 16500.0 / peak);
+  }
+  return true;
+}
+
 struct Measurement {
   int reduction = -1;
   bool quiet = true;

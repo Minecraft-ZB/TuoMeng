@@ -110,6 +110,15 @@ void Integrated(int rate, int lag_ms, EchoMode mode) {
 void LocalReplay() {
   using namespace tuomeng::selftest;
   Clip prompt(kFrames), dry(kFrames), wet(kFrames);
+  // Some Windows voices take over six seconds. A marker near the end
+  // must be heard before the tail, not truncated after four seconds.
+  Clip slow(24000 * 7);
+  slow[24000 * 6] = 500;
+  assert(PlacePhrase(prompt, 5 * kRate, slow));
+  assert(prompt[5 * kRate + (4 * kRate * 6 + 3) / 7] > 8000);
+  assert(std::all_of(prompt.begin() + 9 * kRate, prompt.end(),
+                     [](int16_t v) { return v == 0; }));
+  std::fill(prompt.begin(), prompt.end(), 0);
   auto pipeline = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
   const auto silence = Compare(prompt, dry, wet, *pipeline);
   assert(silence.quiet && silence.reduction == -1 && wet == dry);

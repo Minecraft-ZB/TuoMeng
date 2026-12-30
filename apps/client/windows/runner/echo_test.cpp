@@ -74,25 +74,22 @@ bool Phrase(Clip& prompt, int start, const wchar_t* cn, const wchar_t* other) {
       FAILED(voice->Speak(text, SPF_IS_NOT_XML, nullptr))) return false;
   voice.Reset();
   stream.Reset();
-  Clip samples(24000 * 4);
+  Clip samples(24000 * 12 + 1);
   ULONG bytes = 0;
   if (FAILED(memory->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr)) ||
       FAILED(memory->Read(samples.data(), static_cast<ULONG>(samples.size() * 2),
                           &bytes)) || bytes < 12000) return false;
-  const int length = static_cast<int>(bytes / 2);
-  int peak = 0;
-  for (int i = 0; i < length; ++i) {
-    peak = std::max(peak, std::abs(static_cast<int>(samples[i])));
-  }
-  if (peak < 100) return false;
-  for (int i = 0; i < length; ++i) {
-    const double scale = std::min(1.0, (length - i) / 300.0) * 16500.0 / peak;
-    const int next = std::min(i + 1, length - 1);
-    prompt[start + 2 * i] = static_cast<int16_t>(samples[i] * scale);
-    prompt[start + 2 * i + 1] =
-        static_cast<int16_t>((samples[i] + samples[next]) * 0.5 * scale);
-  }
-  return true;
+  samples.resize(bytes / 2);
+  return PlacePhrase(prompt, start, samples);
+}
+
+bool BuildPrompt(Clip& prompt) {
+  return !cancelled.load() && Phrase(prompt, 16800,
+      L"\u4f60\u597d\uff0c\u8bf7\u5148\u5b89\u9759\u542c\u6211\u8bf4\u8bdd\u3002",
+      L"Hello, please listen to my voice.") &&
+      !cancelled.load() && Phrase(prompt, kRate * 5,
+      L"\u8bf7\u4e00\u8d77\u8bf4\uff0c\u4e00\u4e8c\u4e09\u56db\u4e94\u3002",
+      L"Say it with me. One two three four five.");
 }
 
 struct Audio {
@@ -188,12 +185,7 @@ Phase Session(const Request& request) {
   if (mode == EchoMode::headphones) return Phase::headphones;
   bluetooth.store(mode == EchoMode::bluetooth);
   Clip prompt(kFrames);
-  if (cancelled.load() || !Phrase(prompt, 16800,
-      L"\u4f60\u597d\uff0c\u8fd9\u91cc\u662f\u6258\u68a6\u3002\u8bf7\u5148\u5b89\u9759\u542c\u6211\u8bf4\u8bdd\u3002",
-      L"Hello. Please just listen to my voice for a moment.") ||
-      cancelled.load() || !Phrase(prompt, kRate * 5,
-      L"\u73b0\u5728\u4e00\u8d77\u8bf4\u8bdd\u3002\u4e00\uff0c\u4e8c\uff0c\u4e09\uff0c\u56db\uff0c\u4e94\u3002",
-      L"Now speak with me. One, two, three, four, five.")) return Phase::speech;
+  if (!BuildPrompt(prompt)) return Phase::speech;
   Recording recording;
   if (!Transfer(output.Get(), prompt, input.Get(), &recording.dry)) return Phase::device;
   input.Reset();
@@ -255,8 +247,7 @@ std::wstring Decode(const std::string& value) {
 bool TestPrompt() {
   if (FAILED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) return false;
   Clip prompt(kFrames);
-  const bool ok = Phrase(prompt, 16800, L"\u4f60\u597d\uff0c\u8fd9\u91cc\u662f\u6258\u68a6",
-                         L"Hello. Please listen to my voice.");
+  const bool ok = BuildPrompt(prompt);
   CoUninitialize();
   return ok;
 }
