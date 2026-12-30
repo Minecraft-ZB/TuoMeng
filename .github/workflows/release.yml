@@ -244,23 +244,18 @@ jobs:
             SIGN_LABEL="release-keystore"
           fi
 
-          CERT_SHA256=""
           if [ -n "$KS_B64" ]; then
             mkdir -p "$RUNNER_TEMP/android-signing"
             KS_PATH="$RUNNER_TEMP/android-signing/${CHANNEL}.jks"
-            printf '%s' "$KS_B64" | node packaging/updates/prepare-android-signing.mjs "$KS_PATH"
+            export SIGNING_STORE_PASSWORD="$KS_PASS" SIGNING_KEY_ALIAS="$KEY_ALIAS" SIGNING_KEY_PASSWORD="$KEY_PASS"
+            printf '%s' "$KS_B64" | node packaging/updates/prepare-android-signing.mjs "$KS_PATH" --configure
             echo "TUOMENG_ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
-            echo "TUOMENG_ANDROID_STORE_PASSWORD=$KS_PASS" >> "$GITHUB_ENV"
-            echo "TUOMENG_ANDROID_KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "TUOMENG_ANDROID_KEY_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
             echo "TUOMENG_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
-            CERT_SHA256=$(keytool -list -v -keystore "$KS_PATH" -storepass "$KS_PASS" -alias "$KEY_ALIAS" 2>/dev/null \
-              | awk -F'SHA256: ' '/SHA256:/ {gsub(/:/, "", $2); print tolower($2); exit}')
             echo "mode=${SIGN_LABEL}" >> "$GITHUB_OUTPUT"
           else
+            echo "cert_sha256=" >> "$GITHUB_OUTPUT"
             echo "mode=fallback-debug-signing" >> "$GITHUB_OUTPUT"
           fi
-          echo "cert_sha256=${CERT_SHA256}" >> "$GITHUB_OUTPUT"
 
       - name: Build Android Release APK
         working-directory: apps/client

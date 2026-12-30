@@ -193,18 +193,15 @@ jobs:
         shell: bash
         env:
           ANDROID_TEST_KEYSTORE_BASE64: ${{ secrets.ANDROID_TEST_KEYSTORE_BASE64 }}
-          ANDROID_TEST_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
-          ANDROID_TEST_KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
-          ANDROID_TEST_KEY_PASSWORD: ${{ secrets.ANDROID_TEST_KEY_PASSWORD }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_TEST_KEYSTORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.ANDROID_TEST_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.ANDROID_TEST_KEY_PASSWORD }}
         run: |
           if [ -n "$ANDROID_TEST_KEYSTORE_BASE64" ]; then
             mkdir -p "$RUNNER_TEMP/android-test-signing"
             KS_PATH="$RUNNER_TEMP/android-test-signing/test.jks"
-            printf '%s' "$ANDROID_TEST_KEYSTORE_BASE64" | node packaging/updates/prepare-android-signing.mjs "$KS_PATH"
+            printf '%s' "$ANDROID_TEST_KEYSTORE_BASE64" | node packaging/updates/prepare-android-signing.mjs "$KS_PATH" --configure
             echo "TUOMENG_ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
-            echo "TUOMENG_ANDROID_STORE_PASSWORD=$ANDROID_TEST_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "TUOMENG_ANDROID_KEY_ALIAS=$ANDROID_TEST_KEY_ALIAS" >> "$GITHUB_ENV"
-            echo "TUOMENG_ANDROID_KEY_PASSWORD=$ANDROID_TEST_KEY_PASSWORD" >> "$GITHUB_ENV"
             echo "TUOMENG_REQUIRE_RELEASE_SIGNING=true" >> "$GITHUB_ENV"
             echo "Android CI signing mode: test keystore (isolated from release)" >> "$GITHUB_STEP_SUMMARY"
           else

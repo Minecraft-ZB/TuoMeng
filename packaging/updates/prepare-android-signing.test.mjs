@@ -5,6 +5,17 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { signingEnvironment } from './signing-environment.mjs';
+
+test('PowerShell transport markers are removed from every field; inner whitespace survives', () => {
+  const sample = '\uFEFFsample value\r\n';
+  const values = { SIGNING_STORE_PASSWORD: sample, SIGNING_KEY_ALIAS: sample, SIGNING_KEY_PASSWORD: sample };
+  assert.deepEqual(Object.values(signingEnvironment(values)), Array(3).fill('sample value'));
+  for (const name of Object.keys(values)) {
+    assert.throws(() => signingEnvironment({ ...values, [name]: 'one\ntwo' }));
+    assert.throws(() => signingEnvironment({ ...values, [name]: '\uFEFF' }));
+  }
+});
 
 const cli = fileURLToPath(new URL('./prepare-android-signing.mjs', import.meta.url));
 
