@@ -55,6 +55,9 @@ jobs:
       - name: Run hygiene & two-version update regression tests
         run: node --test packaging/updates/*.test.mjs
 
+      - name: Check startup placement on mixed-DPI displays
+        run: c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only packaging/windows/test-startup-bounds.cpp
+
       - name: Run local release drill (isolated staging)
         run: node scripts/release-local-drill.mjs
 

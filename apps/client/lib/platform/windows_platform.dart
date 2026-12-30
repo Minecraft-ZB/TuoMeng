@@ -145,13 +145,13 @@ class WindowsPlatformBridge extends PlatformBridge
       windowManager.addListener(this);
       final displayTitle =
           _profileId == 'default' ? title : '$title [$_profileId]';
+      // Windows 已按鼠标所在屏幕的实际工作区定位。再次居中会把另一屏的
+      // 缩放比例应用到桌面坐标，导致窗口在左侧或上方的屏幕上越界。
       const options = WindowOptions(
-        size: Size(1120, 740),
         minimumSize: Size(770, 570),
         titleBarStyle: TitleBarStyle.hidden,
         windowButtonVisibility: false,
         backgroundColor: Color(0xFF0B1120),
-        center: true,
         title: '托梦',
       );
       await windowManager.waitUntilReadyToShow(options, () async {

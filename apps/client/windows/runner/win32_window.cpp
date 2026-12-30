@@ -4,6 +4,7 @@
 #include <flutter_windows.h>
 
 #include "resource.h"
+#include "startup_bounds.h"
 
 namespace {
 
@@ -30,12 +31,6 @@ constexpr const wchar_t kGetPreferredBrightnessRegValue[] = L"AppsUseLightTheme"
 static int g_active_window_count = 0;
 
 using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
-
-// Scale helper to convert logical scaler values to physical using passed in
-// scale factor
-int Scale(int source, double scale_factor) {
-  return static_cast<int>(source * scale_factor);
-}
 
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
 // This API is only needed for PerMonitor V1 awareness mode.
@@ -128,16 +123,23 @@ bool Win32Window::Create(const std::wstring& title,
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
 
-  const POINT target_point = {static_cast<LONG>(origin.x),
-                              static_cast<LONG>(origin.y)};
-  HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
-  UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
-  double scale_factor = dpi / 96.0;
+  POINT target_point{};
+  if (!::GetCursorPos(&target_point)) {
+    target_point = {static_cast<LONG>(origin.x), static_cast<LONG>(origin.y)};
+  }
+  const auto monitor = ::MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
+  MONITORINFO info{};
+  info.cbSize = sizeof(info);
+  if (!::GetMonitorInfoW(monitor, &info)) return false;
+  const auto& work = info.rcWork;
+  const auto bounds = CenteredWindowBounds(
+      work.left, work.top, work.right, work.bottom,
+      static_cast<int>(size.width), static_cast<int>(size.height),
+      static_cast<int>(FlutterDesktopGetDpiForMonitor(monitor)));
 
   HWND window = CreateWindow(
       window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+      bounds.x, bounds.y, bounds.width, bounds.height,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {
