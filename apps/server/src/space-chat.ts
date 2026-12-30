@@ -75,7 +75,7 @@ export class SpaceChat {
 
   constructor(
     private readonly db: DatabaseSync,
-    private readonly authorize: (actor: Actor, spaceId: string, channelId: string, write: boolean) => void,
+    private readonly authorize: (actor: Actor, spaceId: string, channelId: string, write: boolean) => { textMuted: boolean },
   ) {
     // Use a single cascading relationship for deletion. File bytes are not
     // fetched with the message list, and file names are never used as paths.
@@ -103,7 +103,7 @@ export class SpaceChat {
   }
 
   public history(actor: Actor, spaceId: string, channelId: string, query: URLSearchParams) {
-    this.authorize(actor, spaceId, channelId, false);
+    const { textMuted } = this.authorize(actor, spaceId, channelId, false);
     const after = query.has('after');
     const cursor = after ? integerParam(query, 'after', 0) : integerParam(query, 'before', Number.MAX_SAFE_INTEGER);
     const limit = integerParam(query, 'limit', 50);
@@ -117,7 +117,7 @@ export class SpaceChat {
       ORDER BY m.id ${after ? 'ASC' : 'DESC'} LIMIT ?
     `).all(spaceId, channelId, cursor, limit + 1);
     const page = rows.slice(0, limit);
-    return { messages: (after ? page : page.reverse()).map(message), hasMore: rows.length > limit };
+    return { messages: (after ? page : page.reverse()).map(message), hasMore: rows.length > limit, textMuted };
   }
 
   public post(actor: Actor, spaceId: string, channelId: string, text: unknown) {

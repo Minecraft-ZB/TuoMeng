@@ -59,13 +59,13 @@ void main() {
     );
   });
 
-  Future<void> mount(WidgetTester tester, {bool muted = false}) async {
+  Future<void> mount(WidgetTester tester) async {
     await tester.pumpWidget(
       MaterialApp(
         home: Scaffold(
           body: SizedBox(
             width: 290,
-            child: ChannelChat(client: client, channel: 'team/1', muted: muted),
+            child: ChannelChat(client: client, channel: 'team/1'),
           ),
         ),
       ),
@@ -159,11 +159,25 @@ void main() {
   testWidgets('text mute keeps history readable and hides send actions', (
     tester,
   ) async {
-    api.replies.add(() => _page([9]));
-    await mount(tester, muted: true);
+    api.replies.addAll([
+      () => _page([9]),
+      () => {..._page([]), 'textMuted': true},
+      () => {..._page([]), 'textMuted': false},
+    ]);
+    await mount(tester);
+    final input = find.byKey(const Key('chat_input_field'));
+    await tester.enterText(input, '草稿');
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
     expect(_text(9), findsOneWidget);
     expect(find.byKey(const Key('chat_input_field')), findsNothing);
     expect(find.byKey(const Key('chat_send_button')), findsNothing);
+    expect(find.textContaining('已被文字禁言'), findsOneWidget);
+    await tester.pump(const Duration(seconds: 2));
+    await tester.pumpAndSettle();
+    expect(input, findsOneWidget);
+    expect(find.text('草稿'), findsOneWidget);
+    expect(find.byKey(const Key('chat_send_button')), findsOneWidget);
     await tester.pumpWidget(const SizedBox.shrink());
   });
 

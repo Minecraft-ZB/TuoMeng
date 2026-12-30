@@ -698,8 +698,9 @@ class _VoiceQualityPicker extends StatelessWidget {
                   ),
               ],
               onChanged: (quality) {
-                  if (quality != null &&
-                      quality != controller.settings.voiceQuality) {
+                if (quality != null &&
+                    (quality != controller.settings.voiceQuality ||
+                        controller.voiceQualityError != null)) {
                   controller.setVoiceQuality(quality);
                 }
               },

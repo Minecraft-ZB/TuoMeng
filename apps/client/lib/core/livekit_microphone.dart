@@ -47,6 +47,7 @@ class LiveKitMicrophone {
   final bool _windows;
   final rtc.RTCPeerConnection? Function() _publisher;
   VoiceQuality _quality;
+  bool _qualityUnconfirmed = false;
   Future<void> _tail = Future<void>.value();
   int _revision = 0;
   bool _closed = false;
@@ -69,12 +70,15 @@ class LiveKitMicrophone {
   /// A future first publication and LiveKit's republish both use this choice.
   Future<void> setVoiceQuality(VoiceQuality quality) {
     final result = _tail.then((_) async {
-      if (_closed || quality == _quality) return;
+      if (_closed || (quality == _quality && !_qualityUnconfirmed)) return;
       final track = _track;
       if (track != null) {
         final sender = track.sender;
         if (sender == null) throw StateError('没有可用的语音发送通道');
         if (_windows) {
+          // A write can succeed even if the second native read fails. The
+          // user must be able to reapply the previous setting in that case.
+          _qualityUnconfirmed = true;
           await _setWindowsBitrate(track, sender, quality.bitsPerSecond);
         } else {
           await _setMobileBitrate(sender, quality.bitsPerSecond);
@@ -87,6 +91,7 @@ class LiveKitMicrophone {
         track.lastPublishOptions = microphonePublishOptions(quality);
       }
       _quality = quality;
+      _qualityUnconfirmed = false;
     });
     _tail = result.catchError((Object _) {});
     return result;

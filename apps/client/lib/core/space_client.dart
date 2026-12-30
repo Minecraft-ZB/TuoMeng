@@ -115,9 +115,10 @@ class HistoryPage {
           .cast<SpaceJson>()
           .map(SpaceMessage.new)
           .toList(),
-      more = d['hasMore'] == true;
+      more = d['hasMore'] == true,
+      textMuted = d['textMuted'] == true;
   final List<SpaceMessage> messages;
-  final bool more;
+  final bool more, textMuted;
 }
 
 /// Bound to the logged-in account and space. Never expose the token to a

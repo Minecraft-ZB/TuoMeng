@@ -178,6 +178,11 @@ test('legacy SQLite gets exactly one default channel, retains owner, roles and m
   restarted.leave(guest, 'a1');
   restarted.join(guest, 'TS-AAAA-BBBB');
   assert.throws(() => restarted.chat.post(guest, 'a1', 'default', '测试'), { code: 'FORBIDDEN_HOST_ONLY' });
+  const poll = () => restarted.chat.history(guest, 'a1', 'default', new URLSearchParams('after=1'));
+  assert.equal(poll().textMuted, true);
+  assert.equal(restarted.chat.history(member, 'a1', 'default', new URLSearchParams()).textMuted, false);
+  await restarted.changeMember(member, 'a1', { action: 'textMute', userId: guest.id, enabled: false });
+  assert.equal(poll().textMuted, false);
   restarted.leave(member, 'a1');
   assert.equal(restarted.join(member, 'TS-AAAA-BBBB').role, 'member');
 });

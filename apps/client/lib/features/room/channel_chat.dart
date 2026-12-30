@@ -18,12 +18,10 @@ class ChannelChat extends StatefulWidget {
     required this.channel,
     this.title = '频道聊天',
     this.self,
-    this.muted = false,
   });
   final SpaceClient client;
   final String channel, title;
   final String? self;
-  final bool muted;
   @override
   State<ChannelChat> createState() => _ChannelChatState();
 }
@@ -42,6 +40,7 @@ class _ChannelChatState extends State<ChannelChat> {
       _denied = false;
   String? _sendError, _refreshError;
   int? _lastReceived;
+  bool _muted = false;
   @override
   void initState() {
     super.initState();
@@ -94,6 +93,13 @@ class _ChannelChatState extends State<ChannelChat> {
       }
       if (initial || older) _more = page.more;
       if (!older) {
+        // Backfill can arrive after a newer poll. Only a forward poll can
+        // change the composer, including when no messages have arrived.
+        if (_muted != page.textMuted) {
+          _muted = page.textMuted;
+          _sendError = null;
+          if (_muted) _focus.unfocus();
+        }
         // A local send can arrive before another person's earlier message.
         // Only advance the cursor after an ordered server page.
         _lastReceived = page.messages.lastOrNull?.id ?? after;
@@ -116,7 +122,7 @@ class _ChannelChatState extends State<ChannelChat> {
   }
 
   Future<void> _send({bool image = false, bool file = false}) async {
-    if (_sending || _denied || widget.muted) return;
+    if (_sending || _denied || _muted) return;
     final draft = _text.text;
     if (!file && draft.trim().isEmpty) return;
     setState(() {
@@ -138,20 +144,20 @@ class _ChannelChatState extends State<ChannelChat> {
                 ]
               : const [],
         );
-        if (picked == null || !mounted || _denied) return;
+        if (picked == null || !mounted || _denied || _muted) return;
         final size = await picked.length();
         if (size <= 0 || size > TuoMengApiClient.attachmentLimit) {
           throw const FormatException('请选取不超过 10 MB 的非空文件');
         }
         final builder = BytesBuilder(copy: false);
         await for (final part in picked.openRead()) {
-          if (!mounted || _denied) return;
+          if (!mounted || _denied || _muted) return;
           if (builder.length + part.length > TuoMengApiClient.attachmentLimit) {
             throw const FormatException('文件不能超过 10 MB');
           }
           builder.add(part);
         }
-        if (!mounted || _denied) return;
+        if (!mounted || _denied || _muted) return;
         msg = await widget.client.upload(
           widget.channel,
           picked.name,
@@ -322,7 +328,7 @@ class _ChannelChatState extends State<ChannelChat> {
                   style: const TextStyle(color: dreamCoral, fontSize: 12),
                 ),
               ),
-            if (!_denied && !widget.muted && tiny)
+            if (!_denied && !_muted && tiny)
               Row(
                 children: [
                   IconButton(
@@ -356,7 +362,7 @@ class _ChannelChatState extends State<ChannelChat> {
                   ),
                 ],
               )
-            else if (!_denied && !widget.muted)
+            else if (!_denied && !_muted)
               Padding(
                 padding: const EdgeInsets.fromLTRB(10, 4, 10, 8),
                 child: DecoratedBox(
@@ -429,7 +435,7 @@ class _ChannelChatState extends State<ChannelChat> {
                   ),
                 ),
               ),
-            if (widget.muted)
+            if (!_denied && _muted)
               const Padding(
                 padding: EdgeInsets.all(16),
                 child: Text(

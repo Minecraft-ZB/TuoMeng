@@ -17,6 +17,7 @@ class _Sender extends Fake implements rtc.RTCRtpSender {
   bool ignoreUpdate = false;
   int nativeBitrate = 48000;
   int reads = 0;
+  int? emptyRead;
   @override
   final parameters = rtc.RTCRtpParameters(
     encodings: [rtc.RTCRtpEncoding(ssrc: 0, maxBitrate: 48000)],
@@ -114,6 +115,7 @@ void main() {
       final sender = local.transceiver.sender;
       if (call.method == 'getSenders') {
         sender.reads++;
+        if (sender.reads == sender.emptyRead) return {'senders': []};
         // The real Windows map contains post-negotiation SSRC and video
         // defaults. The cached transceiver above still has SSRC zero.
         return {
@@ -256,6 +258,18 @@ void main() {
       expect(captures, hasLength(1));
     },
   );
+
+  test('Windows can restore the old choice after a lost readback', () async {
+    await mic.apply(true, before);
+    final sender = local.transceiver.sender;
+    sender.emptyRead = 2;
+    await expectLater(mic.setVoiceQuality(VoiceQuality.high), throwsStateError);
+    expect(sender.nativeBitrate, 96000);
+    await mic.setVoiceQuality(VoiceQuality.standard);
+    expect(sender.updates, [96000, 48000]);
+    expect(sender.nativeBitrate, 48000);
+    expect(sender.reads, 4);
+  });
 
   test('mute takes effect while a Windows bitrate write is pending', () async {
     await mic.apply(true, before);

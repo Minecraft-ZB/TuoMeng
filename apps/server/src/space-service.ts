@@ -75,6 +75,7 @@ export class SpaceService {
       const member = this.requireMember(spaceId, actor.id);
       this.requireChannel(spaceId, channelId);
       if (write && member.text_muted) throw Errors.forbiddenHostOnly('你已被文字禁言，不能发送消息或附件');
+      return { textMuted: Boolean(member.text_muted) };
     });
     rooms.onSpaceMute = async (spaceId, host, target, muted) => {
       await this.changeMember({ id: host.clientId, nickname: host.nickname }, spaceId,

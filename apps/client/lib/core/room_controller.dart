@@ -956,12 +956,18 @@ class VoiceRoomController extends ChangeNotifier {
         if (_liveKit case VoiceQualityControls controls) {
           await controls.setVoiceQuality(quality);
         }
-        if (_disposed) return;
-        _settings = _settings.copyWith(voiceQuality: quality);
-        _voiceQualityError = null;
+      } catch (_) {
+        _voiceQualityError = '未能确认当前音质，请重新选择音质档位。';
+        _safeNotify();
+        return;
+      }
+      if (_disposed) return;
+      _settings = _settings.copyWith(voiceQuality: quality);
+      _voiceQualityError = null;
+      try {
         await _profileStore.save(_settings);
       } catch (_) {
-        _voiceQualityError = '本次音质切换未生效，请稍后重试。';
+        _voiceQualityError = '本次音质已设置，但未能保存到本机。重新选择可再试一次。';
       }
       _safeNotify();
     });
