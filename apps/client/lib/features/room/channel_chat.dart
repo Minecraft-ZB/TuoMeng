@@ -10,6 +10,7 @@ import '../../core/models.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
 import 'attachment_view.dart';
+import 'chat_paste.dart';
 
 const _composerColor = Color(0xff33343e);
 const _highlight = Color(0xffb6b9ff);
@@ -71,6 +72,9 @@ class _ChannelChatState extends State<ChannelChat> {
       return false;
     }
     _messages.clear();
+    _draftGeneration++;
+    _pending.clear();
+    _text.clear();
     _timer?.cancel();
     _denied = true;
     _more = false;
@@ -102,6 +106,10 @@ class _ChannelChatState extends State<ChannelChat> {
         // Backfill can arrive after a newer poll. Only a forward poll can
         // change the composer, including when no messages have arrived.
         if (_muted != page.textMuted) {
+          if (!_muted && page.textMuted) {
+            _draftGeneration++;
+            _pending.clear();
+          }
           _muted = page.textMuted;
           _sendError = null;
           if (_muted) _focus.unfocus();
@@ -127,66 +135,257 @@ class _ChannelChatState extends State<ChannelChat> {
     }
   }
 
-  Future<void> _send({bool image = false, bool file = false}) async {
-    if (_sending || _denied || _muted) return;
+  final _pending = <ChatAttachment>[];
+  bool _reading = false;
+  bool get _editable => mounted && !_denied && !_muted;
+  int _draftGeneration = 0;
+
+  bool _current(int generation) => _editable && generation == _draftGeneration;
+
+  @override
+  void didUpdateWidget(ChannelChat oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Workspace normally keys this state by account/server/channel. Also
+    // protect embedded uses when a channel changes during a native read.
+    if (oldWidget.channel != widget.channel ||
+        oldWidget.self != widget.self ||
+        oldWidget.client.id != widget.client.id) {
+      _draftGeneration++;
+      _text.clear();
+      _pending.clear();
+      _sendError = null;
+    }
+  }
+
+  void _stage(List<ChatAttachment> files) {
+    if (!_editable || _sending) return;
+    final accepted = ChatAttachment.validate(_pending, files);
+    setState(() {
+      _pending.addAll(accepted);
+      _sendError = null;
+    });
+    _focus.requestFocus();
+  }
+
+  void _insert(KeyboardInsertedContent content) {
+    if (!_editable || _sending || _reading) return;
+    if (!content.hasData && Uri.tryParse(content.uri)?.scheme == 'content') {
+      unawaited(_read(() => ChatAttachment.read(uri: content.uri)));
+      return;
+    }
+    try {
+      _stage([ChatAttachment.inserted(content)]);
+    } on FormatException catch (e) {
+      setState(() => _sendError = e.message);
+    }
+  }
+
+  Future<void> _read(Future<List<ChatAttachment>> Function() load) async {
+    if (!_editable || _reading || _sending) return;
+    final generation = _draftGeneration;
+    setState(() {
+      _reading = true;
+      _sendError = null;
+    });
+    try {
+      final files = await load();
+      if (!_current(generation) || files.isEmpty) return;
+      _stage(files);
+    } catch (e) {
+      if (_current(generation)) {
+        setState(
+          () => _sendError = e is FormatException ? e.message : '未能读取附件，请重新选择。',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _reading = false);
+    }
+  }
+
+  Future<void> _paste() {
+    final generation = _draftGeneration;
+    return _read(() async {
+      final files = await ChatAttachment.read();
+      if (!_current(generation) || files.isNotEmpty) return files;
+      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
+      if (!_current(generation)) return [];
+      if (text == null || text.isEmpty) {
+        throw const FormatException('剪贴板里没有可粘贴的内容。');
+      }
+      final old = _text.value;
+      final selection = old.selection.isValid
+          ? old.selection
+          : TextSelection.collapsed(offset: old.text.length);
+      final value = old
+          .copyWith(
+            selection: TextSelection.collapsed(offset: selection.end),
+            composing: TextRange.empty,
+          )
+          .replaced(selection, text);
+      _text.value = LengthLimitingTextInputFormatter(
+        2000,
+      ).formatEditUpdate(old, value);
+      _focus.requestFocus();
+      return [];
+    });
+  }
+
+  Widget _selectionMenu(BuildContext context, EditableTextState state) {
+    final buttons = state.contextMenuButtonItems;
+    final paste = ContextMenuButtonItem(
+      type: ContextMenuButtonType.paste,
+      label: '粘贴',
+      onPressed: () {
+        state.hideToolbar(false);
+        unawaited(_paste());
+      },
+    );
+    return AdaptiveTextSelectionToolbar.buttonItems(
+      anchors: state.contextMenuAnchors,
+      buttonItems: [
+        if (!buttons.any((b) => b.type == ContextMenuButtonType.paste)) paste,
+        for (final b in buttons)
+          b.type == ContextMenuButtonType.paste ? paste : b,
+      ],
+    );
+  }
+
+  Future<void> _pick(bool image) => _read(() async {
+    final picked = await openFile(
+      acceptedTypeGroups: image
+          ? const [
+              XTypeGroup(
+                label: '图片',
+                extensions: ['jpg', 'jpeg', 'png', 'gif', 'webp'],
+                uniformTypeIdentifiers: ['public.image'],
+                mimeTypes: ['image/*'],
+              ),
+            ]
+          : const [],
+    );
+    if (picked == null || !_editable) return [];
+    final size = await picked.length();
+    if (size <= 0 || size > TuoMengApiClient.attachmentLimit) {
+      throw const FormatException('请选取不超过 10 MB 的非空文件');
+    }
+    final builder = BytesBuilder(copy: false);
+    await for (final part in picked.openRead()) {
+      if (!_editable) return [];
+      if (builder.length + part.length > TuoMengApiClient.attachmentLimit) {
+        throw const FormatException('文件不能超过 10 MB');
+      }
+      builder.add(part);
+    }
+    return [ChatAttachment(picked.name, builder.takeBytes())];
+  });
+
+  Future<void> _send() async {
     final draft = _text.text;
-    if (!file && draft.trim().isEmpty) return;
+    if (!_editable ||
+        !_done ||
+        _sending ||
+        _reading ||
+        (_pending.isEmpty && draft.trim().isEmpty)) {
+      return;
+    }
+    final generation = _draftGeneration;
     setState(() {
       _sending = true;
       _sendError = null;
     });
     try {
-      late final SpaceMessage msg;
-      if (file) {
-        final picked = await openFile(
-          acceptedTypeGroups: image
-              ? const [
-                  XTypeGroup(
-                    label: '图片',
-                    extensions: ['jpg', 'jpeg', 'png', 'gif', 'webp'],
-                    uniformTypeIdentifiers: ['public.image'],
-                    mimeTypes: ['image/*'],
-                  ),
-                ]
-              : const [],
-        );
-        if (picked == null || !mounted || _denied || _muted) return;
-        final size = await picked.length();
-        if (size <= 0 || size > TuoMengApiClient.attachmentLimit) {
-          throw const FormatException('请选取不超过 10 MB 的非空文件');
-        }
-        final builder = BytesBuilder(copy: false);
-        await for (final part in picked.openRead()) {
-          if (!mounted || _denied || _muted) return;
-          if (builder.length + part.length > TuoMengApiClient.attachmentLimit) {
-            throw const FormatException('文件不能超过 10 MB');
-          }
-          builder.add(part);
-        }
-        if (!mounted || _denied || _muted) return;
-        msg = await widget.client.upload(
+      // Only dequeue acknowledged uploads. A failure leaves the draft and
+      // the unsent tail intact, without duplicating earlier files on retry.
+      while (_pending.isNotEmpty && _current(generation)) {
+        final file = _pending.first;
+        final msg = await widget.client.upload(
           widget.channel,
-          picked.name,
-          builder.takeBytes(),
+          file.name,
+          file.bytes,
         );
-      } else {
-        msg = await widget.client.post(widget.channel, draft.trim());
+        if (!_current(generation)) return;
+        setState(() {
+          _messages[msg.id] = msg;
+          _pending.removeAt(0);
+        });
       }
-      if (!mounted || _denied) return;
-      _messages[msg.id] = msg;
-      if (!file && _text.text == draft) _text.clear();
+      if (draft.trim().isNotEmpty && _current(generation)) {
+        final msg = await widget.client.post(widget.channel, draft.trim());
+        if (!_current(generation)) return;
+        _messages[msg.id] = msg;
+        if (_text.text == draft) _text.clear();
+      }
+      if (!_current(generation)) return;
       if (_scroll.hasClients) _scroll.jumpTo(0);
       _focus.requestFocus();
       unawaited(_refresh());
     } catch (e) {
-      if (mounted) {
-        // A text mute is not a membership revocation.
+      if (_current(generation)) {
         _sendError = e is FormatException ? e.message : spaceError(e);
       }
     } finally {
       if (mounted) setState(() => _sending = false);
     }
   }
+
+  Widget _attachments() => Padding(
+    padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        for (final item in _pending)
+          Container(
+            key: ObjectKey(item),
+            margin: const EdgeInsets.only(bottom: 3),
+            padding: const EdgeInsets.only(left: 7),
+            decoration: BoxDecoration(
+              color: _composerColor,
+              borderRadius: BorderRadius.circular(9),
+            ),
+            child: Row(
+              children: [
+                DraftThumbnail(data: item.bytes, name: item.name),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        item.name,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(
+                          fontWeight: FontWeight.w600,
+                          color: moonlight,
+                          fontSize: 13,
+                        ),
+                      ),
+                      Text(
+                        '待发送 · ${(item.bytes.length / 1024).ceil()} KB',
+                        style: const TextStyle(
+                          color: workspaceSubtle,
+                          fontSize: 11,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                IconButton(
+                  tooltip: '移除附件',
+                  icon: const Icon(Icons.close_rounded, size: 18),
+                  onPressed: _sending
+                      ? null
+                      : () => setState(() {
+                          _pending.remove(item);
+                          _sendError = null;
+                        }),
+                ),
+              ],
+            ),
+          ),
+      ],
+    ),
+  );
 
   String _clock(DateTime t) {
     String pad(int n) => n.toString().padLeft(2, '0');
@@ -433,7 +632,7 @@ class _ChannelChatState extends State<ChannelChat> {
     final tiny = box.maxHeight < 135;
     final compact = box.maxWidth < 430;
     final hint = widget.channelName;
-    final maySend = !_sending && _done;
+    final maySend = !_sending && !_reading && _done;
     final buttonSize = tiny
         ? 34.0
         : compact
@@ -461,7 +660,7 @@ class _ChannelChatState extends State<ChannelChat> {
             children: [
               SizedBox.square(
                 dimension: buttonSize,
-                child: PopupMenuButton<bool>(
+                child: PopupMenuButton<String>(
                   key: const Key('chat_attach_button'),
                   tooltip: '添加附件',
                   enabled: maySend,
@@ -475,10 +674,21 @@ class _ChannelChatState extends State<ChannelChat> {
                   shape: RoundedRectangleBorder(
                     borderRadius: BorderRadius.circular(10),
                   ),
-                  onSelected: (image) => _send(file: true, image: image),
+                  onSelected: (item) =>
+                      item == 'paste' ? _paste() : _pick(item == 'image'),
                   itemBuilder: (_) => const [
                     PopupMenuItem(
-                      value: true,
+                      value: 'paste',
+                      child: Row(
+                        children: [
+                          Icon(Icons.content_paste_rounded, size: 19),
+                          SizedBox(width: 10),
+                          Text('从剪贴板粘贴'),
+                        ],
+                      ),
+                    ),
+                    PopupMenuItem(
+                      value: 'image',
                       child: Row(
                         children: [
                           Icon(Icons.image_outlined, size: 19),
@@ -488,7 +698,7 @@ class _ChannelChatState extends State<ChannelChat> {
                       ),
                     ),
                     PopupMenuItem(
-                      value: false,
+                      value: 'file',
                       child: Row(
                         children: [
                           Icon(Icons.attach_file_rounded, size: 19),
@@ -501,51 +711,66 @@ class _ChannelChatState extends State<ChannelChat> {
                 ),
               ),
               Expanded(
-                child: TextField(
-                  key: const Key('chat_input_field'),
-                  controller: _text,
-                  focusNode: _focus,
-                  inputFormatters: [LengthLimitingTextInputFormatter(2000)],
-                  minLines: 1,
-                  maxLines: tiny
-                      ? 1
-                      : box.maxHeight < 240
-                      ? 2
-                      : 4,
-                  textInputAction: TextInputAction.send,
-                  onSubmitted: (_) => _send(),
-                  style: const TextStyle(
-                    color: moonlight,
-                    fontSize: 14,
-                    height: 1.4,
-                  ),
-                  cursorColor: _highlight,
-                  decoration: InputDecoration(
-                    hintText: hint == null || box.maxWidth < 258
-                        ? '给频道发消息'
-                        : '发消息给 # $hint',
-                    hintStyle: const TextStyle(
+                child: Actions(
+                  actions: {
+                    PasteTextIntent: CallbackAction<PasteTextIntent>(
+                      onInvoke: (_) {
+                        unawaited(_paste());
+                        return null;
+                      },
+                    ),
+                  },
+                  child: TextField(
+                    key: const Key('chat_input_field'),
+                    contextMenuBuilder: _selectionMenu,
+                    contentInsertionConfiguration:
+                        ContentInsertionConfiguration(
+                          allowedMimeTypes: ChatAttachment.imageTypes.keys
+                              .toList(growable: false),
+                          onContentInserted: _insert,
+                        ),
+                    controller: _text,
+                    focusNode: _focus,
+                    inputFormatters: [LengthLimitingTextInputFormatter(2000)],
+                    minLines: 1,
+                    maxLines: tiny
+                        ? 1
+                        : box.maxHeight < 240
+                        ? 2
+                        : 4,
+                    textInputAction: TextInputAction.send,
+                    onSubmitted: (_) => _send(),
+                    style: const TextStyle(
+                      color: moonlight,
                       fontSize: 14,
-                      color: workspaceSubtle,
+                      height: 1.4,
                     ),
-                    hintMaxLines: 1,
-                    filled: false,
-                    isDense: true,
-                    contentPadding: EdgeInsets.symmetric(
-                      horizontal: 4,
-                      vertical: tiny ? 6 : 9,
+                    cursorColor: _highlight,
+                    decoration: InputDecoration(
+                      hintText: hint == null || box.maxWidth < 258
+                          ? '给频道发消息'
+                          : '发消息给 # $hint',
+                      hintStyle: const TextStyle(
+                        fontSize: 14,
+                        color: workspaceSubtle,
+                      ),
+                      hintMaxLines: 1,
+                      filled: false,
+                      isDense: true,
+                      contentPadding: EdgeInsets.symmetric(
+                        horizontal: 4,
+                        vertical: tiny ? 6 : 9,
+                      ),
+                      enabledBorder: InputBorder.none,
+                      focusedBorder: InputBorder.none,
                     ),
-                    enabledBorder: InputBorder.none,
-                    focusedBorder: InputBorder.none,
                   ),
                 ),
               ),
               if (box.maxWidth >= 300)
                 IconButton(
                   tooltip: '发送图片',
-                  onPressed: maySend
-                      ? () => _send(file: true, image: true)
-                      : null,
+                  onPressed: maySend ? () => _pick(true) : null,
                   padding: EdgeInsets.zero,
                   constraints: iconBounds,
                   icon: const Icon(
@@ -557,7 +782,7 @@ class _ChannelChatState extends State<ChannelChat> {
               if (!compact)
                 IconButton(
                   tooltip: '发送文件，最大 10 MB',
-                  onPressed: maySend ? () => _send(file: true) : null,
+                  onPressed: maySend ? () => _pick(false) : null,
                   padding: EdgeInsets.zero,
                   constraints: iconBounds,
                   icon: const Icon(
@@ -626,7 +851,9 @@ class _ChannelChatState extends State<ChannelChat> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      if (_sending)
+                      if (_pending.isNotEmpty && !_denied && !_muted)
+                        _attachments(),
+                      if (_sending || _reading)
                         const LinearProgressIndicator(
                           minHeight: 2,
                           color: _highlight,

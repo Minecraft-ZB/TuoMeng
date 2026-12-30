@@ -121,6 +121,27 @@ bool FlutterWindow::OnCreate() {
       flutter_controller_->engine()->messenger(), "tuomeng/network",
       &flutter::StandardMethodCodec::GetInstance());
   network_channel_->SetMethodCallHandler(HandleNetworkMethod);
+  clipboard_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
+      flutter_controller_->engine()->messenger(), "tuomeng/chat_clipboard",
+      &flutter::StandardMethodCodec::GetInstance());
+  clipboard_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<Value>& call,
+             std::unique_ptr<flutter::MethodResult<Value>> result) {
+        if (call.method_name() != "read") {
+          result->NotImplemented();
+          return;
+        }
+        if (paste_request_) {
+          result->Error("unavailable", "Paste already in progress");
+          return;
+        }
+        paste_request_ = tuomeng::paste::Read(GetHandle());
+        if (!paste_request_) {
+          result->Error("unavailable", "Clipboard unavailable");
+          return;
+        }
+        paste_result_ = std::move(result);
+      });
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -137,6 +158,12 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   if (flutter_controller_) {
+    if (clipboard_channel_) {
+      clipboard_channel_->SetMethodCallHandler(nullptr);
+      clipboard_channel_.reset();
+      paste_result_.reset();
+      paste_request_.reset();
+    }
     if (network_channel_) {
       network_channel_->SetMethodCallHandler(nullptr);
       network_channel_.reset();
@@ -156,6 +183,29 @@ LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  // File I/O and PNG encoding finish on a worker. Only the owning platform
+  // thread can deliver a MethodResult. A window message carries no pointers.
+  if (message == tuomeng::paste::kComplete) {
+    if (paste_request_ && paste_result_ && paste_request_->ready.load()) {
+      auto request = std::move(paste_request_);
+      auto reply = std::move(paste_result_);
+      if (request->error) {
+        reply->Error(request->error, "Paste unavailable");
+      } else if (request->files.empty()) {
+        reply->Success();
+      } else {
+        flutter::EncodableList files;
+        for (auto& item : request->files) {
+          flutter::EncodableMap entry;
+          entry.emplace(Value("name"), Value(std::move(item.name)));
+          entry.emplace(Value("bytes"), Value(std::move(item.bytes)));
+          files.emplace_back(std::move(entry));
+        }
+        reply->Success(Value(std::move(files)));
+      }
+    }
+    return 0;
+  }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {
     std::optional<LRESULT> result =

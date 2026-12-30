@@ -434,6 +434,64 @@ class _SharedFileTileState extends State<SharedFileTile> {
   }
 }
 
+/// A pasted screenshot is held only by the draft. Reuse the same bounded
+/// decoder as received attachments and release it immediately on removal.
+class DraftThumbnail extends StatefulWidget {
+  const DraftThumbnail({super.key, required this.data, required this.name});
+  final Uint8List data;
+  final String name;
+  @override
+  State<DraftThumbnail> createState() => _DraftThumbnailState();
+}
+
+class _DraftThumbnailState extends State<DraftThumbnail> {
+  ui.Image? image;
+  @override
+  void initState() {
+    super.initState();
+    if (!RegExp(
+      r'\.(png|jpe?g|gif|bmp|webp|avif|heic)$',
+      caseSensitive: false,
+    ).hasMatch(widget.name)) {
+      return;
+    }
+    _ImageQueue.add(() async {
+      if (!mounted) return;
+      try {
+        final frame = await _firstFrame(widget.data, 112);
+        if (!mounted) {
+          frame.image.dispose();
+          return;
+        }
+        setState(() => image = frame.image);
+      } catch (_) {
+        // A file can still be shared without an inline preview.
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    image?.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => SizedBox.square(
+    dimension: 36,
+    child: image == null
+        ? const Icon(
+            Icons.insert_drive_file_outlined,
+            color: _fileAction,
+            size: 24,
+          )
+        : ClipRRect(
+            borderRadius: BorderRadius.circular(5),
+            child: RawImage(image: image, fit: BoxFit.cover),
+          ),
+  );
+}
+
 class _Preview extends StatefulWidget {
   const _Preview({required this.file, required this.data});
   final SharedFile file;

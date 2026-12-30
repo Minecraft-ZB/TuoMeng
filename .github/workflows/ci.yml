@@ -72,6 +72,11 @@ jobs:
           c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-playback-suppression.cpp -o "$RUNNER_TEMP/test-playback"
           "$RUNNER_TEMP/test-playback"
 
+      - name: Test pasted screenshot and file boundaries
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror packaging/windows/test-chat-clipboard.cpp -o "$RUNNER_TEMP/test-clipboard"
+          "$RUNNER_TEMP/test-clipboard"
+
       - name: Test the optional authenticated voice path
         working-directory: packaging/voice
         run: |
