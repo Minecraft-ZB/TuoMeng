@@ -516,6 +516,26 @@ void main() {
       });
     }
 
+    test('recovery does not take over a held push-to-talk key', () async {
+      final env = await createJoinedController();
+      addTearDown(() async {
+        env.controller.dispose();
+        await env.bridge.dispose();
+      });
+      await env.controller.setInputMode(VoiceInputMode.ptt);
+      env.bridge.pttCtrl.add(PttKeyEvent(
+        pressed: true,
+        virtualKeyCode: 0x05,
+        timestamp: DateTime.now(),
+      ));
+      await Future<void>.delayed(Duration.zero);
+      expect(env.controller.isPttTransmitting, isTrue);
+      env.liveKit.micUpdates.clear();
+      env.liveKit.recovery.add(null);
+      await Future<void>.delayed(Duration.zero);
+      expect(env.liveKit.micUpdates, isEmpty);
+    });
+
     RoomSessionData nextRoom() => RoomSessionData(
       roomId: 'rm_next',
       roomName: '新房间',
@@ -558,6 +578,28 @@ void main() {
       expect(order, ['leaving', 'left', 'admitted']);
       expect(env.liveKit.connectedTokens, ['lk_1', 'lk_next']);
       expect(room.session?.roomId, 'rm_next');
+    });
+
+    test('switching during disconnect backoff cancels the old renewal before it starts', () async {
+      var renewals = 0;
+      final env = await createJoinedController(onRenew: () async {
+        renewals++;
+      });
+      final room = env.controller;
+      addTearDown(() async {
+        room.dispose();
+        await env.bridge.dispose();
+      });
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      await Future<void>.delayed(Duration.zero);
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      await room.leaveRoom();
+      await room.enterSpaceVoice(() async => nextRoom(), startMuted: true);
+      await Future<void>.delayed(const Duration(milliseconds: 1150));
+      expect(renewals, 0);
+      expect(room.session?.sessionToken, 'tok_next');
+      expect(env.liveKit.connectedTokens, ['lk_1', 'lk_next']);
+      expect(room.isManualMuted, isTrue);
     });
 
     for (final switchRooms in [false, true]) {
