@@ -6,6 +6,50 @@
 #include <windows.h>
 
 #include <iostream>
+#include <string_view>
+
+namespace {
+
+// Match Dart String.trim (Unicode White_Space plus the byte order mark).
+std::wstring_view Trim(std::wstring_view text) {
+  constexpr wchar_t whitespace[] =
+      L" \t\r\n\f\v\x0085\u00A0\u1680\u2000\u2001\u2002\u2003\u2004\u2005"
+      L"\u2006\u2007\u2008\u2009\u200A\u2028\u2029\u202F\u205F\u3000\uFEFF";
+  const auto first = text.find_first_not_of(whitespace);
+  if (first == std::wstring_view::npos) return {};
+  return text.substr(first, text.find_last_not_of(whitespace) - first + 1);
+}
+
+// Keep this in sync with parseProfileArg and sanitizeProfileId. Dart's
+// non-Unicode regexp replaces one UTF-16 code unit at a time.
+std::wstring ProfileFromArgs(int argc, wchar_t** argv) {
+  constexpr std::wstring_view prefix = L"--profile=";
+  std::wstring_view value;
+  for (int i = 1; i < argc; ++i) {
+    const auto arg = Trim(argv[i]);
+    if (arg.substr(0, prefix.size()) == prefix) {
+      value = Trim(arg.substr(prefix.size()));
+      break;
+    }
+    if (arg == L"--profile" && i + 1 < argc) {
+      value = Trim(argv[i + 1]);
+      break;
+    }
+  }
+  if (value.empty() || value == L"." || value == L"..") return L"default";
+
+  std::wstring profile(value.substr(0, 32));
+  for (auto& ch : profile) {
+    if (!(ch >= L'a' && ch <= L'z') && !(ch >= L'A' && ch <= L'Z') &&
+        !(ch >= L'0' && ch <= L'9') && ch != L'.' && ch != L'-' &&
+        ch != L'_') {
+      ch = L'_';
+    }
+  }
+  return profile;
+}
+
+}  // namespace
 
 void CreateAndAttachConsole() {
   if (::AllocConsole()) {
@@ -21,14 +65,16 @@ void CreateAndAttachConsole() {
   }
 }
 
-std::vector<std::string> GetCommandLineArguments() {
+std::vector<std::string> GetCommandLineArguments(std::wstring* profile) {
   // Convert the UTF-16 command line arguments to UTF-8 for the Engine to use.
   int argc;
   wchar_t** argv = ::CommandLineToArgvW(::GetCommandLineW(), &argc);
   if (argv == nullptr) {
+    *profile = L"default";
     return std::vector<std::string>();
   }
 
+  *profile = ProfileFromArgs(argc, argv);
   std::vector<std::string> command_line_arguments;
 
   // Skip the first argument as it's the binary name.

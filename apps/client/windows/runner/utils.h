@@ -12,8 +12,8 @@ void CreateAndAttachConsole();
 // encoded in UTF-8. Returns an empty std::string on failure.
 std::string Utf8FromUtf16(const wchar_t* utf16_string);
 
-// Gets the command line arguments passed in as a std::vector<std::string>,
-// encoded in UTF-8. Returns an empty std::vector<std::string> on failure.
-std::vector<std::string> GetCommandLineArguments();
+// Returns the original UTF-8 arguments for Flutter and the normalized profile
+// for the Windows instance guard.
+std::vector<std::string> GetCommandLineArguments(std::wstring* profile);
 
 #endif  // RUNNER_UTILS_H_
