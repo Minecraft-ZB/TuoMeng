@@ -58,17 +58,21 @@ export function parseEd25519PublicKey(input) {
   if (input instanceof crypto.KeyObject) {
     return input;
   }
-  const trimmed = String(input).trim();
-  if (trimmed.startsWith('-----BEGIN PUBLIC KEY-----')) {
-    return crypto.createPublicKey(trimmed);
+  const normalized = String(input).replace(/\r\n/g, '\n').trim();
+  if (normalized.startsWith('-----BEGIN PUBLIC KEY-----')) {
+    return crypto.createPublicKey(normalized);
   }
-  const buf = Buffer.from(trimmed, 'base64');
+  const buf = Buffer.from(normalized.replace(/\s+/g, ''), 'base64');
   if (buf.length === 32) {
     const spki = Buffer.concat([ED25519_SPKI_PREFIX, buf]);
     return crypto.createPublicKey({ key: spki, format: 'der', type: 'spki' });
   }
   if (buf.length === 44 && buf.subarray(0, 12).equals(ED25519_SPKI_PREFIX)) {
     return crypto.createPublicKey({ key: buf, format: 'der', type: 'spki' });
+  }
+  const maybePem = buf.toString('utf8').replace(/\r\n/g, '\n').trim();
+  if (maybePem.startsWith('-----BEGIN PUBLIC KEY-----')) {
+    return crypto.createPublicKey(maybePem);
   }
   throw new Error(
     `Unsupported Ed25519 public key format (decoded ${buf.length} bytes; expected 32-byte raw Base64, 44-byte SPKI Base64, or PEM)`,
@@ -82,17 +86,21 @@ export function parseEd25519PrivateKey(input) {
   if (input instanceof crypto.KeyObject) {
     return input;
   }
-  const trimmed = String(input).trim();
-  if (trimmed.startsWith('-----BEGIN')) {
-    return crypto.createPrivateKey(trimmed);
+  const normalized = String(input).replace(/\r\n/g, '\n').trim();
+  if (normalized.startsWith('-----BEGIN')) {
+    return crypto.createPrivateKey(normalized);
   }
-  const buf = Buffer.from(trimmed, 'base64');
+  const buf = Buffer.from(normalized.replace(/\s+/g, ''), 'base64');
   if (buf.length === 32) {
     const pkcs8 = Buffer.concat([ED25519_PKCS8_PREFIX, buf]);
     return crypto.createPrivateKey({ key: pkcs8, format: 'der', type: 'pkcs8' });
   }
   if (buf.length === 48 && buf.subarray(0, 16).equals(ED25519_PKCS8_PREFIX)) {
     return crypto.createPrivateKey({ key: buf, format: 'der', type: 'pkcs8' });
+  }
+  const maybePem = buf.toString('utf8').replace(/\r\n/g, '\n').trim();
+  if (maybePem.startsWith('-----BEGIN')) {
+    return crypto.createPrivateKey(maybePem);
   }
   throw new Error(
     `Unsupported Ed25519 private key format (decoded ${buf.length} bytes; expected PEM, 48-byte PKCS#8 Base64, or 32-byte seed Base64)`,

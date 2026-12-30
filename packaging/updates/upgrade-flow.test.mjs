@@ -6,7 +6,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 
-import { VALID_CHANNEL_RE, VALID_FILENAME_RE, sha256File } from './crypto-utils.mjs';
+import {
+  VALID_CHANNEL_RE,
+  VALID_FILENAME_RE,
+  exportRawPublicKeyBase64,
+  parseEd25519PrivateKey,
+  parseEd25519PublicKey,
+  sha256File,
+} from './crypto-utils.mjs';
 import { generateChannelKeypair } from './keygen.mjs';
 import { publishRelease } from './publish-release.mjs';
 import { checkAndDownloadUpdate, verifyLocalChannel } from './verify-manifest.mjs';
@@ -448,6 +455,27 @@ describe('update signing, atomic publish, and two-version upgrade (0.1.0+1 -> 0.
     } finally {
       if (server503) await server503.close();
       if (slowServer) await slowServer.close();
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it('tolerates CRLF/whitespace-wrapped Base64 and Base64-wrapped PEM keys uploaded from Windows', () => {
+    const workDir = makeTempDir('tuomeng-crlf-key-');
+    try {
+      const keys = generateChannelKeypair({ channel: 'test', outDir: workDir });
+      const rawPem = fs.readFileSync(keys.privateKeyPath, 'utf8');
+      const crlfPem = rawPem.replace(/\n/g, '\r\n');
+      const b64WrappedPem = `${Buffer.from(crlfPem, 'utf8').toString('base64').slice(0, 40)}\r\n${Buffer.from(crlfPem, 'utf8').toString('base64').slice(40)}\r\n`;
+      const crlfPub = `${keys.publicKeyBase64.slice(0, 20)}\r\n ${keys.publicKeyBase64.slice(20)}\r\n`;
+
+      const privFromCrlf = parseEd25519PrivateKey(crlfPem);
+      const privFromB64Pem = parseEd25519PrivateKey(b64WrappedPem);
+      const pubFromCrlf = parseEd25519PublicKey(crlfPub);
+
+      assert.equal(exportRawPublicKeyBase64(crypto.createPublicKey(privFromCrlf)), keys.publicKeyBase64);
+      assert.equal(exportRawPublicKeyBase64(crypto.createPublicKey(privFromB64Pem)), keys.publicKeyBase64);
+      assert.equal(exportRawPublicKeyBase64(pubFromCrlf), keys.publicKeyBase64);
+    } finally {
       fs.rmSync(workDir, { recursive: true, force: true });
     }
   });

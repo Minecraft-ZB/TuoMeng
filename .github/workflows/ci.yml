@@ -127,7 +127,8 @@ jobs:
             "--dart-define=TUOMENG_UPDATE_CHANNEL=test"
           )
           if (-not [string]::IsNullOrWhiteSpace($env:TUOMENG_TEST_UPDATE_PUBKEY)) {
-            $argsList += "--dart-define=TUOMENG_UPDATE_PUBKEY=$($env:TUOMENG_TEST_UPDATE_PUBKEY)"
+            $cleanPubkey = ($env:TUOMENG_TEST_UPDATE_PUBKEY -replace '[\r\n\s]+', '')
+            $argsList += "--dart-define=TUOMENG_UPDATE_PUBKEY=$cleanPubkey"
           }
           & flutter @argsList
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -199,7 +200,7 @@ jobs:
           if [ -n "$ANDROID_TEST_KEYSTORE_BASE64" ]; then
             mkdir -p "$RUNNER_TEMP/android-test-signing"
             KS_PATH="$RUNNER_TEMP/android-test-signing/test.jks"
-            printf '%s' "$ANDROID_TEST_KEYSTORE_BASE64" | base64 -d > "$KS_PATH"
+            printf '%s' "$ANDROID_TEST_KEYSTORE_BASE64" | tr -d '\r\n \t' | base64 -d > "$KS_PATH"
             echo "TUOMENG_ANDROID_KEYSTORE_PATH=$KS_PATH" >> "$GITHUB_ENV"
             echo "TUOMENG_ANDROID_STORE_PASSWORD=$ANDROID_TEST_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "TUOMENG_ANDROID_KEY_ALIAS=$ANDROID_TEST_KEY_ALIAS" >> "$GITHUB_ENV"
@@ -218,6 +219,7 @@ jobs:
         run: |
           flutter pub get
           EXTRA_DEFINES=("--dart-define=TUOMENG_UPDATE_CHANNEL=test")
+          TUOMENG_TEST_UPDATE_PUBKEY=$(printf '%s' "$TUOMENG_TEST_UPDATE_PUBKEY" | tr -d '\r\n \t')
           if [ -n "$TUOMENG_TEST_UPDATE_PUBKEY" ]; then
             EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${TUOMENG_TEST_UPDATE_PUBKEY}")
           fi
@@ -280,6 +282,7 @@ jobs:
         run: |
           flutter pub get
           EXTRA_DEFINES=("--dart-define=TUOMENG_UPDATE_CHANNEL=test")
+          TUOMENG_TEST_UPDATE_PUBKEY=$(printf '%s' "$TUOMENG_TEST_UPDATE_PUBKEY" | tr -d '\r\n \t')
           if [ -n "$TUOMENG_TEST_UPDATE_PUBKEY" ]; then
             EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${TUOMENG_TEST_UPDATE_PUBKEY}")
           fi
