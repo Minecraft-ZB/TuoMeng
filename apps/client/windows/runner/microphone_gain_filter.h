@@ -31,12 +31,15 @@ class MicrophoneGainFilter {
 
   void Reset() { previous_ = -1.0f; }
 
-  void Process(int frames, int capacity, float* samples) {
+  void Process(int frames, int capacity, float* samples, bool far_only = false) {
     if (channels_.load() != 1 || samples == nullptr || frames <= 0 ||
         frames > capacity) {
       return;
     }
-    const int percent = percent_.load();
+    const int configured = percent_.load();
+    // Never re-amplify a positively identified echo tail. The saved user
+    // setting still applies to near speech and simultaneous conversation.
+    const int percent = far_only && configured > 100 ? 100 : configured;
     if (percent == 100) {
       previous_ = 1.0f;
       return;

@@ -26,8 +26,8 @@ class CaptureGain final : public libwebrtc::RTCAudioProcessing::CustomProcessing
     filter.Initialize(channels);
   }
   void Process(int, int frames, int capacity, float* buffer) override {
-    if (mono_) tuomeng::SuppressPlayback(frames, capacity, buffer);
-    filter.Process(frames, capacity, buffer);
+    const bool far_only = mono_ && tuomeng::SuppressPlayback(frames, capacity, buffer);
+    filter.Process(frames, capacity, buffer, far_only);
     if (mono_) activity.Measure(frames, capacity, buffer);
   }
   void Reset(int) override {

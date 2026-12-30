@@ -56,8 +56,8 @@ class VoiceRoomController extends ChangeNotifier {
   int _micRevision = 0;
   bool _micRunning = false;
   bool _pttDown = false;
-  late final _playback = WindowsPlaybackSuppression(_safeNotify);
-  String get playbackSuppressionStatus => _playback.status;
+  final _playback = WindowsPlaybackSuppression();
+  ValueListenable<PlaybackReport> get playbackReport => _playback;
 
   bool _background = false;
   late final _activity = LocalVoiceActivity(
@@ -88,8 +88,9 @@ class VoiceRoomController extends ChangeNotifier {
       // Follow the endpoint WebRTC actually selected, including any fallback
       // after a pinned speaker disconnects. Do not guess from the saved ID.
       _playback.request(
-        _settings.playbackSuppressionEnabled && live && _activeOutput != null,
+        _settings.playbackSuppressionEnabled && live,
         outputDeviceId: _activeOutput,
+        mode: _settings.playbackMode,
       );
     }
   }
@@ -102,9 +103,12 @@ class VoiceRoomController extends ChangeNotifier {
     _playback.request(false);
   }
 
-  Future<void> setPlaybackSuppression(bool enabled) async {
+  Future<void> setPlaybackSuppression(bool enabled, {PlaybackMode? mode}) async {
     if (_disposed || _bridge.platformName != 'windows') return;
-    _settings = _settings.copyWith(playbackSuppressionEnabled: enabled);
+    _settings = _settings.copyWith(
+      playbackSuppressionEnabled: enabled,
+      playbackMode: mode,
+    );
     _syncMicFeedback();
     _safeNotify();
     try {
@@ -605,8 +609,10 @@ class VoiceRoomController extends ChangeNotifier {
       }
       if (_disposed || session != _audioSession) return;
       if (prepare || previous != input) {
-        _activity.request(false);
-        _activeSpeakers.remove(_session?.participantId);
+        // An old room response is invalid on a new mic, even when the
+        // speaker is unchanged. Keep the PTT key state and mute policy.
+        _micRunning = false;
+        _syncMicFeedback();
         final ok = input != null && await _bridge.selectAudioInputDevice(input);
         if (_disposed || session != _audioSession) return;
         _activeInput = ok ? input : null;
@@ -2119,6 +2125,7 @@ class VoiceRoomController extends ChangeNotifier {
     _disposed = true;
     _memberLatency.clear();
     _stopMicFeedback();
+    _playback.dispose();
     _watchDevices();
     if (_gainSave?.isActive ?? false) {
       _gainSave?.cancel();

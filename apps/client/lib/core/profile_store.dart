@@ -24,6 +24,7 @@ class UserProfileSettings {
     this.pttReleaseDelayMs = 180,
     this.audioProcessing = const AudioProcessingSettings(),
     bool? playbackSuppressionEnabled,
+    this.playbackMode = PlaybackMode.auto,
     this.microphoneGainPercent = 100,
     this.selectedInputDeviceId,
     this.selectedOutputDeviceId,
@@ -49,6 +50,7 @@ class UserProfileSettings {
   final bool? _playbackSuppressionEnabled;
   bool get playbackSuppressionEnabled =>
       _playbackSuppressionEnabled ?? audioProcessing.echoCancellation;
+  final PlaybackMode playbackMode;
   final int microphoneGainPercent;
   final String? selectedInputDeviceId;
   final String? selectedOutputDeviceId;
@@ -73,6 +75,7 @@ class UserProfileSettings {
     int? pttReleaseDelayMs,
     AudioProcessingSettings? audioProcessing,
     bool? playbackSuppressionEnabled,
+    PlaybackMode? playbackMode,
     int? microphoneGainPercent,
     String? selectedInputDeviceId,
     bool clearSelectedInputDevice = false,
@@ -97,6 +100,7 @@ class UserProfileSettings {
       audioProcessing: audioProcessing ?? this.audioProcessing,
       playbackSuppressionEnabled:
           playbackSuppressionEnabled ?? this.playbackSuppressionEnabled,
+      playbackMode: playbackMode ?? this.playbackMode,
       microphoneGainPercent:
           (microphoneGainPercent ?? this.microphoneGainPercent).clamp(0, 200),
       selectedInputDeviceId: clearSelectedInputDevice
@@ -125,6 +129,7 @@ class UserProfileSettings {
         'pttReleaseDelayMs': pttReleaseDelayMs,
         'audioProcessing': audioProcessing.toJson(),
         'playbackSuppressionEnabled': playbackSuppressionEnabled,
+        'playbackMode': playbackMode.name,
         'microphoneGainPercent': microphoneGainPercent,
         'selectedInputDeviceId': selectedInputDeviceId,
         'selectedOutputDeviceId': selectedOutputDeviceId,
@@ -165,6 +170,10 @@ class UserProfileSettings {
       playbackSuppressionEnabled: json['playbackSuppressionEnabled'] is bool
           ? json['playbackSuppressionEnabled'] as bool
           : null,
+      playbackMode: PlaybackMode.values.firstWhere(
+        (mode) => mode.name == json['playbackMode'],
+        orElse: () => PlaybackMode.auto,
+      ),
       microphoneGainPercent: json['microphoneGainPercent'] is int
           ? (json['microphoneGainPercent'] as int).clamp(0, 200)
           : 100,

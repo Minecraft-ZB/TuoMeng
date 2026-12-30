@@ -736,6 +736,9 @@ class MemberStateSyncPayload {
   }
 }
 
+/// Windows 本机外放处理。实际检测到的设备类型不覆盖用户的选择。
+enum PlaybackMode { auto, headphones, speaker, bluetooth }
+
 /// 音频前处理开关（默认全开，支持在设置页独立开关）。
 class AudioProcessingSettings {
   const AudioProcessingSettings({

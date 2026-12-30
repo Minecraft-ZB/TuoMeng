@@ -69,8 +69,12 @@ jobs:
         run: |
           c++ -std=c++17 -Wall -Wextra -Werror packaging/windows/test-microphone-gain.cpp -o "$RUNNER_TEMP/test-mic"
           "$RUNNER_TEMP/test-mic"
-          c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-playback-suppression.cpp -o "$RUNNER_TEMP/test-playback"
-          "$RUNNER_TEMP/test-playback"
+      - name: Test speaker timing, Bluetooth tails and simultaneous speech
+        run: |
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-playback-timing.cpp -o "$RUNNER_TEMP/test-timing"
+          "$RUNNER_TEMP/test-timing"
+          c++ -std=c++17 -O2 -Wall -Wextra -Werror packaging/windows/test-echo-canceller.cpp -o "$RUNNER_TEMP/test-echo"
+          "$RUNNER_TEMP/test-echo"
 
       - name: Test pasted screenshot and file boundaries
         run: |
@@ -121,6 +125,25 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+
+      - name: Verify the native Windows audio path without opening devices
+        shell: pwsh
+        run: |
+          $where = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $where -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (!$vs) { throw 'MSVC not found' }
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $source = Join-Path $env:GITHUB_WORKSPACE 'packaging\windows'
+          $native = Join-Path $env:GITHUB_WORKSPACE 'apps\client\windows\runner'
+          Set-Location -LiteralPath $env:RUNNER_TEMP
+          cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /DNOMINMAX /DUNICODE /D_UNICODE "$source\test-playback-timing.cpp" "$native\playback_suppression.cpp" ole32.lib cfgmgr32.lib /Fe:timing.exe
+          if ($LASTEXITCODE) { throw 'Windows audio compilation failed' }
+          .\timing.exe
+          if ($LASTEXITCODE) { throw 'Windows audio timing test failed' }
+          cl /nologo /std:c++17 /EHsc /O2 "$source\test-echo-canceller.cpp" /Fe:echo-tests.exe
+          if ($LASTEXITCODE) { throw 'Windows echo test compilation failed' }
+          .\echo-tests.exe
 
       - uses: actions/setup-node@v4
         with:

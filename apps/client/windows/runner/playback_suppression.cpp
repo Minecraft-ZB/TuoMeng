@@ -1,9 +1,12 @@
 #include "playback_suppression.h"
 
 #include <windows.h>
+#include <initguid.h>
 #include <audioclient.h>
+#include <cfgmgr32.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
+#include <propsys.h>
 #include <wrl/client.h>
 #include <process.h>
 
@@ -11,47 +14,31 @@
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <new>
+#include <type_traits>
 #include <utility>
 
-#include "playback_filter.h"
+#include "playback_pipeline.h"
 
 namespace tuomeng {
 namespace {
 
 using Microsoft::WRL::ComPtr;
-enum class State { off, starting, ready, unavailable };
+enum class State { off, starting, ready, headphones, unavailable };
 std::atomic<State> state{State::off};
 std::atomic<unsigned> reset_id{0};
-std::atomic<ULONGLONG> last_mic{0};
-std::atomic<ULONGLONG> opened{0};
+std::atomic<EchoMode> last_mode{EchoMode::speaker};
 
-// A bounded hand-off. The real-time microphone callback never waits, makes
-// COM calls or allocates. Only a scalar gain travels back from the worker.
-SRWLOCK queue_lock = SRWLOCK_INIT;
-struct Exchange {
-  AnalysisFrame frames[5]{};
-  int count = 0;
-  unsigned generation = 0;
-  float gain = 1.0f;
-  ULONGLONG updated = 0;
-};
-Exchange queue;
 struct Worker {
   HANDLE wake = nullptr;
   HANDLE thread = nullptr;
   std::wstring endpoint;
+  std::string preference;
   bool enabled = false;
   bool closing = false;
 };
 SRWLOCK request_lock = SRWLOCK_INIT;
 Worker worker;
-
-void ClearExchange() {
-  AcquireSRWLockExclusive(&queue_lock);
-  SecureZeroMemory(&queue, sizeof(queue));
-  queue.gain = 1.0f;
-  ReleaseSRWLockExclusive(&queue_lock);
-}
 
 bool ReadEndpoint(const std::wstring& requested, IMMDeviceEnumerator* devices,
                   ComPtr<IMMDevice>& endpoint,
@@ -120,42 +107,79 @@ struct Format {
   }
 };
 
-struct Analysis {
-  static constexpr ULONGLONG kTailMs = PlaybackFilter::kTailMs;
-  PlaybackFilter filter;
-  AnalysisSampler sampler;
-  ULONGLONG last_packet = 0;
-  unsigned generation = 0;
-
-  void Reset() {
-    SecureZeroMemory(&filter, sizeof(filter));
-    filter = PlaybackFilter{};
-    sampler = AnalysisSampler{};
-    last_packet = 0;
-    generation = reset_id.load();
-    ClearExchange();
-  }
-
-  void Update() {
-    AnalysisFrame pending[5]{};
-    AcquireSRWLockExclusive(&queue_lock);
-    const int count = queue.count;
-    std::copy_n(queue.frames, count, pending);
-    queue.count = 0;
-    ReleaseSRWLockExclusive(&queue_lock);
-    if (!count) return;
-    float gain = 1.0f;
-    const auto elapsed = GetTickCount64() - last_packet;
-    if (last_packet && elapsed <= kTailMs) {
-      filter.AdvanceIdle(static_cast<int>(elapsed));
-      for (int i = 0; i < count; ++i) gain = filter.Analyze(pending[i]);
+// Windows labels some A2DP loudspeakers as headphones. Check the PnP
+// transport before the friendly form factor. No endpoint names are logged.
+EchoMode SelectMode(const std::string& pref, IMMDevice* device,
+                    const std::wstring& id) {
+  if (pref == "headphones") return EchoMode::headphones;
+  if (pref == "speaker") return EchoMode::speaker;
+  if (pref == "bluetooth") return EchoMode::bluetooth;
+  auto instance = std::wstring(L"SWD\\MMDEVAPI\\") + id;
+  DEVINST node = 0;
+  if (CM_Locate_DevNodeW(&node, instance.data(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
+    for (int i = 0; i < 5; ++i) {
+      DEVINST parent = 0;
+      if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
+      wchar_t key[MAX_DEVICE_ID_LEN]{};
+      if (CM_Get_Device_IDW(parent, key, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) break;
+      if (_wcsnicmp(key, L"BTH", 3) == 0) return EchoMode::bluetooth;
+      node = parent;
     }
-    SecureZeroMemory(pending, sizeof(pending));
-    AcquireSRWLockExclusive(&queue_lock);
-    queue.gain = gain;
-    queue.generation = generation;
-    queue.updated = GetTickCount64();
-    ReleaseSRWLockExclusive(&queue_lock);
+  }
+  ComPtr<IPropertyStore> properties;
+  if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.GetAddressOf()))) {
+    PROPVARIANT form{};
+    const HRESULT hr = properties->GetValue(PKEY_AudioEndpoint_FormFactor, &form);
+    const bool headphones = SUCCEEDED(hr) && form.vt == VT_UI4 &&
+        (form.ulVal == Headphones || form.ulVal == Headset);
+    PropVariantClear(&form);
+    if (headphones) return EchoMode::headphones;
+  }
+  return EchoMode::speaker;
+}
+
+const char* ModeName(EchoMode mode) {
+  if (mode == EchoMode::bluetooth) return "bluetooth";
+  if (mode == EchoMode::headphones) return "headphones";
+  return "speaker";
+}
+
+double ClockScale() {
+  LARGE_INTEGER hz{};
+  QueryPerformanceFrequency(&hz);
+  return 48000.0 / static_cast<double>(hz.QuadPart);
+}
+
+int64_t ClockNow(double scale) {
+  LARGE_INTEGER tick{};
+  QueryPerformanceCounter(&tick);
+  return static_cast<int64_t>(static_cast<double>(tick.QuadPart) * scale);
+}
+
+// Created, published and scrubbed by the worker. Only the mic thread runs
+// the adaptive filter. The UI sees scalars only. Counters expire when audio
+// stops, even if the WASAPI stream is technically still open.
+struct Session : PlaybackPipeline {
+  Session(EchoMode choice, unsigned revision)
+      : PlaybackPipeline(choice), generation(revision) {}
+  unsigned generation;
+  double scale = ClockScale();
+  ULONGLONG opened = GetTickCount64();
+};
+
+SRWLOCK session_lock = SRWLOCK_INIT;
+Session* active = nullptr;
+
+// Exclusive access is only needed to install or retire a session. The
+// microphone callback uses try-lock; it must never wait for an audio driver.
+struct SessionRelease {
+  void operator()(Session* session) const {
+    AcquireSRWLockExclusive(&session_lock);
+    if (active == session) active = nullptr;
+    ReleaseSRWLockExclusive(&session_lock);
+    static_assert(std::is_trivially_destructible_v<Session>);
+    SecureZeroMemory(session, sizeof(*session));
+    delete session;
   }
 };
 
@@ -171,7 +195,8 @@ void PublishState(State value) {
 
 // Capture only a render endpoint in shared loopback mode. Never create a
 // WebRTC stream/track, write a file, adjust a device or touch session volume.
-void FollowOutput(const std::wstring& requested) {
+void FollowOutput(const std::wstring& requested, const std::string& preference,
+                  unsigned generation) {
   ComPtr<IMMDeviceEnumerator> devices;
   if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr,
                               CLSCTX_INPROC_SERVER,
@@ -179,6 +204,21 @@ void FollowOutput(const std::wstring& requested) {
   ComPtr<IMMDevice> device;
   std::wstring current;
   if (!ReadEndpoint(requested, devices.Get(), device, current)) return;
+  const EchoMode mode = SelectMode(preference, device.Get(), current);
+  if (Stopping()) return;
+  last_mode.store(mode);
+  if (mode == EchoMode::headphones) {
+    // Keep WebRTC's own processing. Do not open a loopback endpoint.
+    PublishState(State::headphones);
+    while (!Stopping(900) && generation == reset_id.load()) {
+      if (!requested.empty()) continue;
+      ComPtr<IMMDevice> next;
+      std::wstring next_id;
+      if (!ReadEndpoint(requested, devices.Get(), next, next_id) ||
+          next_id != current) break;
+    }
+    return;
+  }
   ComPtr<IAudioClient> audio;
   if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
                               nullptr, reinterpret_cast<void**>(audio.GetAddressOf())))) return;
@@ -193,13 +233,19 @@ void FollowOutput(const std::wstring& requested) {
   ComPtr<IAudioCaptureClient> capture;
   if (FAILED(audio->GetService(IID_PPV_ARGS(capture.GetAddressOf()))) ||
       Stopping() || FAILED(audio->Start())) return;
-  Analysis analysis;
-  analysis.Reset();
-  opened.store(GetTickCount64());
+  std::unique_ptr<Session, SessionRelease> session(
+      new (std::nothrow) Session(mode, generation));
+  if (!session || Stopping()) {
+    audio->Stop();
+    return;
+  }
+  AcquireSRWLockExclusive(&session_lock);
+  active = session.get();
+  ReleaseSRWLockExclusive(&session_lock);
   PublishState(State::ready);
   ULONGLONG check = GetTickCount64();
   bool valid = true;
-  while (valid && !Stopping(7)) {
+  while (valid && !Stopping(4) && generation == reset_id.load()) {
     const auto now = GetTickCount64();
     if (requested.empty() && now - check >= 1000) {
       ComPtr<IMMDevice> next;
@@ -208,44 +254,43 @@ void FollowOutput(const std::wstring& requested) {
           next_id != current) break;
       check = now;
     }
-    if (analysis.generation != reset_id.load()) analysis.Reset();
     for (int n = 0; n < 8 && !Stopping(); ++n) {
       BYTE* samples = nullptr;
       UINT32 frames = 0;
       DWORD flags = 0;
-      const HRESULT hr = capture->GetBuffer(&samples, &frames, &flags, nullptr, nullptr);
+      UINT64 position = 0;
+      UINT64 time_100ns = 0;
+      const HRESULT hr = capture->GetBuffer(&samples, &frames, &flags,
+                                            &position, &time_100ns);
       if (hr == AUDCLNT_S_BUFFER_EMPTY) break;
       if (FAILED(hr)) {
         valid = false;
         break;
       }
-      if (now - analysis.last_packet > Analysis::kTailMs) {
-        analysis.Reset();
-      } else if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
-        // Resume of a silent mixer does not invalidate audio still queued at
-        // the speaker. Discard only a partially integrated render sample.
-        analysis.sampler = AnalysisSampler{};
-      }
       if (Stopping() || frames > static_cast<UINT32>(format.rate / 5)) {
         valid = false;
       } else {
+        const int64_t tick = ClockNow(session->scale);
+        // WASAPI returns the packet start in 100 ns units, not QPC ticks.
+        int64_t first = static_cast<int64_t>(static_cast<double>(time_100ns) * 0.0048);
+        if ((flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) || !time_100ns ||
+            std::abs(first - tick) > 12000) {
+          first = tick - static_cast<int64_t>(frames) * 48000 / format.rate;
+        }
+        auto& timeline = session->timeline;
+        timeline.Begin(first, format.rate, (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) != 0);
         const bool silent = !samples || (flags & AUDCLNT_BUFFERFLAGS_SILENT);
         for (UINT32 i = 0; i < frames; ++i) {
-          const float value = silent ? 0.0f : format.Mono(samples + i * mix->nBlockAlign);
-          analysis.sampler.Push(value, format.rate, [&](float output) {
-            analysis.filter.Reference(output);
-          });
+          timeline.Sample(silent ? 0.0f : format.Mono(samples + i * mix->nBlockAlign));
         }
-        analysis.last_packet = now;
+        timeline.End();
       }
       if (FAILED(capture->ReleaseBuffer(frames))) valid = false;
       if (!valid) break;
     }
-    if (valid) analysis.Update();
   }
   PublishState(State::unavailable);
-  SecureZeroMemory(&analysis, sizeof(analysis));
-  ClearExchange();
+  session.reset();
   audio->Stop();
 }
 
@@ -256,6 +301,8 @@ unsigned __stdcall Run(void*) {
     const bool closing = worker.closing;
     const bool enabled = worker.enabled;
     const auto endpoint = worker.endpoint;
+    const auto preference = worker.preference;
+    const auto generation = reset_id.load();
     ResetEvent(worker.wake);
     ReleaseSRWLockExclusive(&request_lock);
     if (closing) break;
@@ -264,7 +311,11 @@ unsigned __stdcall Run(void*) {
       WaitForSingleObject(worker.wake, INFINITE);
       continue;
     }
-    if (SUCCEEDED(hr) && !Stopping()) FollowOutput(endpoint);
+    if (SUCCEEDED(hr) && !Stopping()) FollowOutput(endpoint, preference, generation);
+    if (generation != reset_id.load()) {
+      PublishState(State::starting);
+      continue;
+    }
     PublishState(State::unavailable);
     Stopping(900);
   }
@@ -275,62 +326,54 @@ unsigned __stdcall Run(void*) {
 
 void ResetPlaybackAnalysis() {
   ++reset_id;
-  last_mic.store(0);
 }
 
-void SuppressPlayback(int frames, int capacity, float* samples) {
-  // This state belongs only to the WebRTC capture thread.
-  static float previous = 1.0f;
-  static unsigned generation = 0;
+bool SuppressPlayback(int frames, int capacity, float* samples) {
   if (state.load() != State::ready || !samples || frames > capacity ||
-      frames < 80 || frames > 3840) {
-    previous = 1.0f;
-    return;
+      frames < 80 || frames > 960 || !TryAcquireSRWLockShared(&session_lock)) {
+    return false;
   }
-  last_mic.store(GetTickCount64());
-  const unsigned current = reset_id.load();
-  if (generation != current) {
-    previous = 1.0f;
-    generation = current;
+  const bool far_only = active && active->generation == reset_id.load() &&
+      active->Process(frames, samples, ClockNow(active->scale), GetTickCount64());
+  ReleaseSRWLockShared(&session_lock);
+  return far_only;
+}
+
+PlaybackInfo ReadPlaybackInfo() {
+  const auto selected = ModeName(last_mode.load());
+  switch (state.load()) {
+    case State::starting: return {"starting", selected};
+    case State::unavailable: return {"unavailable", selected};
+    case State::headphones: return {"headphones", "headphones"};
+    case State::off: return {"off", selected};
+    case State::ready: break;
   }
-  AnalysisFrame frame{};
-  int index = 0;
-  AnalysisSampler sampler;
-  for (int i = 0; i < frames; ++i) {
-    sampler.Push(samples[i], frames * 100, [&](float value) {
-      if (index < 40) frame[index++] = value;
-    });
-  }
-  float target = 1.0f;
-  if (TryAcquireSRWLockExclusive(&queue_lock)) {
-    if (state.load() == State::ready && queue.count < 5 && current == reset_id.load()) {
-      queue.frames[queue.count++] = frame;
-      if (current == queue.generation && GetTickCount64() - queue.updated < 60) {
-        target = queue.gain;
-      }
+  PlaybackInfo info{"starting", selected};
+  AcquireSRWLockShared(&session_lock);
+  if (active && active->generation == reset_id.load()) {
+    info.mode = ModeName(active->mode);
+    const auto now = GetTickCount64();
+    const auto recent = [now](ULONGLONG stamp, ULONGLONG age) {
+      return stamp != 0 && (stamp >= now || now - stamp <= age);
+    };
+    if (!recent(active->last_mic.load(), 1000)) {
+      info.state = recent(active->opened, 1000) ? "starting" : "unavailable";
+    } else if (recent(active->match.load(), 420)) {
+      info.state = recent(active->overlap.load(), 320) ? "doubleTalk" : "matched";
+      info.delay_ms = active->delay.load();
+      info.reduction_db = active->reduction.load();
+    } else {
+      info.state = recent(active->last_sound.load(), 1300) ? "learning" : "waiting";
     }
-    ReleaseSRWLockExclusive(&queue_lock);
   }
-  if (previous == 1.0f && target == 1.0f) return;
-  const float step = (target - previous) / static_cast<float>(frames);
-  for (int i = 0; i < frames; ++i) {
-    samples[i] *= previous + step * static_cast<float>(i + 1);
-  }
-  previous = target;
+  ReleaseSRWLockShared(&session_lock);
+  return info;
 }
 
 const char* PlaybackSuppressionStatus() {
-  switch (state.load()) {
-    case State::starting: return "starting";
-    case State::ready: {
-      const auto now = GetTickCount64();
-      const auto mic = last_mic.load();
-      if (mic && now - mic < 1000) return "ready";
-      return now - opened.load() < 1000 ? "starting" : "unavailable";
-    }
-    case State::unavailable: return "unavailable";
-    default: return "off";
-  }
+  const auto info = ReadPlaybackInfo();
+  return state.load() == State::ready && std::strcmp(info.state, "unavailable") &&
+      std::strcmp(info.state, "starting") ? "ready" : info.state;
 }
 
 void StopPlaybackSuppression() {
@@ -349,11 +392,13 @@ void StopPlaybackSuppression() {
   }
   if (worker.wake) CloseHandle(worker.wake);
   worker = Worker{};
-  ClearExchange();
   state.store(State::off);
 }
 
-bool ConfigurePlaybackSuppression(bool enabled, const std::string& endpoint) {
+bool ConfigurePlaybackSuppression(bool enabled, const std::string& endpoint,
+                                  const std::string& mode) {
+  if (enabled && mode != "auto" && mode != "headphones" &&
+      mode != "speaker" && mode != "bluetooth") return false;
   if (!enabled && !worker.thread) {
     state.store(State::off);
     return true;
@@ -381,12 +426,12 @@ bool ConfigurePlaybackSuppression(bool enabled, const std::string& endpoint) {
     }
   }
   AcquireSRWLockExclusive(&request_lock);
-  if (enabled != worker.enabled || next != worker.endpoint) {
+  if (enabled != worker.enabled || next != worker.endpoint || mode != worker.preference) {
     worker.enabled = enabled;
     worker.endpoint = std::move(next);
+    worker.preference = mode;
     state.store(enabled ? State::starting : State::off);
     ResetPlaybackAnalysis();
-    ClearExchange();
     SetEvent(worker.wake);
   }
   ReleaseSRWLockExclusive(&request_lock);

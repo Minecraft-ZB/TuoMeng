@@ -5,6 +5,7 @@ import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/update_service.dart';
 import '../../platform/platform_bridge.dart';
+import '../../platform/playback_suppression.dart';
 import '../../platform/windows_platform.dart';
 import '../update/update_dialog.dart';
 import '../dream_ui.dart';
@@ -247,22 +248,20 @@ class SettingsPage extends StatelessWidget {
                                       ap.copyWith(echoCancellation: v),
                                     ),
                               ),
-                              if (windows)
+                              if (windows) ...[
                                 SwitchListTile(
                                   key: const Key('playback_suppression'),
                                   contentPadding: EdgeInsets.zero,
                                   title: const Text('外放串音抑制'),
-                                  subtitle: Text(
-                                    '${switch (controller.playbackSuppressionStatus) {
-                                      'ready' => '正在抑制外放串音。',
-                                      'starting' => '正在启动。',
-                                      'unavailable' => '暂时不可用，语音通话可继续。',
-                                      _ => settings.playbackSuppressionEnabled ? '开麦时自动启用。' : '已关闭。',
-                                    }}仅在通话开麦时，对照托梦实际使用的输出设备。直播和通话用同一个音箱效果更好。仅在本机处理，参考声音不会保存或上传。',
+                                  subtitle: const Text(
+                                    '通话开麦时，在本机对照当前输出设备。参考声音不会保存或上传。',
                                   ),
                                   value: settings.playbackSuppressionEnabled,
                                   onChanged: controller.setPlaybackSuppression,
                                 ),
+                                if (settings.playbackSuppressionEnabled)
+                                  _PlaybackPanel(controller),
+                              ],
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 title: const Text('背景降噪'),
@@ -702,6 +701,144 @@ class SettingsPage extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _PlaybackPanel extends StatelessWidget {
+  const _PlaybackPanel(this.controller);
+  final VoiceRoomController controller;
+
+  static String _label(PlaybackMode mode) => switch (mode) {
+    PlaybackMode.auto => '自动识别',
+    PlaybackMode.headphones => '耳机',
+    PlaybackMode.speaker => '普通音箱',
+    PlaybackMode.bluetooth => '蓝牙音箱',
+  };
+
+  @override
+  Widget build(BuildContext context) {
+    final settings = controller.settings;
+    final selected = settings.playbackMode;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(top: 4, bottom: 8),
+      padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
+      decoration: BoxDecoration(
+        color: nightBase,
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: nightLine),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Wrap(
+            alignment: WrapAlignment.spaceBetween,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 8,
+            children: [
+              const Text('处理模式', style: TextStyle(color: moonlight)),
+              DropdownButtonHideUnderline(
+                child: DropdownButton<PlaybackMode>(
+                  key: const Key('playback_mode'),
+                  value: selected,
+                  borderRadius: BorderRadius.circular(12),
+                  items: [
+                    for (final mode in PlaybackMode.values)
+                      DropdownMenuItem(
+                        value: mode,
+                        child: Text(
+                          _label(mode),
+                          style: const TextStyle(
+                            color: dreamMint,
+                            fontSize: 14,
+                          ),
+                        ),
+                      ),
+                  ],
+                  onChanged: (mode) {
+                    if (mode != null && mode != selected) {
+                      controller.setPlaybackSuppression(true, mode: mode);
+                    }
+                  },
+                ),
+              ),
+            ],
+          ),
+          ValueListenableBuilder<PlaybackReport>(
+            valueListenable: controller.playbackReport,
+            builder: (context, report, _) {
+              final mode = report.mode ?? selected;
+              final detected =
+                  selected == PlaybackMode.auto && report.mode != null
+                  ? '${_label(mode)} · '
+                  : '';
+              final (color, status) = switch (report.state) {
+                PlaybackState.off => (starlight, '开麦后检测'),
+                PlaybackState.starting => (starlight, '正在连接输出设备'),
+                PlaybackState.unavailable => (dreamCoral, '暂时不可用，请检查输出设备'),
+                PlaybackState.headphones => (starlight, '已跳过外放处理'),
+                PlaybackState.waiting => (starlight, '等待音箱播放声音'),
+                PlaybackState.learning => (dreamLilac, '尚未匹配到回声'),
+                PlaybackState.matched => (dreamMint, '已识别回声'),
+                PlaybackState.doubleTalk => (dreamMint, '双方同时说话，优先保护你的声音'),
+              };
+              final readings = [
+                if (report.delayMs case final delay?) '回声延迟约 $delay ms',
+                if (report.reductionDb case final db?) '整段声音压低 $db dB',
+              ];
+              return Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Row(
+                    children: [
+                      Icon(Icons.graphic_eq_rounded, color: color, size: 18),
+                      const SizedBox(width: 6),
+                      Expanded(
+                        child: Text(
+                          '$detected$status',
+                          key: const Key('playback_status'),
+                          style: TextStyle(
+                            color: color,
+                            fontSize: 14,
+                            height: 1.5,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                  if (mode != PlaybackMode.headphones)
+                    Text(
+                      readings.isNotEmpty
+                          ? readings.join('  ·  ')
+                          : switch (report.state) {
+                              PlaybackState.matched ||
+                              PlaybackState.doubleTalk => '正在估算延迟和压低量。',
+                              _ => '识别到回声后显示估计延迟和压低量。',
+                            },
+                      style: const TextStyle(
+                        color: moonlight,
+                        fontSize: 13,
+                        height: 1.65,
+                      ),
+                    ),
+                  Text(
+                    mode == PlaybackMode.headphones
+                        ? '耳机模式保留上方的回声消除设置。'
+                        : '压低量只反映这一步对整段声音的影响，不能代表回声消除率。'
+                              '${mode == PlaybackMode.bluetooth && settings.audioProcessing.autoGainControl ? '仍有回声时，可尝试关闭下方的自动调节音量。' : ''}',
+                    style: const TextStyle(
+                      color: starlight,
+                      fontSize: 12,
+                      height: 1.5,
+                    ),
+                  ),
+                ],
+              );
+            },
+          ),
+        ],
+      ),
     );
   }
 }

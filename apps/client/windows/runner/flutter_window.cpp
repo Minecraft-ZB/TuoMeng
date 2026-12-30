@@ -42,6 +42,15 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     result->Success(Value(std::string(tuomeng::PlaybackSuppressionStatus())));
     return;
   }
+  if (call.method_name() == "playbackSuppressionInfo") {
+    const auto info = tuomeng::ReadPlaybackInfo();
+    result->Success(Value(flutter::EncodableMap{
+        {Value("state"), Value(std::string(info.state))},
+        {Value("mode"), Value(std::string(info.mode))},
+        {Value("delayMs"), Value(info.delay_ms)},
+        {Value("reductionDb"), Value(info.reduction_db)}}));
+    return;
+  }
   if (call.method_name() == "setPlaybackSuppression") {
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     if (!args) {
@@ -58,12 +67,15 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     const auto output = args->find(Value("outputDeviceId"));
     const auto* id = output == args->end()
         ? nullptr : std::get_if<std::string>(&output->second);
+    const auto mode = args->find(Value("mode"));
+    const auto* selected = mode == args->end()
+        ? nullptr : std::get_if<std::string>(&mode->second);
     if (*enabled && !AttachMicrophoneProcessing()) {
       result->Success(Value(false));
       return;
     }
     result->Success(Value(tuomeng::ConfigurePlaybackSuppression(
-        *enabled, id ? *id : std::string{})));
+        *enabled, id ? *id : std::string{}, selected ? *selected : "auto")));
     return;
   }
   if (call.method_name() == "enableMicrophoneActivity") {

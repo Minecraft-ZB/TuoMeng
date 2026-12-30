@@ -5,11 +5,21 @@
 
 namespace tuomeng {
 
-bool ConfigurePlaybackSuppression(bool enabled, const std::string& endpoint);
+struct PlaybackInfo {
+  const char* state;
+  const char* mode;
+  int delay_ms = -1;
+  int reduction_db = -1;
+};
+
+bool ConfigurePlaybackSuppression(bool enabled, const std::string& endpoint,
+                                  const std::string& mode);
+PlaybackInfo ReadPlaybackInfo();
 const char* PlaybackSuppressionStatus();
 void StopPlaybackSuppression();
 void ResetPlaybackAnalysis();
-void SuppressPlayback(int frames, int capacity, float* samples);
+// True only for confirmed far-end-only echo. Do not boost that residue.
+bool SuppressPlayback(int frames, int capacity, float* samples);
 
 }  // namespace tuomeng
 

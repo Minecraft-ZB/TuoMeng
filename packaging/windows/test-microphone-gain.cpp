@@ -82,5 +82,12 @@ int main() {
   frame[479] = -500.0f;
   filter.Process(480, 480, frame);
   assert(frame[0] == 1000.0f && frame[479] == -1000.0f);
+  filter.Process(480, 480, frame, true);
+  assert(frame[0] == 1000.0f && frame[479] == -1000.0f);
+  filter.Process(480, 480, frame, false);
+  assert(frame[479] == -2000.0f);
+  assert(filter.Set(0));
+  filter.Process(480, 480, frame, true);
+  assert(frame[0] == 0.0f && frame[479] == 0.0f);
   return 0;
 }

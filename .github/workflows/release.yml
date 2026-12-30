@@ -62,6 +62,10 @@ jobs:
           node packaging/updates/verify-service.mjs config
           node scripts/hygiene-check.mjs --all
           node --test packaging/updates/*.test.mjs
+          for target in microphone-gain playback-timing echo-canceller; do
+            c++ -std=c++17 -O2 -Wall -Wextra -Werror "packaging/windows/test-$target.cpp" -o "$RUNNER_TEMP/test-$target"
+            "$RUNNER_TEMP/test-$target"
+          done
 
       - name: Resolve release parameters & channel-isolated public key
         id: meta

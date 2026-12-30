@@ -9,6 +9,7 @@ import 'package:tuomeng/core/update_service.dart';
 import 'package:tuomeng/features/room/room_page.dart';
 import 'package:tuomeng/features/settings/settings_page.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
+import 'package:tuomeng/platform/playback_suppression.dart';
 
 class _Bridge extends FallbackPlatformBridge {
   _Bridge(this.platformName);
@@ -33,6 +34,25 @@ class _Room extends VoiceRoomController {
 
   @override
   UserProfileSettings settings = const UserProfileSettings(clientId: 'test');
+  @override
+  final ValueNotifier<PlaybackReport> playbackReport = ValueNotifier<PlaybackReport>(
+    (state: PlaybackState.off, mode: null, delayMs: null, reductionDb: null),
+  );
+  @override
+  Future<void> setPlaybackSuppression(bool enabled, {PlaybackMode? mode}) async {
+    settings = settings.copyWith(
+      playbackSuppressionEnabled: enabled,
+      playbackMode: mode,
+    );
+    notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    playbackReport.dispose();
+    super.dispose();
+  }
+
   @override
   String? microphoneGainError;
   @override
@@ -271,12 +291,71 @@ void main() {
     testWidgets('$platform voice settings keep quality without push-to-talk', (tester) async {
       await _open(tester, platform: platform);
       expect(find.byKey(const Key('playback_suppression')), findsNothing);
+      expect(find.byKey(const Key('playback_mode')), findsNothing);
       expect(find.text('语音音质'), findsOneWidget);
       expect(find.textContaining('按键说话'), findsNothing);
       expect(find.textContaining('按住说话'), findsNothing);
       expect(find.byType(SegmentedButton<VoiceInputMode>), findsNothing);
     });
   }
+
+  testWidgets(
+    'Windows shows live echo and double talk reports without promising elimination',
+    (tester) async {
+      final room = await _open(tester);
+      final mode = find.byKey(const Key('playback_mode'));
+      await tester.ensureVisible(mode);
+      await tester.pumpAndSettle();
+      expect(find.text('自动识别'), findsOneWidget);
+      expect(find.text('开麦后检测'), findsOneWidget);
+      expect(find.textContaining(' dB'), findsNothing);
+      room.playbackReport.value = (
+        state: PlaybackState.matched,
+        mode: PlaybackMode.bluetooth,
+        delayMs: 265,
+        reductionDb: 8,
+      );
+      await tester.pump();
+      expect(find.text('蓝牙音箱 · 已识别回声'), findsOneWidget);
+      expect(find.textContaining('回声延迟约 265 ms'), findsOneWidget);
+      expect(find.textContaining('整段声音压低 8 dB'), findsOneWidget);
+      expect(find.textContaining('不能代表回声消除率'), findsOneWidget);
+      expect(room.settings.playbackMode, PlaybackMode.auto);
+      expect(room.settings.audioProcessing.autoGainControl, isTrue);
+      await tester.binding.setSurfaceSize(const Size(320, 620));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      room.playbackReport.value = (
+        state: PlaybackState.doubleTalk,
+        mode: PlaybackMode.bluetooth,
+        delayMs: 291,
+        reductionDb: null,
+      );
+      await tester.pumpAndSettle();
+      expect(find.textContaining('双方同时说话'), findsOneWidget);
+      expect(find.textContaining(' dB'), findsNothing);
+      expect(tester.takeException(), isNull);
+      await tester.ensureVisible(mode);
+      await tester.pumpAndSettle();
+      await tester.tap(mode);
+      await tester.pumpAndSettle();
+      expect(find.text('普通音箱').last, findsOneWidget);
+      expect(find.text('蓝牙音箱').last, findsOneWidget);
+      await tester.tap(find.text('耳机').last);
+      await tester.pumpAndSettle();
+      expect(room.settings.playbackMode, PlaybackMode.headphones);
+      room.playbackReport.value = (
+        state: PlaybackState.headphones,
+        mode: PlaybackMode.headphones,
+        delayMs: null,
+        reductionDb: null,
+      );
+      await tester.pump();
+      expect(find.textContaining('跳过外放处理'), findsOneWidget);
+      expect(find.textContaining('291 ms'), findsNothing);
+      expect(room.settings.audioProcessing.echoCancellation, isTrue);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets(
     'gain can reach 0 and 200 before loading devices and resets to 100',

@@ -12,6 +12,7 @@ import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/profile_store.dart';
 import 'package:tuomeng/core/room_controller.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
+import 'package:tuomeng/platform/playback_suppression.dart';
 import 'package:tuomeng/platform/windows_audio.dart';
 import 'package:tuomeng/platform/windows_platform.dart';
 
@@ -467,6 +468,63 @@ void main() {
       final fresh = UserProfileSettings.fromJson(saved.toJson(), fallbackClientId: 'test');
       expect(fresh.audioProcessing.echoCancellation, isFalse);
       expect(fresh.playbackSuppressionEnabled, isTrue);
+      expect(fresh.playbackMode, PlaybackMode.auto);
+      final unknown = UserProfileSettings.fromJson(
+        {'playbackMode': 'future-device'}, fallbackClientId: 'test',
+      );
+      expect(unknown.playbackMode, PlaybackMode.auto);
+    });
+
+    test('mode follows output changes but never reopens a muted microphone', () async {
+      final messenger = TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+      const channel = MethodChannel('tuomeng/windows_audio');
+      final modes = <String>[];
+      messenger.setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'playbackSuppressionInfo') {
+          if (modes.last == 'headphones') {
+            return {'mode': 'headphones', 'state': 'headphones'};
+          }
+          return {'mode': 'bluetooth', 'state': 'matched', 'delayMs': 270};
+        }
+        modes.add(call.arguments['enabled'] ? call.arguments['mode'] as String : 'off');
+        return true;
+      });
+      addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+      final env = await joinWindows();
+      final room = env.controller;
+      await Future<void>.delayed(Duration.zero);
+      expect(modes, ['auto']);
+      expect(room.playbackReport.value.delayMs, 270);
+      expect(room.settings.playbackMode, PlaybackMode.auto);
+      final starts = env.liveKit.micUpdates.length;
+      await room.setPlaybackSuppression(true, mode: PlaybackMode.headphones);
+      await Future<void>.delayed(Duration.zero);
+      expect(modes.last, 'headphones');
+      expect(room.playbackReport.value.state, PlaybackState.headphones);
+      expect(room.playbackReport.value.delayMs, isNull);
+      expect(env.liveKit.micUpdates, hasLength(starts));
+      expect(env.liveKit.appliedAudio?.echoCancellation, isTrue);
+      await room.toggleMute();
+      expect(modes.last, 'off');
+      await room.setPlaybackSuppression(true, mode: PlaybackMode.bluetooth);
+      await room.setPlaybackSuppression(false);
+      await room.setPlaybackSuppression(true);
+      final restored = UserProfileSettings.fromJson(
+        (await env.profile.load()).toJson(), fallbackClientId: 'test',
+      );
+      expect(restored.playbackMode, PlaybackMode.bluetooth);
+      expect(restored.audioProcessing.autoGainControl, isTrue);
+      expect(modes, ['auto', 'headphones', 'off']);
+      expect(env.liveKit.micEnabledHistory.last, isFalse);
+      await room.toggleMute();
+      expect(modes.last, 'bluetooth');
+      await room.selectInputDevice('mic-c');
+      expect(modes.sublist(modes.length - 2), ['off', 'bluetooth']);
+      await room.selectOutputDevice('out-a');
+      expect(modes.last, 'bluetooth');
+      await room.leaveRoom();
+      expect(room.playbackReport.value.state, PlaybackState.off);
+      expect(room.playbackReport.value.delayMs, isNull);
     });
 
     test('Windows playback reference follows actual mic, deafen, PTT, reconnect and leave', () async {
@@ -475,7 +533,9 @@ void main() {
       final requests = <bool>[];
       final first = Completer<bool>();
       messenger.setMockMethodCallHandler(channel, (call) async {
-        if (call.method == 'playbackSuppressionStatus') return 'ready';
+        if (call.method == 'playbackSuppressionInfo') {
+          return {'state': 'waiting', 'mode': 'speaker'};
+        }
         expect(call.method, 'setPlaybackSuppression');
         expect(
           call.arguments['outputDeviceId'],
@@ -493,10 +553,10 @@ void main() {
       expect(requests, [true, false]);
       first.complete(true);
       await Future<void>.delayed(Duration.zero);
-      expect(room.playbackSuppressionStatus, 'off');
+      expect(room.playbackReport.value.state, PlaybackState.off);
       await room.toggleMute();
       await Future<void>.delayed(Duration.zero);
-      expect(room.playbackSuppressionStatus, 'ready');
+      expect(room.playbackReport.value.state, PlaybackState.waiting);
       await room.toggleDeafen();
       expect(requests.last, isFalse);
       await room.toggleDeafen();
@@ -534,7 +594,9 @@ void main() {
       const channel = MethodChannel('tuomeng/windows_audio');
       final endpoints = <String?>[];
       messenger.setMockMethodCallHandler(channel, (call) async {
-        if (call.method == 'playbackSuppressionStatus') return 'ready';
+        if (call.method == 'playbackSuppressionInfo') {
+          return {'state': 'waiting', 'mode': 'speaker'};
+        }
         final id = call.arguments['outputDeviceId'] as String?;
         expect(call.arguments['enabled'], id != null);
         endpoints.add(id);
@@ -562,6 +624,7 @@ void main() {
       env.bridge.outputs.clear();
       await env.bridge.notifyDevices();
       expect(endpoints.last, isNull);
+      expect(env.controller.playbackReport.value.state, PlaybackState.unavailable);
       expect(env.controller.isMicActivelyPublishing, isTrue);
       env.bridge.outputs.add('out-a');
       await env.bridge.notifyDevices();
@@ -577,7 +640,7 @@ void main() {
       addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
       final env = await joinWindows();
       await Future<void>.delayed(Duration.zero);
-      expect(env.controller.playbackSuppressionStatus, 'unavailable');
+      expect(env.controller.playbackReport.value.state, PlaybackState.unavailable);
       expect(env.controller.isMicActivelyPublishing, isTrue);
       expect(env.liveKit.micEnabledHistory.last, isTrue);
     });
@@ -632,7 +695,9 @@ void main() {
         addTearDown(env.bridge.dispose);
         addTearDown(env.controller.dispose);
         expect(env.controller.isManualMuted, isFalse);
-        expect(env.controller.playbackSuppressionStatus, 'off');
+        expect(env.controller.playbackReport.value.state, PlaybackState.off);
+        await env.controller.setPlaybackSuppression(true, mode: PlaybackMode.bluetooth);
+        expect(env.controller.settings.playbackMode, PlaybackMode.auto);
         expect(env.liveKit.micEnabledHistory.last, isTrue);
         await env.controller.setInputMode(VoiceInputMode.ptt);
         expect(env.controller.inputMode, VoiceInputMode.vad);
