@@ -132,11 +132,18 @@ test('Windows packager requires ISCC and a clean output, then hashes only the se
     if (/^PSModulePath$/i.test(key)) delete env[key];
   }
   env.PSModulePath = path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/Modules');
-  const run = () => spawnSync(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), [
-    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
-    '-File', path.join(repo, 'packaging/windows/package-windows.ps1'),
-    '-Version', version, '-SourceDir', source, '-OutputDir', output, '-SkipHygieneCheck',
-  ], { env, encoding: 'utf8', windowsHide: true, timeout: 15_000 });
+  const run = () => {
+    // Cold PowerShell startup can exceed 15s on a hosted Windows runner.
+    // Report launch/timeout errors before asserting the packager's stderr.
+    const result = spawnSync(path.join(process.env.SystemRoot, 'System32/WindowsPowerShell/v1.0/powershell.exe'), [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', path.join(repo, 'packaging/windows/package-windows.ps1'),
+      '-Version', version, '-SourceDir', source, '-OutputDir', output, '-SkipHygieneCheck',
+    ], { env, encoding: 'utf8', windowsHide: true, timeout: 60_000 });
+    assert.ifError(result.error);
+    assert.equal(result.signal, null, 'Windows installer test process was interrupted');
+    return result;
+  };
   const missing = run();
   assert.notEqual(missing.status, 0);
   assert.match(missing.stderr, /Inno Setup compiler/);
