@@ -191,13 +191,18 @@ void Exercise(const Scenario& s) {
               both.Near(), both.Error(), recovered.Ratio(), engine->delay_ms(),
               tracking, overlap, total / kBlocks, micros[kBlocks * 99 / 100]);
   Check(valid, s.name, "invalid capture samples");
+  // Starting with two voices gives us no independent path yet. In that
+  // case check preservation below, never count muting the mic as success.
+  if (!s.overlap_from_start) {
+    Check(first.Ratio() < 0.73, s.name, "lost early single-talker adaptation");
+  }
   Check(tracking >= 30, s.name, "playback delay not tracked");
   Check(single.Ratio() < (s.overlap_from_start ? 0.65 : 0.30), s.name,
         "excessive residual after calibration");
-  Check(onset.Ratio() < (s.overlap_from_start ? 0.65 : 0.45), s.name,
+  Check(onset.Ratio() < (s.overlap_from_start ? 0.65 : 0.30), s.name,
         "first syllable leaks after pauses");
   Check(overlap > 0, s.name, "no double-talk detection");
-  Check(std::abs(both.Echo()) < 0.50, s.name, "far voice returned during overlap");
+  Check(std::abs(both.Echo()) < 0.30, s.name, "far voice returned during overlap");
   Check(std::abs(both.Near() - 1) < 0.15, s.name, "near voice attenuated");
   Check(both.Error() < 0.65, s.name, "excessive distortion during overlap");
   Check(recovered.Ratio() < 0.30, s.name, "echo after adaptation");
@@ -227,9 +232,10 @@ void Exercise(const Scenario& s) {
   Check(changed.Ratio() < 0.20, s.name, "unexpected echo on near voice after silence");
 }
 
-void Unrelated(EchoMode mode, bool voiced = false) {
-  const auto render = Source(0xaf2ddc89, voiced);
-  const auto local = Source(0x243fde51, voiced);
+void Unrelated(EchoMode mode, bool voiced = false,
+               uint32_t render_seed = 0xaf2ddc89, uint32_t mic_seed = 0x243fde51) {
+  const auto render = Source(render_seed, voiced);
+  const auto local = Source(mic_seed, voiced);
   auto engine = std::make_unique<EchoCanceller>(mode);
   std::array<float, kFrames> mic{};
   Signal changed;
@@ -265,6 +271,8 @@ int main() {
   Exercise({"16 kHz", EchoMode::speaker, 160, 47.18, 0, 0, 0.34f});
   Unrelated(EchoMode::bluetooth);
   Unrelated(EchoMode::bluetooth, true);
+  // Independent 159 Hz and 157 Hz vowels. Their first few periods look alike.
+  Unrelated(EchoMode::bluetooth, true, 0xaf2dff59, 0x243fb581);
   Unrelated(EchoMode::headphones);
   return failures ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -785,7 +785,18 @@ class _PlaybackPanel extends StatelessWidget {
               };
               final readings = [
                 if (report.delayMs case final delay?) '回声延迟约 $delay ms',
-                if (report.reductionDb case final db?) '整段声音压低 $db dB',
+                if (report.reductionDb case final db?) '整体压低 $db dB',
+              ];
+              final bluetooth = mode == PlaybackMode.bluetooth;
+              final hints = [
+                if (mode == PlaybackMode.headphones)
+                  '耳机模式保留上方的回声消除设置。'
+                else
+                  '仅统计匹配时段的整体压低量，不能代表回声消除率。',
+                if (bluetooth && selected == PlaybackMode.auto)
+                  '蓝牙耳机请手选「耳机」。',
+                if (bluetooth && settings.audioProcessing.autoGainControl)
+                  '仍有回声可试着关闭「自动调节音量」。',
               ];
               return Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
@@ -823,10 +834,7 @@ class _PlaybackPanel extends StatelessWidget {
                       ),
                     ),
                   Text(
-                    mode == PlaybackMode.headphones
-                        ? '耳机模式保留上方的回声消除设置。'
-                        : '压低量只反映这一步对整段声音的影响，不能代表回声消除率。'
-                              '${mode == PlaybackMode.bluetooth && settings.audioProcessing.autoGainControl ? '仍有回声时，可尝试关闭下方的自动调节音量。' : ''}',
+                    hints.join(),
                     style: const TextStyle(
                       color: starlight,
                       fontSize: 12,

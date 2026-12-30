@@ -318,8 +318,9 @@ void main() {
       await tester.pump();
       expect(find.text('蓝牙音箱 · 已识别回声'), findsOneWidget);
       expect(find.textContaining('回声延迟约 265 ms'), findsOneWidget);
-      expect(find.textContaining('整段声音压低 8 dB'), findsOneWidget);
-      expect(find.textContaining('不能代表回声消除率'), findsOneWidget);
+      expect(find.textContaining('整体压低 8 dB'), findsOneWidget);
+      expect(find.textContaining('仅统计匹配时段的整体压低量'), findsOneWidget);
+      expect(find.textContaining('蓝牙耳机请手选「耳机」'), findsOneWidget);
       expect(room.settings.playbackMode, PlaybackMode.auto);
       expect(room.settings.audioProcessing.autoGainControl, isTrue);
       await tester.binding.setSurfaceSize(const Size(320, 620));
@@ -351,6 +352,7 @@ void main() {
       );
       await tester.pump();
       expect(find.textContaining('跳过外放处理'), findsOneWidget);
+      expect(find.textContaining('蓝牙耳机请手选「耳机」'), findsNothing);
       expect(find.textContaining('291 ms'), findsNothing);
       expect(room.settings.audioProcessing.echoCancellation, isTrue);
       expect(tester.takeException(), isNull);
