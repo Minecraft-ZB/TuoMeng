@@ -4,13 +4,27 @@ import 'dart:io';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart' as lk;
 
+import 'models.dart';
+
+lk.AudioPublishOptions microphonePublishOptions(VoiceQuality quality) =>
+    lk.AudioPublishOptions(
+      encoding: lk.AudioEncoding(maxBitrate: quality.bitsPerSecond),
+      dtx: true,
+      red: true,
+    );
+
 /// 一个房间内串行切换麦克风。静音和退出立即阻止旧请求再次打开声音。
 class LiveKitMicrophone {
-  LiveKitMicrophone(this.participant, {bool? windows})
-    : _windows = windows ?? Platform.isWindows;
+  LiveKitMicrophone(
+    this.participant, {
+    bool? windows,
+    VoiceQuality quality = VoiceQuality.standard,
+  }) : _windows = windows ?? Platform.isWindows,
+       _quality = quality;
 
   final lk.LocalParticipant participant;
   final bool _windows;
+  VoiceQuality _quality;
   Future<void> _tail = Future<void>.value();
   int _revision = 0;
   bool _closed = false;
@@ -27,6 +41,43 @@ class LiveKitMicrophone {
     _closed = true;
     ++_revision;
     _track?.mediaStreamTrack.enabled = false;
+  }
+
+  /// Update the existing sender without opening the mic or renegotiating.
+  /// A future first publication and LiveKit's republish both use this choice.
+  Future<void> setVoiceQuality(VoiceQuality quality) {
+    final result = _tail.then((_) async {
+      if (_closed || quality == _quality) return;
+      final track = _track;
+      if (track != null) {
+        final sender = track.sender;
+        final params = sender?.parameters;
+        final layers = params?.encodings;
+        if (sender == null ||
+            params == null ||
+            layers == null ||
+            layers.length != 1) {
+          throw StateError('没有可用的语音发送通道');
+        }
+        final layer = layers.single;
+        final previous = layer.maxBitrate;
+        layer.maxBitrate = quality.bitsPerSecond;
+        try {
+          if (!await sender.setParameters(params)) {
+            throw StateError('语音发送端没有接受新的码率');
+          }
+        } catch (_) {
+          // flutter_webrtc caches the supplied parameters even on failure.
+          layer.maxBitrate = previous;
+          rethrow;
+        }
+        if (_closed || !identical(track, _track)) return;
+        track.lastPublishOptions = microphonePublishOptions(quality);
+      }
+      _quality = quality;
+    });
+    _tail = result.catchError((Object _) {});
+    return result;
   }
 
   Future<void> apply(
@@ -54,7 +105,10 @@ class LiveKitMicrophone {
         // 发布协商期间松开按键或退出房间，不能在协商结束时发出声音。
         first.mediaStreamTrack.enabled = false;
         try {
-          await participant.publishAudioTrack(first);
+          await participant.publishAudioTrack(
+            first,
+            publishOptions: microphonePublishOptions(_quality),
+          );
         } catch (_) {
           await first.dispose();
           rethrow;

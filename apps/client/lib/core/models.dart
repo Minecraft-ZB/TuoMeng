@@ -6,6 +6,18 @@ enum VoiceInputMode {
   ptt,
 }
 
+/// Opus microphone encoding limits. On-wire traffic also includes overhead.
+enum VoiceQuality {
+  economy('省流', 24),
+  standard('标准', 48),
+  high('高清', 96);
+
+  const VoiceQuality(this.label, this.kbps);
+  final String label;
+  final int kbps;
+  int get bitsPerSecond => kbps * 1000;
+}
+
 /// 协议固定错误码（与 `docs/protocol-v1.md` 第 3.7 节一致）。
 enum ApiErrorCode {
   invalidInput('INVALID_INPUT'),
@@ -747,26 +759,31 @@ class AudioProcessingSettings {
 class NetworkMetricsSnapshot {
   const NetworkMetricsSnapshot({
     this.rttMs,
+    this.sendKbps,
     this.packetLossPercent,
     this.jitterMs,
     this.updatedAt,
   });
 
   final double? rttMs;
+  final double? sendKbps;
   final double? packetLossPercent;
   final double? jitterMs;
   final DateTime? updatedAt;
 
-  bool get hasSamples => rttMs != null || packetLossPercent != null;
+  bool get hasSamples =>
+      rttMs != null || packetLossPercent != null || sendKbps != null;
 
   NetworkMetricsSnapshot copyWith({
     double? rttMs,
+    double? sendKbps,
     double? packetLossPercent,
     double? jitterMs,
     DateTime? updatedAt,
   }) {
     return NetworkMetricsSnapshot(
       rttMs: rttMs ?? this.rttMs,
+      sendKbps: sendKbps ?? this.sendKbps,
       packetLossPercent: packetLossPercent ?? this.packetLossPercent,
       jitterMs: jitterMs ?? this.jitterMs,
       updatedAt: updatedAt ?? this.updatedAt,

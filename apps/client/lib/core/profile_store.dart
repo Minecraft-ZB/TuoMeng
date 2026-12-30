@@ -18,6 +18,7 @@ class UserProfileSettings {
     this.nickname = '',
     this.lastRoomName = '托梦小队',
     this.inputMode = VoiceInputMode.vad,
+    this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
     this.pttReleaseDelayMs = 180,
     this.audioProcessing = const AudioProcessingSettings(),
@@ -36,6 +37,7 @@ class UserProfileSettings {
   final String nickname;
   final String lastRoomName;
   final VoiceInputMode inputMode;
+  final VoiceQuality voiceQuality;
   final int pttVirtualKeyCode;
   final int pttReleaseDelayMs;
   final AudioProcessingSettings audioProcessing;
@@ -57,6 +59,7 @@ class UserProfileSettings {
     String? nickname,
     String? lastRoomName,
     VoiceInputMode? inputMode,
+    VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
     int? pttReleaseDelayMs,
     AudioProcessingSettings? audioProcessing,
@@ -77,6 +80,7 @@ class UserProfileSettings {
       nickname: nickname ?? this.nickname,
       lastRoomName: lastRoomName ?? this.lastRoomName,
       inputMode: inputMode ?? this.inputMode,
+      voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
       pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
       audioProcessing: audioProcessing ?? this.audioProcessing,
@@ -102,6 +106,7 @@ class UserProfileSettings {
         'nickname': nickname,
         'lastRoomName': lastRoomName,
         'inputMode': inputMode.name,
+        'voiceQuality': voiceQuality.name,
         'pttVirtualKeyCode': pttVirtualKeyCode,
         'pttReleaseDelayMs': pttReleaseDelayMs,
         'audioProcessing': audioProcessing.toJson(),
@@ -128,6 +133,10 @@ class UserProfileSettings {
       nickname: (json['nickname'] ?? '').toString(),
       lastRoomName: (json['lastRoomName'] ?? '托梦小队').toString(),
       inputMode: modeRaw == 'ptt' ? VoiceInputMode.ptt : VoiceInputMode.vad,
+      voiceQuality: VoiceQuality.values.firstWhere(
+        (q) => q.name == json['voiceQuality'],
+        orElse: () => VoiceQuality.standard,
+      ),
       pttVirtualKeyCode: (json['pttVirtualKeyCode'] as num?)?.toInt() ??
           PttKeyBinding.defaultBinding.virtualKeyCode,
       pttReleaseDelayMs:

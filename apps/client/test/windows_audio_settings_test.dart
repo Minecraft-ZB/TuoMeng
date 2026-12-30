@@ -2,9 +2,11 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuomeng/core/api_client.dart';
 import 'package:tuomeng/core/livekit_adapter.dart';
+import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/profile_store.dart';
 import 'package:tuomeng/core/room_controller.dart';
 import 'package:tuomeng/core/update_service.dart';
+import 'package:tuomeng/features/room/room_page.dart';
 import 'package:tuomeng/features/settings/settings_page.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
 
@@ -35,6 +37,33 @@ class _Room extends VoiceRoomController {
   String? microphoneGainError;
   @override
   String? audioDeviceWarning;
+  @override
+  String? voiceQualityError;
+  @override
+  RoomSessionData? session;
+  @override
+  bool get isInRoom => session != null;
+  @override
+  bool get isSpaceCall => isInRoom;
+  @override
+  RoomConnectionPhase connectionPhase = RoomConnectionPhase.connected;
+  @override
+  bool isMicActivelyPublishing = true;
+  @override
+  NetworkMetricsSnapshot networkMetrics = const NetworkMetricsSnapshot();
+  void sample(NetworkMetricsSnapshot next) {
+    networkMetrics = next;
+    notifyListeners();
+  }
+
+  @override
+  Future<void> setVoiceQuality(VoiceQuality quality) async {
+    if (voiceQualityError == null) {
+      settings = settings.copyWith(voiceQuality: quality);
+    }
+    notifyListeners();
+  }
+
   @override
   List<PlatformAudioDevice> audioDevices = [];
   @override
@@ -96,9 +125,28 @@ const _speaker = PlatformAudioDevice(
   isDefault: true,
 );
 
-Future<_Room> _open(WidgetTester tester, {String platform = 'windows'}) async {
+Future<_Room> _open(
+  WidgetTester tester, {
+  String platform = 'windows',
+  bool inVoice = false,
+}) async {
   final bridge = _Bridge(platform);
   final room = _Room(bridge);
+  if (inVoice) {
+    room.session = RoomSessionData(
+      roomId: 's1',
+      roomName: '测试小队',
+      participantId: 'player',
+      nickname: '用户',
+      role: 'member',
+      isLocked: false,
+      isHostMuted: false,
+      sessionToken: '',
+      sessionExpiresAt: DateTime.utc(2050),
+      livekitUrl: '',
+      livekitToken: '',
+    );
+  }
   final updates = TuoMengUpdateService(
     bridge: bridge,
     isInActiveCall: () => false,
@@ -111,7 +159,9 @@ Future<_Room> _open(WidgetTester tester, {String platform = 'windows'}) async {
   await tester.pumpWidget(
     MaterialApp(
       theme: ThemeData.dark(useMaterial3: true),
-      home: SettingsPage(controller: room, updateService: updates),
+      home: inVoice
+          ? RoomPage(controller: room, updateService: updates)
+          : SettingsPage(controller: room, updateService: updates),
     ),
   );
   await tester.pumpAndSettle();
@@ -124,6 +174,8 @@ void main() {
     (tester) async {
       final room = await _open(tester);
       final slider = find.byKey(const Key('microphone_gain'));
+      await tester.ensureVisible(slider);
+      await tester.pumpAndSettle();
       expect(tester.widget<Slider>(slider).value, 100);
       await tester.drag(slider, const Offset(800, 0));
       await tester.pumpAndSettle();
@@ -134,6 +186,8 @@ void main() {
       expect(room.settings.microphoneGainPercent, 0);
       expect(find.textContaining('队友听不到'), findsOneWidget);
       room.microphoneGainError = '发送音量修改失败';
+      await tester.ensureVisible(find.text('还原 100%'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('还原 100%'));
       await tester.pumpAndSettle();
       expect(room.settings.microphoneGainPercent, 100);
@@ -217,6 +271,77 @@ void main() {
     expect(find.textContaining('跟随系统 · 蓝牙音箱'), findsOneWidget);
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('live send rate stays separate from the selected quality cap', (
+    tester,
+  ) async {
+    final room = await _open(tester, inVoice: true);
+    final bar = find.byKey(const Key('voice_network'));
+    expect(find.textContaining('发送 采样中'), findsOneWidget);
+    room.sample(
+      const NetworkMetricsSnapshot(
+        rttMs: 24,
+        sendKbps: 18.25,
+        packetLossPercent: 0.5,
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('发送 18.3 kbps'), findsOneWidget);
+    expect(find.textContaining('延迟 24 ms'), findsOneWidget);
+    await tester.tap(bar);
+    await tester.pumpAndSettle();
+    expect(find.text('标准'), findsOneWidget);
+    expect(find.text('48 kbps'), findsOneWidget);
+    expect(find.text('0.5%'), findsOneWidget);
+    room.sample(const NetworkMetricsSnapshot(rttMs: 39, sendKbps: 25.7));
+    await tester.pumpAndSettle();
+    expect(find.text('39 ms'), findsOneWidget);
+    expect(find.text('25.7 kbps'), findsOneWidget);
+    expect(find.textContaining('18.3 kbps'), findsNothing);
+    await tester.tap(find.text('调整音质'));
+    await tester.pumpAndSettle();
+    final picker = find.byKey(const Key('voice_quality'));
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('高清 · 上限 96 kbps').last);
+    await tester.pumpAndSettle();
+    expect(room.settings.voiceQuality, VoiceQuality.high);
+    room.voiceQualityError = '本次音质切换未生效，请稍后重试。';
+    await tester.tap(picker);
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('省流 · 上限 24 kbps').last);
+    await tester.pumpAndSettle();
+    expect(room.settings.voiceQuality, VoiceQuality.high);
+    expect(find.text(room.voiceQualityError!), findsOneWidget);
+    await tester.pageBack();
+    await tester.pumpAndSettle();
+    expect(find.textContaining('发送 25.7 kbps'), findsOneWidget);
+    room.isMicActivelyPublishing = false;
+    room.sample(const NetworkMetricsSnapshot(rttMs: 40, sendKbps: 25.7));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('语音未发送'), findsOneWidget);
+    expect(find.textContaining('25.7 kbps'), findsNothing);
+  });
+
+  testWidgets(
+    'compact call has fresh metrics and hides old samples on reconnect',
+    (tester) async {
+      tester.view.devicePixelRatio = 1;
+      tester.view.physicalSize = const Size(320, 568);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.view.resetPhysicalSize);
+      final room = await _open(tester, inVoice: true, platform: 'android');
+      room.sample(const NetworkMetricsSnapshot(rttMs: 120, sendKbps: 87.3));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('发送 87.3 kbps').hitTestable(), findsOneWidget);
+      room.connectionPhase = RoomConnectionPhase.reconnecting;
+      room.sample(room.networkMetrics);
+      await tester.pumpAndSettle();
+      expect(find.textContaining('87.3 kbps'), findsNothing);
+      expect(find.textContaining('120 ms'), findsNothing);
+      expect(tester.takeException(), isNull);
+    },
+  );
 
   testWidgets('mobile keeps its native audio settings', (tester) async {
     await _open(tester, platform: 'android');

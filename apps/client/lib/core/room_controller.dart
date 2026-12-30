@@ -60,6 +60,8 @@ class VoiceRoomController extends ChangeNotifier {
   String? _activeOutput;
   String? _audioDeviceWarning;
   String? _microphoneGainError;
+  String? _voiceQualityError;
+  Future<void>? _qualityQueue;
   Timer? _gainSave;
   int _gainRevision = 0;
   int _audioSession = 0;
@@ -72,6 +74,8 @@ class VoiceRoomController extends ChangeNotifier {
         _ => null,
       };
   String? get microphoneGainError => _microphoneGainError;
+  String? get voiceQualityError => _voiceQualityError;
+  int get callGeneration => _audioSession;
   String? get audioDeviceWarning => _audioDeviceWarning;
   String? get _inputId =>
       _windowsAudio == null ? _settings.selectedInputDeviceId : _activeInput;
@@ -310,6 +314,7 @@ class VoiceRoomController extends ChangeNotifier {
     );
     _subscriptions.add(
       _liveKit.networkMetricsStream.listen((metrics) {
+        if (_disposed || !isInRoom) return;
         _networkMetrics = metrics;
         _safeNotify();
       }),
@@ -324,6 +329,9 @@ class VoiceRoomController extends ChangeNotifier {
         final wasReconnecting =
             _connectionPhase == RoomConnectionPhase.reconnecting;
         _connectionPhase = phase;
+        if (phase != RoomConnectionPhase.connected) {
+          _networkMetrics = const NetworkMetricsSnapshot();
+        }
         if (phase != RoomConnectionPhase.connected) _channelSounds.suspend();
         if (wasReconnecting && phase == RoomConnectionPhase.connected) {
           unawaited(_handleLiveKitReconnected());
@@ -765,6 +773,7 @@ class VoiceRoomController extends ChangeNotifier {
     _policy.resetForLeave();
     _policy.setInputMode(_settings.inputMode);
     _policy.setHostMuted(session.isHostMuted);
+    await _prepareVoiceQuality();
     await _prepareWindowsCall();
     if (_disposed || audioSession != _audioSession) return;
 
@@ -911,6 +920,33 @@ class VoiceRoomController extends ChangeNotifier {
     await _profileStore.save(_settings);
     await _configureGlobalPttIfSupported();
     _safeNotify();
+  }
+
+  Future<void> _prepareVoiceQuality() async {
+    await _qualityQueue;
+    if (_disposed || !isInRoom) return;
+    if (_liveKit case VoiceQualityControls controls) {
+      await controls.setVoiceQuality(_settings.voiceQuality);
+    }
+    _voiceQualityError = null;
+  }
+
+  Future<void> setVoiceQuality(VoiceQuality quality) {
+    return _qualityQueue = (_qualityQueue ?? Future<void>.value()).then((_) async {
+      if (_disposed) return;
+      try {
+        if (_liveKit case VoiceQualityControls controls) {
+          await controls.setVoiceQuality(quality);
+        }
+        if (_disposed) return;
+        _settings = _settings.copyWith(voiceQuality: quality);
+        _voiceQualityError = null;
+        await _profileStore.save(_settings);
+      } catch (_) {
+        _voiceQualityError = '本次音质切换未生效，请稍后重试。';
+      }
+      _safeNotify();
+    });
   }
 
   /// 静音时只保存选择，下一次开麦由适配器应用，不能为了改设置而开麦。

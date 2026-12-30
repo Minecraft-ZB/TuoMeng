@@ -97,154 +97,282 @@ class _RoomPageState extends State<RoomPage> {
     controller.showAudioSettings(false);
   }
 
+  ({String delay, String rate, String loss}) _readings(
+    VoiceRoomController ctrl,
+  ) {
+    final metrics = ctrl.networkMetrics;
+    final connected = ctrl.connectionPhase == RoomConnectionPhase.connected;
+    String sample(double? value, String unit, int precision) {
+      if (!connected) return '—';
+      if (value == null || !value.isFinite || value < 0) return '采样中';
+      return '${value.toStringAsFixed(precision)}$unit';
+    }
+
+    return (
+      delay: sample(metrics.rttMs, ' ms', 0),
+      rate: !connected
+          ? '—'
+          : !ctrl.isMicActivelyPublishing
+          ? '未发送'
+          : sample(metrics.sendKbps, ' kbps', 1),
+      loss: sample(metrics.packetLossPercent, '%', 1),
+    );
+  }
+
+  Future<void> _showNetwork() async {
+    final ctrl = widget.controller;
+    final settings = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        scrollable: true,
+        title: const Text('实时通话状态'),
+        content: AnimatedBuilder(
+          animation: ctrl,
+          builder: (_, _) {
+            if (!ctrl.isInRoom) return const Text('通话已结束');
+            final stats = _readings(ctrl);
+            final quality = ctrl.settings.voiceQuality;
+            Widget line(String label, String value) => Padding(
+              padding: const EdgeInsets.only(bottom: 12),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      label,
+                      style: const TextStyle(color: starlight),
+                    ),
+                  ),
+                  Text(
+                    value,
+                    style: const TextStyle(fontWeight: FontWeight.w600),
+                  ),
+                ],
+              ),
+            );
+            return SizedBox(
+              width: 320,
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  line('网络往返延迟', stats.delay),
+                  line('实际发送码率', stats.rate),
+                  line('丢包率', stats.loss),
+                  const Divider(height: 24, color: nightLine),
+                  line('语音音质', quality.label),
+                  line('发送上限', '${quality.kbps} kbps'),
+                  if (ctrl.voiceQualityError case final error?)
+                    Text(error, style: const TextStyle(color: dreamCoral)),
+                  const Text(
+                    '延迟只计算网络往返时间。实际码率随说话和网络状况变化，静音时不发送语音。',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: starlight,
+                      height: 1.6,
+                    ),
+                  ),
+                ],
+              ),
+            );
+          },
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('关闭'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('调整音质'),
+          ),
+        ],
+      ),
+    );
+    if (settings == true && mounted && ctrl.isInRoom) await _openSettings();
+  }
+
   Widget _header(VoiceRoomController ctrl, double width, bool short) {
     final session = ctrl.session!;
-    final metrics = ctrl.networkMetrics;
-    final rtt = metrics.rttMs == null ? '--' : '${metrics.rttMs!.round()} ms';
-    final loss = metrics.packetLossPercent == null
-        ? '--'
-        : '${metrics.packetLossPercent!.toStringAsFixed(1)}%';
+    final stats = _readings(ctrl);
     final color = _phaseColor(ctrl.connectionPhase);
     final compact = width < 620;
     final invite = ctrl.spaceInviteCode;
     final code = ctrl.isInviteActive ? session.inviteCode : null;
     final link = ctrl.isInviteActive ? session.inviteLink : null;
-    final network = '网络延迟 $rtt · 丢包 $loss（仅网络指标，非嘴到耳总延迟）';
     final phase = _phaseLabel(ctrl.connectionPhase);
+    final summary = [
+      if (compact &&
+          !short &&
+          (width >= 355 ||
+              ctrl.connectionPhase != RoomConnectionPhase.connected))
+        phase,
+      '延迟 ${stats.delay}',
+      stats.rate == '未发送' ? '语音未发送' : '发送 ${stats.rate}',
+      if (width >= 740) '丢包 ${stats.loss}',
+      if (width >= 1000) '仅网络指标，非嘴到耳总延迟',
+    ].join('  ·  ');
+    final network = Tooltip(
+      message: '查看实时通话状态',
+      child: InkWell(
+        key: const Key('voice_network'),
+        onTap: _showNetwork,
+        borderRadius: BorderRadius.circular(6),
+        child: Padding(
+          padding: const EdgeInsets.symmetric(vertical: 4),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Icon(Icons.network_check_rounded, size: 16, color: color),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  summary,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: starlight, fontSize: 12),
+                ),
+              ),
+              const Icon(
+                Icons.chevron_right_rounded,
+                size: 16,
+                color: starlight,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+    final heading = Row(
+      children: [
+        if (!compact) ...[
+          Container(
+            width: 44,
+            height: 44,
+            alignment: Alignment.center,
+            decoration: BoxDecoration(
+              color: dreamMint.withValues(alpha: .09),
+              borderRadius: BorderRadius.circular(14),
+            ),
+            child: const SoundGlyph(size: 23),
+          ),
+          const SizedBox(width: 14),
+        ],
+        Expanded(
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  if (ctrl.isRoomLocked)
+                    const Padding(
+                      padding: EdgeInsets.only(right: 4),
+                      child: Icon(
+                        Icons.lock_rounded,
+                        size: 16,
+                        color: dreamLilac,
+                      ),
+                    ),
+                  Flexible(
+                    child: Text(
+                      session.roomName,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: TextStyle(
+                        color: moonlight,
+                        fontWeight: FontWeight.w700,
+                        fontSize: compact ? 17 : 20,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 9),
+                  Tooltip(
+                    message: phase,
+                    child: Icon(Icons.circle, size: 7, color: color),
+                  ),
+                  if (!compact) ...[
+                    const SizedBox(width: 6),
+                    Text(phase, style: TextStyle(fontSize: 12, color: color)),
+                  ],
+                ],
+              ),
+              if (!compact || short) network,
+            ],
+          ),
+        ),
+        if (invite != null && (!compact || width > 370))
+          IconButton(
+            tooltip: '复制服务器邀请码',
+            onPressed: () => _copyText('服务器邀请码', invite),
+            icon: const Icon(Icons.person_add_alt_1_rounded, size: 21),
+          ),
+        if (ctrl.isHost ||
+            code != null ||
+            link != null ||
+            (invite != null && width <= 370))
+          PopupMenuButton<String>(
+            tooltip: ctrl.isHost ? '房主管控' : '房间邀请',
+            icon: Icon(
+              ctrl.isHost
+                  ? Icons.admin_panel_settings_outlined
+                  : Icons.link_rounded,
+            ),
+            onSelected: (action) async {
+              switch (action) {
+                case 'lock':
+                  await ctrl.toggleRoomLock();
+                case 'rotate':
+                  await ctrl.rotateInviteCode();
+                case 'revoke':
+                  await ctrl.revokeInviteCode();
+                case 'space':
+                  await _copyText('服务器邀请码', invite!);
+                case 'code':
+                  await _copyText('邀请码', code!);
+                case 'link':
+                  await _copyText('邀请链接', link!);
+              }
+            },
+            itemBuilder: (_) => [
+              if (invite != null && width <= 370)
+                const PopupMenuItem(value: 'space', child: Text('复制服务器邀请码')),
+              if (code != null)
+                PopupMenuItem(value: 'code', child: Text('复制邀请码 $code')),
+              if (link != null)
+                const PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
+              if (ctrl.isHost) ...[
+                PopupMenuItem(
+                  value: 'lock',
+                  child: Text(ctrl.isRoomLocked ? '解锁房间' : '锁定房间'),
+                ),
+                if (!ctrl.isSpaceCall) ...[
+                  if (!ctrl.isInviteActive)
+                    const PopupMenuItem(enabled: false, child: Text('邀请已撤销')),
+                  const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
+                  if (ctrl.isInviteActive)
+                    const PopupMenuItem(value: 'revoke', child: Text('撤销邀请')),
+                ],
+              ],
+            ],
+          ),
+        IconButton(
+          tooltip: '语音与设备设置',
+          onPressed: _openSettings,
+          icon: const Icon(Icons.settings_outlined, size: 21),
+        ),
+      ],
+    );
     return Padding(
       padding: EdgeInsets.symmetric(
         horizontal: compact ? 12 : 24,
-        vertical: short ? 2 : 14,
+        vertical: short
+            ? 2
+            : compact
+            ? 6
+            : 12,
       ),
-      child: Row(
-        children: [
-          if (!compact) ...[
-            Container(
-              width: 44,
-              height: 44,
-              alignment: Alignment.center,
-              decoration: BoxDecoration(
-                color: dreamMint.withValues(alpha: .09),
-                borderRadius: BorderRadius.circular(14),
-              ),
-              child: const SoundGlyph(size: 23),
-            ),
-            const SizedBox(width: 14),
-          ],
-          Expanded(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    if (ctrl.isRoomLocked)
-                      const Padding(
-                        padding: EdgeInsets.only(right: 4),
-                        child: Icon(
-                          Icons.lock_rounded,
-                          size: 16,
-                          color: dreamLilac,
-                        ),
-                      ),
-                    Flexible(
-                      child: Text(
-                        session.roomName,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: TextStyle(
-                          color: moonlight,
-                          fontWeight: FontWeight.w700,
-                          fontSize: compact ? 17 : 20,
-                        ),
-                      ),
-                    ),
-                    const SizedBox(width: 9),
-                    Tooltip(
-                      message: phase,
-                      child: Icon(Icons.circle, size: 7, color: color),
-                    ),
-                    if (!compact) ...[
-                      const SizedBox(width: 6),
-                      Text(phase, style: TextStyle(fontSize: 12, color: color)),
-                    ],
-                  ],
-                ),
-                if (!short) ...[
-                  const SizedBox(height: 3),
-                  Tooltip(
-                    message: network,
-                    child: Text(
-                      compact ? '$phase · $rtt · 丢包 $loss' : network,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                      style: const TextStyle(color: starlight, fontSize: 12),
-                    ),
-                  ),
-                ],
-              ],
-            ),
-          ),
-          if (invite != null && (!compact || width > 370))
-            IconButton(
-              tooltip: '复制服务器邀请码',
-              onPressed: () => _copyText('服务器邀请码', invite),
-              icon: const Icon(Icons.person_add_alt_1_rounded, size: 21),
-            ),
-          if (ctrl.isHost ||
-              code != null ||
-              link != null ||
-              (invite != null && width <= 370))
-            PopupMenuButton<String>(
-              tooltip: ctrl.isHost ? '房主管控' : '房间邀请',
-              icon: Icon(
-                ctrl.isHost
-                    ? Icons.admin_panel_settings_outlined
-                    : Icons.link_rounded,
-              ),
-              onSelected: (action) async {
-                switch (action) {
-                  case 'lock':
-                    await ctrl.toggleRoomLock();
-                  case 'rotate':
-                    await ctrl.rotateInviteCode();
-                  case 'revoke':
-                    await ctrl.revokeInviteCode();
-                  case 'space':
-                    await _copyText('服务器邀请码', invite!);
-                  case 'code':
-                    await _copyText('邀请码', code!);
-                  case 'link':
-                    await _copyText('邀请链接', link!);
-                }
-              },
-              itemBuilder: (_) => [
-                if (invite != null && width <= 370)
-                  const PopupMenuItem(value: 'space', child: Text('复制服务器邀请码')),
-                if (code != null)
-                  PopupMenuItem(value: 'code', child: Text('复制邀请码 $code')),
-                if (link != null)
-                  const PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
-                if (ctrl.isHost) ...[
-                  PopupMenuItem(
-                    value: 'lock',
-                    child: Text(ctrl.isRoomLocked ? '解锁房间' : '锁定房间'),
-                  ),
-                  if (!ctrl.isSpaceCall) ...[
-                    if (!ctrl.isInviteActive)
-                      const PopupMenuItem(enabled: false, child: Text('邀请已撤销')),
-                    const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
-                    if (ctrl.isInviteActive)
-                      const PopupMenuItem(value: 'revoke', child: Text('撤销邀请')),
-                  ],
-                ],
-              ],
-            ),
-          IconButton(
-            tooltip: '语音与设备设置',
-            onPressed: _openSettings,
-            icon: const Icon(Icons.settings_outlined, size: 21),
-          ),
-        ],
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [heading, if (compact && !short) network],
       ),
     );
   }

@@ -55,11 +55,9 @@ class SettingsPage extends StatelessWidget {
             updateState.phase == UpdateCheckPhase.checking ||
             updateState.phase == UpdateCheckPhase.downloading ||
             updateState.phase == UpdateCheckPhase.verifying ||
+            updateState.phase == UpdateCheckPhase.installing ||
             updateState.requiresAppExit;
-        final inVoice =
-            controller.isInRoom ||
-            controller.isInActiveCall ||
-            controller.isBusy;
+        final inVoice = controller.isInRoom || controller.isInActiveCall;
         final canAuto = updateService.supportsAutoInstall;
         final configured = updateService.hasConfiguredPublicKey;
         final checking = updateState.phase == UpdateCheckPhase.checking;
@@ -194,6 +192,8 @@ class SettingsPage extends StatelessWidget {
                                   ),
                                 ),
                               ],
+                              const Divider(height: 16, color: nightLine),
+                              _VoiceQualityPicker(controller),
                             ],
                           ),
                         ),
@@ -560,12 +560,13 @@ class SettingsPage extends StatelessWidget {
                                   child: Text(
                                     !configured
                                         ? '此安装包尚未开通应用内更新。'
-                                        : inVoice
-                                        ? '离开语音后就可以更新，不会打断通话。'
                                         : updateState.phase ==
                                               UpdateCheckPhase.upToDate
                                         ? '已经是最新版本'
-                                        : updateState.message ?? '',
+                                        : updateState.message ??
+                                            (updateService.supportsInCallDownload
+                                                ? '可边通话边下载。手动点更新后，校验通过才会断开语音并安装。'
+                                                : '可在通话中检查新版，通话结束后再安装。'),
                                     style: const TextStyle(
                                       fontSize: 13,
                                       color: starlight,
@@ -574,7 +575,7 @@ class SettingsPage extends StatelessWidget {
                                   ),
                                 ),
                               FilledButton.icon(
-                                onPressed: busy || inVoice || !configured
+                                onPressed: busy || controller.isBusy || !configured
                                     ? null
                                     : () async {
                                         if (updateState.hasAvailableUpdate) {
@@ -637,7 +638,7 @@ class SettingsPage extends StatelessWidget {
                                   contentPadding: EdgeInsets.zero,
                                   title: const Text('空闲时自动更新'),
                                   subtitle: const Text(
-                                    '在登录页自动下载安装并重启托梦，保留账号和设置。',
+                                    '只在登录页空闲时自动安装并重启，不会打断通话。',
                                   ),
                                   value:
                                       settings.autoUpdateWhenIdle &&
@@ -666,6 +667,53 @@ class SettingsPage extends StatelessWidget {
       },
     );
   }
+}
+
+class _VoiceQualityPicker extends StatelessWidget {
+  const _VoiceQualityPicker(this.controller);
+  final VoiceRoomController controller;
+
+  @override
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.start,
+    children: [
+      Row(
+        children: [
+          const Expanded(
+            child: Text('语音音质', style: TextStyle(fontWeight: FontWeight.w600)),
+          ),
+          DropdownButtonHideUnderline(
+            child: DropdownButton<VoiceQuality>(
+              key: const Key('voice_quality'),
+              value: controller.settings.voiceQuality,
+              borderRadius: BorderRadius.circular(12),
+              items: [
+                for (final quality in VoiceQuality.values)
+                  DropdownMenuItem(
+                    value: quality,
+                    child: Text(
+                      '${quality.label} · 上限 ${quality.kbps} kbps',
+                      style: const TextStyle(fontSize: 14, color: dreamMint),
+                    ),
+                  ),
+              ],
+              onChanged: (quality) {
+                  if (quality != null &&
+                      quality != controller.settings.voiceQuality) {
+                  controller.setVoiceQuality(quality);
+                }
+              },
+            ),
+          ),
+        ],
+      ),
+      const Text(
+        '调整发给队友的音质。实际码率随说话和网络状况变化，静音时不发送语音。',
+        style: TextStyle(color: starlight, fontSize: 13, height: 1.5),
+      ),
+      if (controller.voiceQualityError case final error?) _AudioWarning(error),
+    ],
+  );
 }
 
 class _MicrophoneGain extends StatelessWidget {

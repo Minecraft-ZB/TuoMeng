@@ -30,6 +30,7 @@ enum UpdateCheckPhase {
   available,
   downloading,
   verifying,
+  installing,
   readyToInstall,
   blockedInCall,
   error,
@@ -101,7 +102,7 @@ class UpdateStateSnapshot {
 /// 1. 清单必须以原始 HTTP 响应体字节通过 `X-TuoMeng-Manifest-Signature` 的 Ed25519 验签；
 /// 2. 安装包必须同时通过 SHA-256 与 `fileSignatureEd25519` 双重校验，任一失败立刻删临时文件并拒绝安装；
 /// 3. 任何断网、超时、服务端异常或校验失败都绝不阻碍启动、进房和通话；
-/// 4. 正在语音通话中严禁打断安装（必须等离房后执行）。
+/// 4. 自动更新不打断通话。手动授权也必须先完成校验和退房，再启动安装器。
 class TuoMengUpdateService extends ChangeNotifier {
   TuoMengUpdateService({
     required PlatformBridge bridge,
@@ -167,6 +168,9 @@ class TuoMengUpdateService extends ChangeNotifier {
       tryParseEd25519PublicKey(_publicKeyBase64) != null;
   bool get supportsAutoInstall =>
       _bridge.supportedUpdateKind == PlatformUpdateKind.windowsInnoInstaller;
+  bool get supportsInCallDownload =>
+      supportsAutoInstall ||
+      _bridge.supportedUpdateKind == PlatformUpdateKind.androidApk;
 
   // 启动、设置和横幅共享同一份下载和安装，避免重复点击启动第二个安装器。
   Future<UpdateStateSnapshot> _runOnce(
@@ -307,7 +311,8 @@ class TuoMengUpdateService extends ChangeNotifier {
       );
       _safeNotify();
       // 只在新版本已经启动后回收本版本的安装缓存。保留下载中的 .part 和其他所有文件。
-      final android = _bridge.supportedUpdateKind == PlatformUpdateKind.androidApk;
+      final android =
+          _bridge.supportedUpdateKind == PlatformUpdateKind.androidApk;
       if ((supportsAutoInstall || android) &&
           parsedBuild > 0 &&
           !_disposed &&
@@ -518,16 +523,19 @@ class TuoMengUpdateService extends ChangeNotifier {
 
   /// 下载、双重验签并触发平台安装器。
   ///
-  /// 铁律：通话中（`_isInActiveCall() == true`）绝对禁止启动安装打断语音！
+  /// 仅用户在本次通话里确认更新时传入 [leaveCallAfterVerification]。
+  /// 自动检查永远不传这个回调，不能借用以前的自动更新偏好中断语音。
   Future<UpdateStateSnapshot> downloadAndInstallUpdate({
     required String serverUrl,
     bool silent = false,
     bool Function()? canContinue,
+    Future<void> Function()? leaveCallAfterVerification,
   }) => _runOnce(
     () => _download(
       serverUrl: serverUrl,
       silent: silent,
       canContinue: canContinue,
+      leaveCallAfterVerification: leaveCallAfterVerification,
     ),
   );
 
@@ -535,18 +543,23 @@ class TuoMengUpdateService extends ChangeNotifier {
     required String serverUrl,
     required bool silent,
     required bool Function()? canContinue,
+    Future<void> Function()? leaveCallAfterVerification,
   }) async {
     final target = _state.availableRelease;
     if (target == null || _disposed || (silent && !supportsAutoInstall)) {
       return _state;
     }
-    bool busy() =>
-        _disposed || _isInActiveCall() || !(canContinue?.call() ?? true);
+    final canLeave =
+        supportsInCallDownload &&
+        leaveCallAfterVerification != null &&
+        _isInActiveCall();
+    bool cancelled() => _disposed || !(canContinue?.call() ?? true);
+    bool busy() => cancelled() || (!canLeave && _isInActiveCall());
     UpdateStateSnapshot pause() {
       _state = _state.copyWith(
         phase: UpdateCheckPhase.blockedInCall,
         clearProgress: true,
-        message: '已暂停更新，空闲时可以重新点击安装。',
+        message: '更新已暂停。需要时可再次点击更新。',
       );
       _safeNotify();
       return _state;
@@ -738,6 +751,45 @@ class TuoMengUpdateService extends ChangeNotifier {
         return pause();
       }
 
+      // 只在文件已验签并成功落盘之后离开用户授权的这次通话。
+      // 通话、服务入口或弹窗发生变化，都不能用旧授权结束另一场通话。
+      if (canLeave && _isInActiveCall()) {
+        _state = _state.copyWith(
+          phase: UpdateCheckPhase.installing,
+          clearProgress: true,
+          message: '安装包校验通过，正在断开语音…',
+        );
+        _safeNotify();
+        if (cancelled()) {
+          await _safeDeleteFile(downloadedFile);
+          return pause();
+        }
+        try {
+          await leaveCallAfterVerification();
+        } catch (_) {
+          await _safeDeleteFile(downloadedFile);
+          _state = _state.copyWith(
+            phase: UpdateCheckPhase.error,
+            message: '未能确认语音已断开，已停止安装。请检查通话状态后重试。',
+          );
+          _safeNotify();
+          return _state;
+        }
+      }
+      if (cancelled() || _isInActiveCall()) {
+        await _safeDeleteFile(downloadedFile);
+        return pause();
+      }
+      _state = _state.copyWith(
+        phase: UpdateCheckPhase.installing,
+        clearProgress: true,
+        message: '正在启动安装程序…',
+      );
+      _safeNotify();
+      if (cancelled() || _isInActiveCall()) {
+        await _safeDeleteFile(downloadedFile);
+        return pause();
+      }
       final triggerResult = await _bridge.triggerPlatformUpdate(
         PlatformUpdateRequest(
           kind: _bridge.supportedUpdateKind,
@@ -772,7 +824,9 @@ class TuoMengUpdateService extends ChangeNotifier {
       _state = _state.copyWith(
         phase: UpdateCheckPhase.error,
         clearProgress: true,
-        message: '下载或校验更新失败，已清理临时文件（不影响正常使用）',
+        message: _state.phase == UpdateCheckPhase.installing
+            ? '无法启动安装程序，当前版本仍可使用。请重试。'
+            : '下载或校验更新失败，已清理临时文件（不影响正常使用）',
       );
       _safeNotify();
       return _state;

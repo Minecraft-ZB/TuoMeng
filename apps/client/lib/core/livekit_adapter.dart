@@ -5,6 +5,7 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 
 import 'livekit_microphone.dart';
 import 'models.dart';
+import 'rtc_network_metrics.dart';
 
 /// LiveKit 远端成员快照（来自 SFU 实时状态）。
 class LiveKitRemoteParticipantSnapshot {
@@ -89,8 +90,12 @@ abstract class LiveKitAdapter {
   Future<void> dispose();
 }
 
+abstract interface class VoiceQualityControls {
+  Future<void> setVoiceQuality(VoiceQuality quality);
+}
+
 /// 基于官方 `livekit_client` + `flutter_webrtc` 的真实语音房间适配器。
-class RealLiveKitAdapter implements LiveKitAdapter {
+class RealLiveKitAdapter implements LiveKitAdapter, VoiceQualityControls {
   final StreamController<Set<String>> _activeSpeakersController =
       StreamController<Set<String>>.broadcast();
   final StreamController<List<LiveKitRemoteParticipantSnapshot>>
@@ -109,13 +114,19 @@ class RealLiveKitAdapter implements LiveKitAdapter {
 
   lk.Room? _room;
   LiveKitMicrophone? _microphone;
+  VoiceQuality _quality = VoiceQuality.standard;
+
+  @override
+  Future<void> setVoiceQuality(VoiceQuality quality) async {
+    await _microphone?.setVoiceQuality(quality);
+    _quality = quality;
+  }
+
   lk.EventsListener<lk.RoomEvent>? _roomListener;
-  final Map<String, lk.EventsListener<lk.TrackEvent>> _trackListeners =
-      <String, lk.EventsListener<lk.TrackEvent>>{};
+  RtcNetworkMonitor? _monitor;
 
   Map<String, double> _lastVolumes = <String, double>{};
   bool _lastDeafened = false;
-  NetworkMetricsSnapshot _latestMetrics = const NetworkMetricsSnapshot();
   bool _intentionalDisconnect = false;
 
   @override
@@ -171,17 +182,13 @@ class RealLiveKitAdapter implements LiveKitAdapter {
   }) async {
     await disconnect();
     _intentionalDisconnect = false;
-    _latestMetrics = const NetworkMetricsSnapshot();
     _connectionPhaseController.add(RoomConnectionPhase.connecting);
 
     final captureOptions = _buildCaptureOptions(audioProcessing, inputDeviceId);
     final room = lk.Room(
       roomOptions: lk.RoomOptions(
         defaultAudioCaptureOptions: captureOptions,
-        defaultAudioPublishOptions: const lk.AudioPublishOptions(
-          dtx: true,
-          red: true,
-        ),
+        defaultAudioPublishOptions: microphonePublishOptions(_quality),
         defaultAudioOutputOptions: lk.AudioOutputOptions(
           deviceId: (outputDeviceId != null && outputDeviceId.isNotEmpty)
               ? outputDeviceId
@@ -206,7 +213,7 @@ class RealLiveKitAdapter implements LiveKitAdapter {
         audioProcessing: audioProcessing,
         inputDeviceId: inputDeviceId,
       );
-      _attachLocalAudioTrackStatsListener(room);
+      _startMonitoring(room);
       _emitRemoteParticipantsSnapshot(room);
       await _reapplyAllRemoteTrackVolumes(room);
     } catch (e) {
@@ -233,19 +240,20 @@ class RealLiveKitAdapter implements LiveKitAdapter {
       ..on<lk.ParticipantDisconnectedEvent>((_) {
         _emitRemoteParticipantsSnapshot(room);
       })
-      ..on<lk.TrackMutedEvent>((_) {
+      ..on<lk.TrackMutedEvent>((event) {
+        if (event.participant == room.localParticipant) _monitor?.resetSender();
         _emitRemoteParticipantsSnapshot(room);
       })
-      ..on<lk.TrackUnmutedEvent>((_) {
+      ..on<lk.TrackUnmutedEvent>((event) {
+        if (event.participant == room.localParticipant) _monitor?.resetSender();
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.LocalTrackPublishedEvent>((_) {
-        _attachLocalAudioTrackStatsListener(room);
+        _monitor?.resetSender();
       })
       ..on<lk.TrackSubscribedEvent>((event) {
         final track = event.track;
         if (track is lk.RemoteAudioTrack) {
-          _attachRemoteAudioTrackStatsListener(track);
           unawaited(
             _applySingleRemoteTrackVolume(
               event.participant.identity,
@@ -255,8 +263,7 @@ class RealLiveKitAdapter implements LiveKitAdapter {
         }
         _emitRemoteParticipantsSnapshot(room);
       })
-      ..on<lk.TrackUnsubscribedEvent>((event) {
-        _disposeTrackListener(event.track.sid ?? event.track.getCid());
+      ..on<lk.TrackUnsubscribedEvent>((_) {
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.ParticipantPermissionsUpdatedEvent>((event) {
@@ -280,11 +287,16 @@ class RealLiveKitAdapter implements LiveKitAdapter {
         }
       })
       ..on<lk.RoomReconnectingEvent>((_) {
+        if (!identical(room, _room) || _intentionalDisconnect) return;
+        _stopMonitoring();
+        _networkMetricsController.add(const NetworkMetricsSnapshot());
         if (!_connectionPhaseController.isClosed) {
           _connectionPhaseController.add(RoomConnectionPhase.reconnecting);
         }
       })
       ..on<lk.RoomReconnectedEvent>((_) {
+        if (!identical(room, _room) || _intentionalDisconnect) return;
+        _startMonitoring(room);
         if (!_connectionPhaseController.isClosed) {
           _connectionPhaseController.add(RoomConnectionPhase.connected);
         }
@@ -292,9 +304,9 @@ class RealLiveKitAdapter implements LiveKitAdapter {
         unawaited(_reapplyAllRemoteTrackVolumes(room));
       })
       ..on<lk.RoomDisconnectedEvent>((event) {
-        if (_intentionalDisconnect) {
-          return;
-        }
+        if (!identical(room, _room) || _intentionalDisconnect) return;
+        _stopMonitoring();
+        _networkMetricsController.add(const NetworkMetricsSnapshot());
         if (!_connectionPhaseController.isClosed) {
           _connectionPhaseController.add(RoomConnectionPhase.disconnected);
         }
@@ -310,74 +322,33 @@ class RealLiveKitAdapter implements LiveKitAdapter {
       });
   }
 
-  void _attachLocalAudioTrackStatsListener(lk.Room room) {
-    final local = room.localParticipant;
-    if (local == null) {
-      return;
-    }
-    for (final pub in local.audioTrackPublications) {
-      final track = pub.track;
-      if (track is lk.LocalAudioTrack) {
-        final key = 'local_${track.sid ?? track.getCid()}';
-        if (_trackListeners.containsKey(key)) {
-          continue;
+  void _startMonitoring(lk.Room room) {
+    if (!identical(room, _room) || _intentionalDisconnect) return;
+    _stopMonitoring();
+    _monitor = RtcNetworkMonitor(
+      // LiveKit 2.16 exposes the selected ICE pair only via engine transports.
+      // Poll the connection even when the user hasn't published a microphone.
+      connections: () => [
+        // ignore: invalid_use_of_internal_member
+        room.engine.primary?.pc,
+        // ignore: invalid_use_of_internal_member
+        room.engine.publisher?.pc,
+        // ignore: invalid_use_of_internal_member
+        room.engine.subscriber?.pc,
+      ].whereType<rtc.RTCPeerConnection>(),
+      microphoneEnabled: () =>
+          room.localParticipant?.isMicrophoneEnabled() ?? false,
+      onSample: (metrics) {
+        if (identical(room, _room) && !_networkMetricsController.isClosed) {
+          _networkMetricsController.add(metrics);
         }
-        final listener = track.createListener();
-        listener.on<lk.AudioSenderStatsEvent>((event) {
-          final rttSec = event.stats.roundTripTime;
-          final sent = (event.stats.packetsSent ?? 0).toDouble();
-          final lost = (event.stats.packetsLost ?? 0).toDouble();
-          final total = sent + lost;
-          final lossPct = total > 0 ? (lost / total * 100.0).clamp(0.0, 100.0) : 0.0;
-          final jitterMs = event.stats.jitter != null
-              ? event.stats.jitter!.toDouble() * 1000.0
-              : null;
-          _latestMetrics = _latestMetrics.copyWith(
-            rttMs: rttSec != null ? rttSec.toDouble() * 1000.0 : _latestMetrics.rttMs,
-            packetLossPercent: lossPct,
-            jitterMs: jitterMs ?? _latestMetrics.jitterMs,
-            updatedAt: DateTime.now(),
-          );
-          if (!_networkMetricsController.isClosed) {
-            _networkMetricsController.add(_latestMetrics);
-          }
-        });
-        _trackListeners[key] = listener;
-      }
-    }
+      },
+    )..start();
   }
 
-  void _attachRemoteAudioTrackStatsListener(lk.RemoteAudioTrack track) {
-    final key = track.sid ?? track.getCid();
-    if (_trackListeners.containsKey(key)) {
-      return;
-    }
-    final listener = track.createListener();
-    listener.on<lk.AudioReceiverStatsEvent>((event) {
-      final received = (event.stats.packetsReceived ?? 0).toDouble();
-      final lost = (event.stats.packetsLost ?? 0).toDouble();
-      final total = received + lost;
-      final lossPct = total > 0 ? (lost / total * 100.0).clamp(0.0, 100.0) : 0.0;
-      final jitterMs = event.stats.jitter != null
-          ? event.stats.jitter!.toDouble() * 1000.0
-          : null;
-      _latestMetrics = _latestMetrics.copyWith(
-        packetLossPercent: lossPct,
-        jitterMs: jitterMs ?? _latestMetrics.jitterMs,
-        updatedAt: DateTime.now(),
-      );
-      if (!_networkMetricsController.isClosed) {
-        _networkMetricsController.add(_latestMetrics);
-      }
-    });
-    _trackListeners[key] = listener;
-  }
-
-  void _disposeTrackListener(String key) {
-    final existing = _trackListeners.remove(key);
-    if (existing != null) {
-      unawaited(existing.dispose());
-    }
+  void _stopMonitoring() {
+    _monitor?.stop();
+    _monitor = null;
   }
 
   void _emitRemoteParticipantsSnapshot(lk.Room room) {
@@ -434,16 +405,13 @@ class RealLiveKitAdapter implements LiveKitAdapter {
     if (room == null || local == null) return;
     if (!identical(_microphone?.participant, local)) {
       _microphone?.close();
-      _microphone = LiveKitMicrophone(local);
+      _microphone = LiveKitMicrophone(local, quality: _quality);
     }
     await _microphone!.apply(
       enabled,
       _buildCaptureOptions(audioProcessing, inputDeviceId),
       forceRestart: forceRestartTrack,
     );
-    if (enabled && identical(_room, room)) {
-      _attachLocalAudioTrackStatsListener(room);
-    }
   }
 
   @override
@@ -482,10 +450,7 @@ class RealLiveKitAdapter implements LiveKitAdapter {
     _intentionalDisconnect = true;
     _microphone?.close();
     _microphone = null;
-    for (final listener in _trackListeners.values) {
-      await listener.dispose();
-    }
-    _trackListeners.clear();
+    _stopMonitoring();
     await _roomListener?.dispose();
     _roomListener = null;
     final room = _room;

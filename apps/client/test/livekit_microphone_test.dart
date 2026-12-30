@@ -5,11 +5,24 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:tuomeng/core/livekit_microphone.dart';
+import 'package:tuomeng/core/models.dart';
+import 'package:tuomeng/core/profile_store.dart';
 
 class _Sender extends Fake implements rtc.RTCRtpSender {
   @override
   rtc.MediaStreamTrack? track;
   bool fail = false;
+  @override
+  final parameters = rtc.RTCRtpParameters(
+    encodings: [rtc.RTCRtpEncoding(maxBitrate: 48000)],
+  );
+  final updates = <int?>[];
+  @override
+  Future<bool> setParameters(rtc.RTCRtpParameters params) async {
+    updates.add(params.encodings!.single.maxBitrate);
+    return !fail;
+  }
+
   Completer<void>? wait;
   final replacing = Completer<void>();
 
@@ -50,6 +63,7 @@ class _Participant extends Fake implements lk.LocalParticipant {
   }) async {
     expect(track.mediaStreamTrack.enabled, isFalse);
     await track.start();
+    track.lastPublishOptions = publishOptions;
     track.transceiver = transceiver;
     transceiver.sender.track = track.mediaStreamTrack;
     return publication = _Publication(track);
@@ -118,6 +132,78 @@ void main() {
     messenger.setMockMethodCallHandler(rtcChannel, null);
     messenger.setMockMethodCallHandler(liveKitChannel, null);
   });
+
+  test('legacy profiles retain the SDK default and save a new limit', () {
+    const old = UserProfileSettings(clientId: 'existing');
+    for (final data in [
+      {},
+      {'voiceQuality': 'unknown'},
+    ]) {
+      final prefs = UserProfileSettings.fromJson(
+        Map<String, dynamic>.from(data),
+        fallbackClientId: 'existing',
+      );
+      expect(prefs.voiceQuality, VoiceQuality.standard);
+      expect(
+        microphonePublishOptions(prefs.voiceQuality).encoding,
+        lk.AudioEncoding.presetMusic,
+      );
+    }
+    for (final q in VoiceQuality.values) {
+      final data = old.copyWith(voiceQuality: q).toJson();
+      expect(
+        UserProfileSettings.fromJson(
+          data,
+          fallbackClientId: 'old',
+        ).voiceQuality,
+        q,
+      );
+    }
+  });
+
+  test(
+    'quality affects publication and the current sender without unmuting',
+    () async {
+      await mic.setVoiceQuality(VoiceQuality.economy);
+      expect(captures, isEmpty);
+      await mic.apply(true, before);
+      final track = local.publication!.track;
+      final sender = local.transceiver.sender;
+      expect(track.lastPublishOptions!.encoding!.maxBitrate, 24000);
+      expect(track.lastPublishOptions!.dtx, isTrue);
+      expect(track.lastPublishOptions!.red, isTrue);
+      await mic.setVoiceQuality(VoiceQuality.high);
+      expect(sender.updates, [96000]);
+      expect(track.lastPublishOptions!.encoding!.maxBitrate, 96000);
+      await mic.apply(false, before);
+      await mic.setVoiceQuality(VoiceQuality.standard);
+      expect(sender.updates, [96000, 48000]);
+      expect(sender.track!.enabled, isFalse);
+      expect(captures, hasLength(1));
+    },
+  );
+
+  test(
+    'a rejected bitrate retains the previous choice and allows a retry',
+    () async {
+      await mic.apply(true, before);
+      final sender = local.transceiver.sender;
+      sender.fail = true;
+      await expectLater(
+        mic.setVoiceQuality(VoiceQuality.high),
+        throwsStateError,
+      );
+      expect(sender.parameters.encodings!.single.maxBitrate, 48000);
+      expect(
+        local.publication!.track.lastPublishOptions!.encoding!.maxBitrate,
+        48000,
+      );
+      sender.fail = false;
+      await mic.setVoiceQuality(VoiceQuality.high);
+      expect(sender.updates, [96000, 96000]);
+      expect(sender.track!.enabled, isTrue);
+    },
+  );
 
   test(
     'Windows sends changed settings to a new source on the same sender',

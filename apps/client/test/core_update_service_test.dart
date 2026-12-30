@@ -12,10 +12,12 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:tuomeng/core/api_client.dart';
 import 'package:tuomeng/core/livekit_adapter.dart';
 import 'package:tuomeng/core/lobby_controller.dart';
+import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/profile_store.dart';
 import 'package:tuomeng/core/room_controller.dart';
 import 'package:tuomeng/core/update_service.dart';
 import 'package:tuomeng/features/home/home_page.dart';
+import 'package:tuomeng/features/settings/settings_page.dart';
 import 'package:tuomeng/features/update/startup_update.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
 
@@ -53,6 +55,27 @@ class _TestUpdateBridge extends FallbackPlatformBridge {
       message: '已启动模拟安装器',
     );
   }
+}
+
+class _ConnectedRoom extends VoiceRoomController {
+  _ConnectedRoom(PlatformBridge bridge, String endpoint)
+    : super(
+        platformBridge: bridge,
+        profileStore: InMemoryProfileStore(
+          UserProfileSettings(clientId: 'update-room', serverUrl: endpoint),
+        ),
+        apiClient: TuoMengApiClient(),
+        liveKitAdapter: RealLiveKitAdapter(),
+      );
+
+  @override
+  bool get isInRoom => true;
+
+  @override
+  bool get isInActiveCall => true;
+
+  @override
+  RoomConnectionPhase get connectionPhase => RoomConnectionPhase.connected;
 }
 
 void main() {
@@ -597,53 +620,207 @@ void main() {
       },
     );
 
-    test('NEVER interrupts an active voice call for installation', () async {
-      final tempDir = await Directory.systemTemp.createTemp(
-        'tuomeng_upd_incall_',
-      );
-      addTearDown(() async {
-        if (await tempDir.exists()) {
-          await tempDir.delete(recursive: true);
-        }
-      });
+    testWidgets(
+      'in-call settings allow checking, explain disconnect and allow postponing',
+      (tester) async {
+        busy = true;
+        final room = _ConnectedRoom(bridge, endpoint);
+        addTearDown(room.dispose);
+        await room.initialize();
+        final service = updates();
+        await tester.pumpWidget(
+          MaterialApp(
+            home: SettingsPage(controller: room, updateService: service),
+          ),
+        );
+        await tester.tap(find.text('更新'));
+        await tester.pumpAndSettle();
+        await tester.tap(find.text('检查更新'));
+        await tester.pumpAndSettle();
+        expect(find.textContaining('校验通过后会自动断开'), findsOneWidget);
+        final button = find.widgetWithText(FilledButton, '立即更新并重启');
+        expect(tester.widget<FilledButton>(button).onPressed, isNotNull);
+        await tester.tap(find.text('稍后更新'));
+        await tester.pumpAndSettle();
+        expect(requests, hasLength(1));
+        expect(bridge.triggers, 0);
+        expect(busy, isTrue);
+        await tester.pumpWidget(const SizedBox());
+      },
+    );
 
-      final bridge = _TestUpdateBridge(tempDir.path);
-      final mockHttp = MockClient((request) async {
-        if (request.url.path == '/api/v1/updates/manifest') {
-          return http.Response.bytes(
-            manifestBytes,
-            200,
-            headers: <String, String>{
-              'x-tuomeng-manifest-signature': manifestSigBase64,
+    for (final android in [false, true]) {
+      test(
+        'explicit in-call update verifies before leaving and waits for disconnect (android=$android)',
+        () async {
+          busy = true;
+          if (android) {
+            bridge.kind = PlatformUpdateKind.androidApk;
+            await signPlatform({
+              'version': '0.1.1',
+              'buildNumber': 2,
+              'url': '/example.apk',
+              'sha256': installerSha256,
+              'sizeBytes': installerBytes.length,
+              'fileSignatureEd25519': installerSigBase64,
+            });
+          }
+          final service = updates();
+          final checked = await service.checkForUpdates(
+            serverUrl: endpoint,
+            autoInstallIfIdle: true,
+          );
+          expect(checked.phase, UpdateCheckPhase.available);
+          expect(requests, hasLength(1));
+          final disconnect = Completer<void>();
+          final leaving = Completer<void>();
+          var leaves = 0;
+          Future<UpdateStateSnapshot> install() =>
+              service.downloadAndInstallUpdate(
+                serverUrl: endpoint,
+                silent: !android,
+                leaveCallAfterVerification: () async {
+                  leaves++;
+                  leaving.complete();
+                  await disconnect.future;
+                  busy = false;
+                },
+              );
+          final first = install();
+          final second = install();
+          await leaving.future.timeout(const Duration(seconds: 5));
+          expect(service.state.phase, UpdateCheckPhase.installing);
+          expect(requests, hasLength(2));
+          final verified = Directory(
+            '${bridge.storageDir}/updates',
+          ).listSync().single;
+          expect(verified.path, endsWith(android ? '.apk' : '.exe'));
+          expect(bridge.triggers, 0);
+          expect(exits, 0);
+          disconnect.complete();
+          await Future.wait([first, second]);
+          expect(leaves, 1);
+          expect(bridge.triggers, 1);
+          expect(bridge.triggeredRequest!.silent, !android);
+          expect(exits, android ? 0 : 1);
+        },
+      );
+    }
+
+    test(
+      'invalid or cancelled in-call download never leaves or installs',
+      () async {
+        busy = true;
+        for (final reason in ['badFile', 'offline', 'cancel']) {
+          var leaves = 0;
+          var allowed = true;
+          final service = updates(
+            onDownload: () {
+              if (reason == 'badFile') installerBytes[0] ^= 1;
+              if (reason == 'offline') throw const SocketException('offline');
             },
           );
+          service.addListener(() {
+            if (reason == 'cancel' &&
+                service.state.phase == UpdateCheckPhase.verifying) {
+              allowed = false;
+            }
+          });
+          await service.checkForUpdates(serverUrl: endpoint);
+          final result = await service.downloadAndInstallUpdate(
+            serverUrl: endpoint,
+            canContinue: () => allowed,
+            leaveCallAfterVerification: () async {
+              leaves++;
+            },
+          );
+          if (reason == 'badFile') installerBytes[0] ^= 1;
+          expect(
+            result.phase,
+            reason == 'cancel'
+                ? UpdateCheckPhase.blockedInCall
+                : UpdateCheckPhase.error,
+          );
+          expect(leaves, 0);
+          expect(bridge.triggers, 0);
+          expect(Directory('${bridge.storageDir}/updates').listSync(), isEmpty);
         }
-        return http.Response.bytes(installerBytes, 200);
-      });
+      },
+    );
 
-      final service = TuoMengUpdateService(
-        bridge: bridge,
-        isInActiveCall: () => true,
-        httpClient: mockHttp,
-        publicKeyBase64: rawPubKeyBase64,
-        channel: 'test',
-        currentVersionOverride: '0.1.0',
-        currentBuildNumberOverride: 1,
-      );
-
-      final checked = await service.checkForUpdates(
-        serverUrl: 'http://127.0.0.1:8780',
-        autoInstallIfIdle: true,
-      );
-      expect(checked.phase, UpdateCheckPhase.available);
-      expect(bridge.triggeredRequest, isNull);
-
-      final blocked = await service.downloadAndInstallUpdate(
-        serverUrl: 'http://127.0.0.1:8780',
-      );
-      expect(blocked.phase, UpdateCheckPhase.blockedInCall);
-      expect(bridge.triggeredRequest, isNull);
+    test('failed disconnect or new call aborts install', () async {
+      busy = true;
+      for (final fail in [true, false]) {
+        final service = updates();
+        await service.checkForUpdates(serverUrl: endpoint);
+        final result = await service.downloadAndInstallUpdate(
+          serverUrl: endpoint,
+          leaveCallAfterVerification: () async {
+            if (fail) throw StateError('could not leave');
+            // A new room has started while the old one was disconnecting.
+            busy = true;
+          },
+        );
+        expect(
+          result.phase,
+          fail ? UpdateCheckPhase.error : UpdateCheckPhase.blockedInCall,
+        );
+        expect(bridge.triggers, 0);
+        expect(exits, 0);
+        expect(Directory('${bridge.storageDir}/updates').listSync(), isEmpty);
+      }
     });
+
+    test(
+      'without specific consent an active call blocks installation',
+      () async {
+        final tempDir = await Directory.systemTemp.createTemp(
+          'tuomeng_upd_incall_',
+        );
+        addTearDown(() async {
+          if (await tempDir.exists()) {
+            await tempDir.delete(recursive: true);
+          }
+        });
+
+        final bridge = _TestUpdateBridge(tempDir.path);
+        final mockHttp = MockClient((request) async {
+          if (request.url.path == '/api/v1/updates/manifest') {
+            return http.Response.bytes(
+              manifestBytes,
+              200,
+              headers: <String, String>{
+                'x-tuomeng-manifest-signature': manifestSigBase64,
+              },
+            );
+          }
+          return http.Response.bytes(installerBytes, 200);
+        });
+
+        final service = TuoMengUpdateService(
+          bridge: bridge,
+          isInActiveCall: () => true,
+          httpClient: mockHttp,
+          publicKeyBase64: rawPubKeyBase64,
+          channel: 'test',
+          currentVersionOverride: '0.1.0',
+          currentBuildNumberOverride: 1,
+        );
+
+        final checked = await service.checkForUpdates(
+          serverUrl: 'http://127.0.0.1:8780',
+          autoInstallIfIdle: true,
+        );
+        expect(checked.phase, UpdateCheckPhase.available);
+        expect(bridge.triggeredRequest, isNull);
+
+        final blocked = await service.downloadAndInstallUpdate(
+          serverUrl: 'http://127.0.0.1:8780',
+        );
+        expect(blocked.phase, UpdateCheckPhase.blockedInCall);
+        expect(bridge.triggeredRequest, isNull);
+      },
+    );
 
     test(
       'blocks public cleartext http for update manifest and installer download URLs, while allowing LAN http',
