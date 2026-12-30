@@ -20,6 +20,7 @@ coverage/
 apps/client/build/
 apps/client/.dart_tool/
 apps/client/android/.gradle/
+apps/client/android/.kotlin/
 apps/client/android/local.properties
 apps/client/android/key.properties
 apps/client/android/app/debug/
@@ -72,6 +73,7 @@ data/
 logs/
 *.log
 *.sqlite
+*.sqlite-*
 *.sqlite3
 *.db
 

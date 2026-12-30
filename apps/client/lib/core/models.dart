@@ -226,6 +226,9 @@ abstract final class InviteLinkParser {
       return (url: null, error: checked.error);
     }
     final uri = checked.uri!;
+    if (uri.userInfo.isNotEmpty || uri.hasQuery || uri.hasFragment) {
+      return (url: null, error: '请提供不含账号和查询参数的服务入口');
+    }
     final normalizedPath = uri.path.replaceAll(RegExp(r'/+$'), '');
     final rebuilt = Uri(
       scheme: uri.scheme.toLowerCase(),
@@ -247,6 +250,16 @@ abstract final class InviteLinkParser {
   /// 3. `https://<host>/join?server=<urlEncodedBaseUrl>&code=<inviteCode>`
   /// 4. 纯邀请码（如 `TM-XXXX-XXXX`）
   static InviteLinkPayload? parse(String rawInput) {
+    try {
+      return _parse(rawInput);
+    } on FormatException {
+      return null;
+    } on ArgumentError {
+      return null;
+    }
+  }
+
+  static InviteLinkPayload? _parse(String rawInput) {
     final trimmed = rawInput.trim();
     if (trimmed.isEmpty) {
       return null;
@@ -291,7 +304,7 @@ abstract final class InviteLinkParser {
     }
 
     final code = (params['code'] ?? '').trim();
-    if (code.isEmpty) {
+    if (!_inviteCodePattern.hasMatch(code)) {
       return null;
     }
 
@@ -299,6 +312,7 @@ abstract final class InviteLinkParser {
     String? normalizedServer;
     if (rawServer != null && rawServer.trim().isNotEmpty) {
       normalizedServer = normalizeServerUrl(rawServer);
+      if (normalizedServer == null) return null;
     } else if (uri.scheme.toLowerCase() == 'http' ||
         uri.scheme.toLowerCase() == 'https') {
       normalizedServer = normalizeServerUrl(
@@ -310,6 +324,7 @@ abstract final class InviteLinkParser {
       );
     }
 
+    if (uri.scheme != 'tuomeng' && normalizedServer == null) return null;
     return InviteLinkPayload(
       serverUrl: normalizedServer,
       inviteCode: code,

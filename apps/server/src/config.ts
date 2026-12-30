@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { configuredProviders, type SocialProvider } from './social-provider.js';
 
 export const DEV_LIVEKIT_API_KEY = 'devkey';
 export const DEV_LIVEKIT_API_SECRET = 'secret';
@@ -22,6 +23,8 @@ export class ConfigError extends Error {
 }
 
 export interface ServerConfig {
+  identityDb: string;
+  providers: SocialProvider[];
   host: string;
   port: number;
   serverVersion: string;
@@ -244,7 +247,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   return {
     host,
     port,
-    serverVersion: env.SERVER_VERSION?.trim() || '0.1.0',
+    serverVersion: env.SERVER_VERSION?.trim() || '0.2.0',
+    identityDb: env.TUOMENG_IDENTITY_DB?.trim() || path.resolve('data/identity.sqlite'),
+    providers: configuredProviders(env, publicBaseUrl),
     allowDevDefaults,
     devMode,
     livekitInternalUrl,

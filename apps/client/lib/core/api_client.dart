@@ -25,6 +25,26 @@ class TuoMengApiClient {
     }
   }
 
+  /// Only lobby requests carry the device login, never a voice-room token.
+  Future<Map<String, dynamic>> lobby(
+    String serverUrl,
+    String path, {
+    String? token,
+    String? createSecret,
+    Map<String, Object?>? body,
+  }) {
+    return _requestJson(
+      body == null ? 'GET' : 'POST',
+      _buildUri(serverUrl, '/api/v1/$path'),
+      headers: {
+        if (token != null) 'Authorization': 'Bearer $token',
+        if (createSecret != null && createSecret.trim().isNotEmpty)
+          'X-Create-Secret': createSecret.trim(),
+      },
+      body: body,
+    );
+  }
+
   Uri _buildUri(String serverUrl, String path) {
     final checked = InviteLinkParser.validateServerUrl(serverUrl);
     if (checked.url == null) {

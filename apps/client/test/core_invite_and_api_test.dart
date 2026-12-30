@@ -322,8 +322,8 @@ void main() {
       final insecurePublicLink = InviteLinkParser.parse(
         'tuomeng://join?server=http%3A%2F%2Fvoice.example.com%3A8780&code=TM-PUB1-2345',
       );
-      expect(insecurePublicLink, isNotNull);
-      expect(insecurePublicLink!.serverUrl, isNull);
+      expect(insecurePublicLink, isNull);
+      expect(InviteLinkParser.parse('tuomeng://join?server=%ZZ&code=TM-TEST-1234'), isNull);
     });
 
     test('TuoMengApiClient blocks public http before sending network traffic and allows LAN http', () async {

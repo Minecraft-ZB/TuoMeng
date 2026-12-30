@@ -26,6 +26,8 @@ export interface RoomMember {
 interface RoomRecord {
   roomId: string;
   roomName: string;
+  // A space call has no temporary invite. Only SpaceService can admit its members.
+  spaceId?: string;
   isLocked: boolean;
   inviteActive: boolean;
   inviteCode: string | null;
@@ -272,9 +274,44 @@ export class RoomService {
       }
     }
 
-    const nickname = validateNickname(input.nickname);
-    const clientId = validateClientId(input.clientId);
-    const roomName = validateRoomName(input.roomName);
+    return this.openRoom(
+      validateNickname(input.nickname),
+      validateClientId(input.clientId),
+      validateRoomName(input.roomName),
+      ctx,
+    );
+  }
+
+  // Invoked only after the server has verified persistent membership. The
+  // first caller hosts this call, independently of who owns the space.
+  public async enterSpaceVoice(
+    spaceId: string,
+    name: string,
+    actor: { id: string; nickname: string },
+    ctx: RequestEndpointContext,
+  ): Promise<RoomJoinResult> {
+    const nickname = validateNickname(actor.nickname);
+    const clientId = validateClientId(actor.id);
+    const room = this.findSpaceRoom(spaceId);
+    return room
+      ? this.admitMember(room, nickname, clientId, ctx)
+      : this.openRoom(nickname, clientId, validateRoomName(name), ctx, spaceId);
+  }
+
+  private findSpaceRoom(spaceId: string): RoomRecord | undefined {
+    for (const room of this.rooms.values()) {
+      if (room.spaceId === spaceId) return room;
+    }
+    return undefined;
+  }
+
+  private async openRoom(
+    nickname: string,
+    clientId: string,
+    roomName: string,
+    ctx: RequestEndpointContext,
+    spaceId?: string,
+  ): Promise<RoomJoinResult> {
 
     if (this.rooms.size >= this.config.maxActiveRooms) {
       throw Errors.roomFull('当前服务器活跃房间数已达上限，请稍后再试');
@@ -282,7 +319,7 @@ export class RoomService {
 
     const roomId = generateRoomId();
     const participantId = generateParticipantId();
-    const inviteCode = this.allocateUniqueInviteCode();
+    const inviteCode = spaceId === undefined ? this.allocateUniqueInviteCode() : null;
     const nowIso = new Date(this.nowProvider()).toISOString();
 
     await this.livekit.ensureRoom(roomId, this.config.maxMembersPerRoom);
@@ -300,8 +337,9 @@ export class RoomService {
     const room: RoomRecord = {
       roomId,
       roomName,
+      spaceId,
       isLocked: false,
-      inviteActive: true,
+      inviteActive: inviteCode !== null,
       inviteCode,
       members: new Map([[participantId, hostMember]]),
       kickedClientIds: new Set(),
@@ -326,15 +364,14 @@ export class RoomService {
     });
 
     this.rooms.set(roomId, room);
-    this.inviteCodeToRoomId.set(inviteCode, roomId);
+    if (inviteCode) this.inviteCodeToRoomId.set(inviteCode, roomId);
     this.metrics.recordUserSeen(clientId);
     this.syncMetrics();
 
     return {
       roomId,
       roomName,
-      inviteCode,
-      inviteLink: buildInviteLink(ctx.baseUrl, inviteCode),
+      ...(inviteCode ? { inviteCode, inviteLink: buildInviteLink(ctx.baseUrl, inviteCode) } : {}),
       participantId,
       nickname,
       role: 'host',
@@ -371,10 +408,19 @@ export class RoomService {
     }
 
     const room = this.rooms.get(roomId);
-    if (!room || !room.inviteActive || room.inviteCode !== inviteCode) {
+    if (!room || room.spaceId !== undefined || !room.inviteActive || room.inviteCode !== inviteCode) {
       throw Errors.inviteInvalidOrRevoked();
     }
 
+    return this.admitMember(room, nickname, clientId, ctx);
+  }
+
+  private async admitMember(
+    room: RoomRecord,
+    nickname: string,
+    clientId: string,
+    ctx: RequestEndpointContext,
+  ): Promise<RoomJoinResult> {
     const existingMember = this.findMemberByClientId(room, clientId);
 
     if (room.isLocked && !existingMember) {
@@ -390,6 +436,7 @@ export class RoomService {
     }
 
     await this.livekit.ensureRoom(room.roomId, this.config.maxMembersPerRoom);
+    if (this.rooms.get(room.roomId) !== room) throw Errors.roomNotFound();
 
     let member: RoomMember;
     if (existingMember) {
@@ -519,22 +566,26 @@ export class RoomService {
 
   public async leaveRoom(bearerToken: string, roomId: string): Promise<{ ok: true }> {
     const { room, member } = this.authenticateRoomMember(bearerToken, roomId, 0);
+    await this.detachMember(room, member);
+    return { ok: true };
+  }
 
+  public leaveSpaceVoice(spaceId: string, clientId: string): void {
+    const room = this.findSpaceRoom(spaceId);
+    if (!room) return;
+    const member = this.findMemberByClientId(room, clientId);
+    if (member) void this.detachMember(room, member).catch(() => {});
+  }
+
+  private async detachMember(room: RoomRecord, member: RoomMember): Promise<void> {
+    // Update local access and host succession before any network round trip.
     room.members.delete(member.participantId);
-
-    // Best-effort remove from LiveKit without blocking clean leave
-    try {
-      await this.livekit.removeParticipant(room.roomId, member.participantId);
-    } catch {
-      // Ignore transient LiveKit errors on leave
-    }
-
-    if (room.members.size === 0) {
+    const closed = room.members.size === 0;
+    if (closed) {
       if (room.inviteCode) {
         this.inviteCodeToRoomId.delete(room.inviteCode);
       }
       this.rooms.delete(room.roomId);
-      await this.livekit.deleteRoom(room.roomId);
     } else if (member.role === 'host') {
       const nextHost = Array.from(room.members.values()).sort(
         (a, b) => a.joinedSeq - b.joinedSeq,
@@ -545,7 +596,12 @@ export class RoomService {
     }
 
     this.syncMetrics();
-    return { ok: true };
+    try {
+      await this.livekit.removeParticipant(room.roomId, member.participantId);
+    } catch {
+      // The client may already have disconnected.
+    }
+    if (closed) await this.livekit.deleteRoom(room.roomId);
   }
 
   public setRoomLock(
@@ -567,6 +623,7 @@ export class RoomService {
     ctx: RequestEndpointContext,
   ): { ok: true; inviteCode: string; inviteLink: string } {
     const { room } = this.authenticateHost(bearerToken, roomId);
+    if (room.spaceId !== undefined) throw Errors.invalidInput('请使用服务器邀请码');
     const oldCode = room.inviteCode;
     if (oldCode) {
       this.inviteCodeToRoomId.delete(oldCode);
@@ -588,6 +645,7 @@ export class RoomService {
     roomId: string,
   ): { ok: true; inviteActive: false } {
     const { room } = this.authenticateHost(bearerToken, roomId);
+    if (room.spaceId !== undefined) throw Errors.invalidInput('请使用服务器邀请码');
     if (room.inviteCode) {
       this.inviteCodeToRoomId.delete(room.inviteCode);
     }

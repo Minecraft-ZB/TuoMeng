@@ -21,7 +21,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev && npm cache clean --force
 
 COPY --from=builder /app/dist ./dist
-RUN mkdir -p /data/updates && chown -R node:node /app /data/updates
+RUN mkdir -p /data/updates /data/accounts && chown -R node:node /app /data/updates /data/accounts
 
 USER node
 

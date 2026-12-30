@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { Lobby } from './lobby.js';
 import type { ServerConfig } from './config.js';
 import { Errors, isAppError } from './errors.js';
 import {
@@ -60,13 +61,14 @@ export function createTuoMengApp(
   const roomService = new RoomService(config, livekit, {
     nowProvider: options.nowProvider,
   });
+  const lobby = new Lobby(config, roomService, options.nowProvider);
 
   const server = http.createServer((req, res) => {
     const startedAt = Date.now();
     const method = req.method ?? 'GET';
     const rawUrl = req.url ?? '/';
 
-    void handleRequest(req, res, config, roomService, livekit)
+    void handleRequest(req, res, config, roomService, livekit, lobby)
       .catch((err: unknown) => {
         if (res.headersSent) {
           res.destroy();
@@ -91,6 +93,7 @@ export function createTuoMengApp(
       });
   });
 
+  server.once('close', () => lobby.close());
   return { server, roomService, livekit, config };
 }
 
@@ -100,6 +103,7 @@ async function handleRequest(
   config: ServerConfig,
   roomService: RoomService,
   livekit: LiveKitGateway,
+  lobby: Lobby,
 ): Promise<void> {
   const method = (req.method ?? 'GET').toUpperCase();
   const rawUrl = req.url ?? '/';
@@ -153,6 +157,10 @@ async function handleRequest(
   }
 
   const ctx = resolveRequestEndpoints(req, config);
+  if (pathname.startsWith('/api/v1/auth/') || pathname === '/api/v1/spaces' ||
+      pathname.startsWith('/api/v1/spaces/')) {
+    return lobby.handle(req, res, parsedUrl, ctx);
+  }
 
   // 3. Create room (private invite only; GET /api/v1/rooms is intentionally unsupported)
   if (method === 'POST' && pathname === '/api/v1/rooms') {

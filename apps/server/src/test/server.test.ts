@@ -17,6 +17,7 @@ import {
 } from '../config.js';
 import { Errors } from '../errors.js';
 import type { IssueLiveKitTokenParams, LiveKitGateway } from '../livekit.js';
+import { configuredProviders } from '../social-provider.js';
 
 interface LiveKitCallRecord {
   action: 'ensureRoom' | 'deleteRoom' | 'removeParticipant' | 'setParticipantHostMuted';
@@ -101,6 +102,7 @@ async function startTestServer(
 ): Promise<TestServerHarness> {
   let currentNow = Date.now();
   const baseConfig = loadConfig({
+    TUOMENG_IDENTITY_DB: ':memory:',
     TUOMENG_ALLOW_DEV_DEFAULTS: 'true',
     LOG_REQUESTS: 'false',
   });
@@ -161,6 +163,155 @@ async function jsonRequest(
   const text = await response.text();
   const body = text ? (JSON.parse(text) as Record<string, any>) : {};
   return { status: response.status, headers: response.headers, body };
+}
+
+function bearer(token: string): Record<string, string> {
+  return { Authorization: 'Bearer ' + token };
+}
+
+test('HTTP local lobby: nickname, private spaces, shared voice call, leave and sign out', async t => {
+  const createSecret = crypto.randomUUID();
+  const server = await startTestServer({ roomCreateSecret: createSecret, publicBaseUrl: 'https://voice.example.org' });
+  t.after(() => server.close());
+  const { baseUrl } = server;
+  const options = await jsonRequest(baseUrl, 'GET', '/api/v1/auth/options');
+  assert.equal(options.status, 200);
+  assert.deepEqual(options.body, {
+    service: 'tuomeng-server', providers: [], local: true, createSecretRequired: true,
+    inviteBaseUrl: 'https://voice.example.org',
+  });
+  const local = async (nickname: string) => {
+    const login = await jsonRequest(baseUrl, 'POST', '/api/v1/auth/local', { body: { nickname } });
+    assert.equal(login.status, 201);
+    assert.equal(login.body.user.nickname, nickname);
+    return bearer(login.body.token);
+  };
+  const owner = await local('房主');
+  const member = await local('朋友');
+  const rename = await jsonRequest(baseUrl, 'POST', '/api/v1/auth/profile', {
+    headers: member, body: { nickname: '改名后' },
+  });
+  assert.equal(rename.status, 200);
+  assert.equal(rename.body.user.nickname, '改名后');
+  const name = '周末小队';
+  const denied = await jsonRequest(baseUrl, 'POST', '/api/v1/spaces', { headers: owner, body: { name } });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error.code, 'CREATE_SECRET_REQUIRED');
+  const created = await jsonRequest(baseUrl, 'POST', '/api/v1/spaces', {
+    headers: { ...owner, 'X-Create-Secret': createSecret }, body: { name },
+  });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.role, 'owner');
+  const { id, inviteCode } = created.body;
+  const path = '/api/v1/spaces/' + id;
+  assert.deepEqual((await jsonRequest(baseUrl, 'GET', '/api/v1/spaces', { headers: member })).body.spaces, []);
+  const joined = await jsonRequest(baseUrl, 'POST', '/api/v1/spaces/join', {
+    headers: member, body: { inviteCode },
+  });
+  assert.equal(joined.status, 200);
+  assert.deepEqual(joined.body, { id, name, role: 'member', memberCount: 2 });
+  const host = await jsonRequest(baseUrl, 'POST', path + '/voice', { headers: owner });
+  const call = await jsonRequest(baseUrl, 'POST', path + '/voice', { headers: member });
+  assert.equal(host.status, 200);
+  assert.equal(call.status, 200);
+  assert.equal(host.body.roomId, call.body.roomId);
+  assert.equal(call.body.nickname, '改名后');
+  assert.equal(call.body.role, 'member');
+  assert.equal(host.body.inviteLink, undefined);
+  assert.ok(call.body.livekitToken);
+  const state = await jsonRequest(baseUrl, 'GET', '/api/v1/rooms/' + host.body.roomId + '/state', {
+    headers: bearer(host.body.sessionToken),
+  });
+  assert.equal(state.status, 200);
+  assert.deepEqual(state.body.members.map((m: { nickname: string }) => m.nickname), ['房主', '改名后']);
+  const rotated = await jsonRequest(baseUrl, 'POST', path + '/rotate', { headers: owner });
+  assert.equal(rotated.status, 200);
+  assert.notEqual(rotated.body.inviteCode, inviteCode);
+  assert.equal((await jsonRequest(baseUrl, 'POST', path + '/leave', { headers: member })).status, 200);
+  const afterLeave = await jsonRequest(baseUrl, 'GET', '/api/v1/spaces', { headers: member });
+  assert.deepEqual(afterLeave.body, { user: rename.body.user, spaces: [] });
+  assert.equal((await jsonRequest(baseUrl, 'POST', '/api/v1/auth/logout', { headers: member })).status, 200);
+  assert.equal((await jsonRequest(baseUrl, 'GET', '/api/v1/spaces', { headers: member })).status, 401);
+});
+
+test('HTTP production lobby with no configured provider does not enable local sign-in', async t => {
+  const server = await startTestServer({ allowDevDefaults: false, devMode: false });
+  t.after(() => server.close());
+  const options = await jsonRequest(server.baseUrl, 'GET', '/api/v1/auth/options');
+  assert.equal(options.status, 200);
+  assert.equal(options.body.local, false);
+  assert.deepEqual(options.body.providers, []);
+  const local = await jsonRequest(server.baseUrl, 'POST', '/api/v1/auth/local', {
+    body: { nickname: '朋友' },
+  });
+  assert.equal(local.status, 401);
+  assert.equal(local.body.error.code, 'UNAUTHORIZED');
+});
+
+for (const provider of ['qq', 'wechat'] as const) {
+  test('HTTP ' + provider + ' mock: sign in, rename, create space and recover it after re-login', async t => {
+    // Exercise the actual provider adapter but replace its network transport.
+    // The only live HTTP requests in this test target the local harness.
+    const prefix = provider.toUpperCase();
+    const publicBaseUrl = 'https://voice.example.com';
+    let exchanges = 0;
+    const providers = configuredProviders({
+      [prefix + '_APP_ID']: 'mock-app',
+      [prefix + '_APP_SECRET']: crypto.randomUUID(),
+    }, publicBaseUrl, async () => {
+      exchanges++;
+      return Response.json({ openid: 'mock-account', access_token: 'mock-reply' });
+    });
+    const server = await startTestServer({ providers, publicBaseUrl });
+    t.after(() => server.close());
+    const { baseUrl } = server;
+    const options = await jsonRequest(baseUrl, 'GET', '/api/v1/auth/options');
+    assert.equal(options.status, 200);
+    assert.deepEqual(options.body.providers, [provider]);
+    assert.equal(options.body.local, false);
+    const login = async () => {
+      const start = await jsonRequest(baseUrl, 'POST', '/api/v1/auth/start', { body: { provider } });
+      assert.equal(start.status, 200);
+      const link = new URL(start.body.authorizationUrl);
+      const state = link.searchParams.get('state');
+      const route = '/api/v1/auth/callback/' + provider;
+      assert.ok(state);
+      assert.equal(link.searchParams.get('redirect_uri'), publicBaseUrl + route);
+      const poll = () => jsonRequest(baseUrl, 'POST', '/api/v1/auth/poll', {
+        body: { pollToken: start.body.pollToken },
+      });
+      const waiting = await poll();
+      assert.equal(waiting.status, 202);
+      assert.deepEqual(waiting.body, { pending: true });
+      const params = new URLSearchParams({ state, code: crypto.randomUUID() });
+      const callback = await fetch(baseUrl + route + '?' + params, { redirect: 'error' });
+      assert.equal(callback.status, 200);
+      assert.match(await callback.text(), /授权成功/);
+      const ready = await poll();
+      assert.equal(ready.status, 200);
+      assert.ok(ready.body.user.id);
+      assert.ok(ready.body.token);
+      return { id: ready.body.user.id, headers: bearer(ready.body.token) };
+    };
+    const first = await login();
+    const nickname = '周末见';
+    const rename = await jsonRequest(baseUrl, 'POST', '/api/v1/auth/profile', {
+      headers: first.headers, body: { nickname },
+    });
+    assert.equal(rename.status, 200);
+    const space = await jsonRequest(baseUrl, 'POST', '/api/v1/spaces', {
+      headers: first.headers, body: { name: '下班开黑' },
+    });
+    assert.equal(space.status, 201);
+    const logout = await jsonRequest(baseUrl, 'POST', '/api/v1/auth/logout', { headers: first.headers });
+    assert.equal(logout.status, 200);
+    const second = await login();
+    assert.equal(exchanges, 2);
+    assert.equal(second.id, first.id);
+    const restored = await jsonRequest(baseUrl, 'GET', '/api/v1/spaces', { headers: second.headers });
+    assert.equal(restored.status, 200);
+    assert.deepEqual(restored.body, { user: { id: first.id, nickname }, spaces: [space.body] });
+  });
 }
 
 test('production mode refuses empty, short, or dev-default secrets', () => {

@@ -39,15 +39,21 @@ services:
       TUOMENG_ALLOW_DEV_DEFAULTS: "true"
       LIVEKIT_URL: "http://livekit:7880"
       LIVEKIT_PUBLIC_URL: "${LIVEKIT_PUBLIC_URL:-auto}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-http://${LIVEKIT_DEV_NODE_IP:-127.0.0.1}:${PORT:-8780}}"
       LIVEKIT_PUBLIC_PORT: "${LIVEKIT_PUBLIC_PORT:-7880}"
       LIVEKIT_API_KEY: "${LIVEKIT_API_KEY:-devkey}"
       LIVEKIT_API_SECRET: "${LIVEKIT_API_SECRET:-secret}"
       SESSION_SIGNING_SECRET: "${SESSION_SIGNING_SECRET:-local-dev-tuomeng-session-secret-not-for-prod}"
       MAX_MEMBERS_PER_ROOM: "${MAX_MEMBERS_PER_ROOM:-20}"
       TRUST_PROXY: "false"
+      TUOMENG_IDENTITY_DB: "/data/accounts/identity.sqlite"
       UPDATES_DIR: "/data/updates"
     ports:
       - "${PORT:-8780}:8780/tcp"
     volumes:
       - "../../updates-data:/data/updates:ro"
+      - local-accounts:/data/accounts
     mem_limit: 256m
+
+volumes:
+  local-accounts:

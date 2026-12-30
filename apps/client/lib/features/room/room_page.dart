@@ -165,6 +165,12 @@ class _RoomPageState extends State<RoomPage> {
               ],
             ),
             actions: <Widget>[
+              if (ctrl.spaceInviteCode != null)
+                IconButton(
+                  tooltip: '复制服务器邀请码',
+                  onPressed: () => _copyText('服务器邀请码', ctrl.spaceInviteCode!),
+                  icon: const Icon(Icons.person_add_alt_1_rounded),
+                ),
               if (session.inviteCode != null && ctrl.isInviteActive)
                 IconButton(
                   tooltip: '复制邀请码 (${session.inviteCode})',
@@ -327,7 +333,7 @@ class _HostToolbar extends StatelessWidget {
               ),
               onPressed: () => onCopy('邀请码', session.inviteCode!),
             )
-          else
+          else if (!controller.isSpaceCall)
             const Text(
               '邀请已撤销（点击换码可重新开放）',
               style: TextStyle(fontSize: 12, color: Color(0xFFFBBF24)),
@@ -346,11 +352,12 @@ class _HostToolbar extends StatelessWidget {
             ),
             label: Text(controller.isRoomLocked ? '解锁房间' : '锁定房间'),
           ),
-          OutlinedButton.icon(
-            onPressed: controller.rotateInviteCode,
-            icon: const Icon(Icons.autorenew, size: 15),
-            label: const Text('更换邀请码'),
-          ),
+          if (!controller.isSpaceCall)
+            OutlinedButton.icon(
+              onPressed: controller.rotateInviteCode,
+              icon: const Icon(Icons.autorenew, size: 15),
+              label: const Text('更换邀请码'),
+            ),
           if (controller.isInviteActive)
             OutlinedButton.icon(
               onPressed: controller.revokeInviteCode,

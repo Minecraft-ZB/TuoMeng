@@ -73,6 +73,11 @@ class VoiceRoomController extends ChangeNotifier {
       <StreamSubscription<dynamic>>[];
 
   PlatformBridge get bridge => _bridge;
+  TuoMengApiClient get api => _api;
+  bool _spaceCall = false;
+  String? _spaceInviteCode;
+  String? get spaceInviteCode => _spaceCall ? _spaceInviteCode : null;
+  bool get isSpaceCall => _spaceCall;
   UserProfileSettings get settings => _settings;
   bool get initialized => _initialized;
   bool get isBusy => _busy;
@@ -341,22 +346,6 @@ class VoiceRoomController extends ChangeNotifier {
     _safeNotify();
   }
 
-  /// 粘贴邀请链接后自动解析并持久化服务器地址，返回提取出的邀请码。
-  Future<InviteLinkPayload?> applyInviteLink(String rawInput) async {
-    final parsed = InviteLinkParser.parse(rawInput);
-    if (parsed == null) {
-      return null;
-    }
-    if (parsed.serverUrl != null && parsed.serverUrl!.isNotEmpty) {
-      _settings = _settings.copyWith(serverUrl: parsed.serverUrl);
-      await _profileStore.save(_settings);
-      _statusMessage = '已从邀请链接自动填入服务器地址与邀请码';
-      _errorMessage = null;
-      _safeNotify();
-    }
-    return parsed;
-  }
-
   /// 检测服务端 `/healthz`。
   Future<ServerHealth?> testServerConnection(String rawServerUrl) async {
     final checked = InviteLinkParser.validateServerUrl(rawServerUrl);
@@ -528,7 +517,39 @@ class VoiceRoomController extends ChangeNotifier {
     }
   }
 
+  /// A space survives disconnects. Only join its live audio on explicit action.
+  Future<void> enterSpaceVoice(
+    Future<RoomSessionData> Function() admit, {
+    String? inviteCode,
+  }) async {
+    if (_busy || isInRoom) return;
+    _busy = true;
+    clearMessages();
+    try {
+      if (!await _ensureMicPermissionBeforeJoin()) return;
+      final session = await admit();
+      _spaceCall = true;
+      _spaceInviteCode = inviteCode;
+      await _enterRoomWithSession(session);
+    } finally {
+      if (!isInRoom) _spaceCall = false;
+      _busy = false;
+      _safeNotify();
+    }
+  }
+
   Future<void> _enterRoomWithSession(RoomSessionData session) async {
+    try {
+      await _connectSession(session);
+    } catch (_) {
+      // Do not strand the UI or the server member if the media handshake failed.
+      _session ??= session;
+      await leaveRoom();
+      rethrow;
+    }
+  }
+
+  Future<void> _connectSession(RoomSessionData session) async {
     final wsChecked =
         TransportSecurityPolicy.validateWebSocketUri(session.livekitUrl);
     if (wsChecked.uri == null) {
@@ -579,6 +600,8 @@ class VoiceRoomController extends ChangeNotifier {
     final current = _session;
     _cancelTimers();
     _session = null;
+    _spaceCall = false;
+    _spaceInviteCode = null;
     _serverSnapshot = null;
     _connectionPhase = RoomConnectionPhase.idle;
     _activeSpeakers.clear();
@@ -921,6 +944,10 @@ class VoiceRoomController extends ChangeNotifier {
         roomId: current.roomId,
         sessionToken: current.sessionToken,
       );
+      if (_session?.participantId != current.participantId ||
+          _session?.roomId != current.roomId) {
+        return;
+      }
       _serverSnapshot = snapshot;
       final selfInServer = snapshot.members
           .where((m) => m.participantId == current.participantId)
@@ -951,6 +978,10 @@ class VoiceRoomController extends ChangeNotifier {
       }
       _safeNotify();
     } on ApiException catch (e) {
+      if (_session?.participantId != current.participantId ||
+          _session?.roomId != current.roomId) {
+        return;
+      }
       if (e.code == ApiErrorCode.participantKicked ||
           e.code == ApiErrorCode.roomNotFound ||
           e.code == ApiErrorCode.unauthorized) {
