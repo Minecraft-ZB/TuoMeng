@@ -11,6 +11,7 @@ import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/profile_store.dart';
 import 'package:tuomeng/core/room_controller.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
+import 'package:tuomeng/platform/windows_audio.dart';
 import 'package:tuomeng/platform/windows_platform.dart';
 
 class _ControllableBridge extends FallbackPlatformBridge {
@@ -50,6 +51,77 @@ class _ControllableBridge extends FallbackPlatformBridge {
   }
 }
 
+class _WindowsBridge extends _ControllableBridge
+    implements WindowsAudioControls {
+  @override
+  String get platformName => 'windows';
+
+  @override
+  bool get supportsAudioOutputRouteSwitch => false;
+
+  final inputs = <String>['mic-a', 'mic-b', 'mic-c'];
+  final outputs = <String>['out-a', 'out-b', 'out-c'];
+  String defaultInput = 'mic-b';
+  String defaultOutput = 'out-b';
+  final inputSelections = <String>[];
+  final outputSelections = <String>[];
+  final gains = <int>[];
+  int enumerations = 0;
+  bool watching = false;
+
+  @override
+  void watchDefaultDevices(bool enabled) => watching = enabled;
+
+  @override
+  Future<bool> setMicrophoneGain(int percent) async {
+    gains.add(percent);
+    return true;
+  }
+
+  @override
+  Future<List<PlatformAudioDevice>> listAudioDevices() async {
+    enumerations++;
+    // 同名设备，系统默认项也不排在首位。必须按 ID 选择。
+    return [
+      for (final id in inputs)
+        PlatformAudioDevice(
+          id: id,
+          label: 'USB Microphone',
+          kind: AudioDeviceKind.input,
+          isDefault: id == defaultInput,
+          isActive: id == inputSelections.lastOrNull,
+        ),
+      for (final id in outputs)
+        PlatformAudioDevice(
+          id: id,
+          label: 'Speaker',
+          kind: AudioDeviceKind.output,
+          isDefault: id == defaultOutput,
+          isActive: id == outputSelections.lastOrNull,
+        ),
+    ];
+  }
+
+  @override
+  Future<bool> selectAudioInputDevice(String deviceId) async {
+    inputSelections.add(deviceId);
+    return inputs.contains(deviceId);
+  }
+
+  @override
+  Future<bool> selectAudioOutputDevice(String deviceId) async {
+    outputSelections.add(deviceId);
+    return outputs.contains(deviceId);
+  }
+
+  Future<void> notifyDevices({
+    CallLifecycleEventType type = CallLifecycleEventType.audioRouteChanged,
+  }) async {
+    lifecycleCtrl.add(CallLifecycleEvent(type: type, timestamp: DateTime.now()));
+    await Future<void>.delayed(Duration.zero);
+  }
+}
+
 class _FakeLiveKitAdapter implements LiveKitAdapter {
   final StreamController<Set<String>> speakers =
       StreamController<Set<String>>.broadcast();
@@ -66,6 +138,8 @@ class _FakeLiveKitAdapter implements LiveKitAdapter {
       StreamController<LiveKitDisconnectInfo>.broadcast();
 
   final List<bool> micEnabledHistory = <bool>[];
+  String? connectedInput;
+  String? connectedOutput;
   AudioProcessingSettings? appliedAudio;
   bool failMicrophone = false;
   bool lastDeafened = false;
@@ -102,6 +176,8 @@ class _FakeLiveKitAdapter implements LiveKitAdapter {
     String? inputDeviceId,
     String? outputDeviceId,
   }) async {
+    connectedInput = inputDeviceId;
+    connectedOutput = outputDeviceId;
     micEnabledHistory.add(initialMicEnabled);
     phase.add(RoomConnectionPhase.connected);
   }
@@ -200,10 +276,15 @@ void main() {
       VoiceRoomController controller,
       _ControllableBridge bridge,
       _FakeLiveKitAdapter liveKit,
-    })> createJoinedController({int pttDelayMs = 180}) async {
-      final bridge = _ControllableBridge();
+    })> createJoinedController({
+      int pttDelayMs = 180,
+      _ControllableBridge? platform,
+      InMemoryProfileStore? profile,
+      Future<void> Function(VoiceRoomController)? beforeJoin,
+    }) async {
+      final bridge = platform ?? _ControllableBridge();
       final liveKit = _FakeLiveKitAdapter();
-      final store = InMemoryProfileStore(
+      final store = profile ?? InMemoryProfileStore(
         UserProfileSettings(
           clientId: 'client-1',
           serverUrl: 'http://127.0.0.1:8780',
@@ -286,6 +367,7 @@ void main() {
         liveKitAdapter: liveKit,
       );
       await controller.initialize();
+      await beforeJoin?.call(controller);
       final ok = await controller.createRoom(
         serverUrl: 'http://127.0.0.1:8780',
         nickname: '张三',
@@ -294,6 +376,137 @@ void main() {
       expect(ok, isTrue);
       return (controller: controller, bridge: bridge, liveKit: liveKit);
     }
+
+    Future<({
+      VoiceRoomController controller,
+      _WindowsBridge bridge,
+      _FakeLiveKitAdapter liveKit,
+      InMemoryProfileStore profile,
+    })> joinWindows({
+      String? fixedInput,
+      String? fixedOutput,
+      int? gainBeforeJoin,
+    }) async {
+      final bridge = _WindowsBridge();
+      final profile = InMemoryProfileStore(
+        UserProfileSettings(
+          clientId: 'windows-audio-test',
+          selectedInputDeviceId: fixedInput,
+          selectedOutputDeviceId: fixedOutput,
+        ),
+      );
+      final env = await createJoinedController(
+        platform: bridge,
+        profile: profile,
+        beforeJoin: (controller) async {
+          addTearDown(() async {
+            controller.dispose();
+            await bridge.dispose();
+          });
+          expect(controller.settings.microphoneGainPercent, 100);
+          if (gainBeforeJoin != null) {
+            await controller.setMicrophoneGainPercent(gainBeforeJoin);
+          }
+          expect(bridge.enumerations, 0);
+          expect(bridge.inputSelections, isEmpty);
+          expect(bridge.outputSelections, isEmpty);
+          expect(bridge.gains, isEmpty);
+          expect(bridge.watching, isFalse);
+        },
+      );
+      return (
+        controller: env.controller,
+        bridge: bridge,
+        liveKit: env.liveKit,
+        profile: profile,
+      );
+    }
+
+    test('Windows follows changed defaults without reopening other devices', () async {
+      final env = await joinWindows();
+      final bridge = env.bridge;
+      expect(bridge.watching, isTrue);
+      expect(bridge.inputSelections, ['mic-b']);
+      expect(bridge.outputSelections, ['out-b']);
+      expect(env.liveKit.connectedInput, 'mic-b');
+      expect(env.liveKit.connectedOutput, 'out-b');
+      expect(env.controller.settings.selectedInputDeviceId, isNull);
+      expect(env.controller.settings.selectedOutputDeviceId, isNull);
+
+      // 只改系统默认项，不新增、移除任何设备。
+      bridge.defaultOutput = 'out-c';
+      await bridge.notifyDevices();
+      expect(bridge.inputSelections, ['mic-b']);
+      expect(bridge.outputSelections, ['out-b', 'out-c']);
+      await env.controller.setManualMuted(true);
+      env.liveKit.micEnabledHistory.clear();
+      bridge.defaultInput = 'mic-c';
+      await bridge.notifyDevices();
+      await bridge.notifyDevices();
+      expect(bridge.inputSelections, ['mic-b', 'mic-c']);
+      expect(bridge.outputSelections, ['out-b', 'out-c']);
+      expect(env.controller.isManualMuted, isTrue);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await env.controller.leaveRoom();
+      expect(bridge.watching, isFalse);
+    });
+
+    test('Windows restores pinned devices and persists returning to automatic', () async {
+      final env = await joinWindows(fixedInput: 'mic-a', fixedOutput: 'out-a');
+      final bridge = env.bridge;
+      expect(env.liveKit.connectedInput, 'mic-a');
+      expect(env.liveKit.connectedOutput, 'out-a');
+      bridge.defaultInput = 'mic-c';
+      bridge.defaultOutput = 'out-c';
+      await bridge.notifyDevices();
+      expect(bridge.inputSelections, ['mic-a']);
+      expect(bridge.outputSelections, ['out-a']);
+
+      await env.controller.selectInputDevice('');
+      expect(bridge.inputSelections, ['mic-a', 'mic-c']);
+      expect(bridge.outputSelections, ['out-a']);
+      expect((await env.profile.load()).selectedInputDeviceId, isNull);
+      expect((await env.profile.load()).selectedOutputDeviceId, 'out-a');
+      await env.controller.selectOutputDevice('');
+      expect(bridge.outputSelections, ['out-a', 'out-c']);
+      expect((await env.profile.load()).selectedOutputDeviceId, isNull);
+    });
+
+    test('Windows microphone removal stays safely muted across fallback', () async {
+      final env = await joinWindows();
+      expect(env.controller.isMicActivelyPublishing, isTrue);
+      env.liveKit.micEnabledHistory.clear();
+      env.bridge.inputs.remove('mic-b');
+      env.bridge.defaultInput = 'mic-c';
+      await env.bridge.notifyDevices(type: CallLifecycleEventType.audioDeviceLost);
+      await env.bridge.notifyDevices();
+      expect(env.controller.isManualMuted, isTrue);
+      expect(env.controller.isMicActivelyPublishing, isFalse);
+      expect(env.liveKit.micEnabledHistory, contains(false));
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+    });
+
+    test('Windows gain is deferred until joining, clamped and mute-safe', () async {
+      final env = await joinWindows(gainBeforeJoin: 130);
+      final controller = env.controller;
+      expect(env.bridge.gains.last, 130);
+      await controller.setMicrophoneGainPercent(155);
+      expect(env.bridge.gains.last, 155);
+      // Dragging a slider writes only the final value after a short pause.
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      expect((await env.profile.load()).microphoneGainPercent, 155);
+      await controller.setManualMuted(true);
+      env.liveKit.micEnabledHistory.clear();
+      await controller.setMicrophoneGainPercent(250);
+      expect(controller.settings.microphoneGainPercent, 200);
+      expect(env.bridge.gains.last, 200);
+      await controller.setMicrophoneGainPercent(-10);
+      await Future<void>.delayed(const Duration(milliseconds: 220));
+      expect((await env.profile.load()).microphoneGainPercent, 0);
+      expect(env.bridge.gains.last, 0);
+      expect(controller.isManualMuted, isTrue);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+    });
 
     test('audio settings apply now or on next unmute; a failed switch can retry', () async {
       final env = await createJoinedController();

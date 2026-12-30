@@ -21,6 +21,7 @@ class UserProfileSettings {
     this.pttVirtualKeyCode = 0x56,
     this.pttReleaseDelayMs = 180,
     this.audioProcessing = const AudioProcessingSettings(),
+    this.microphoneGainPercent = 100,
     this.selectedInputDeviceId,
     this.selectedOutputDeviceId,
     this.preferredOutputRoute = AudioOutputRoute.unknown,
@@ -38,6 +39,7 @@ class UserProfileSettings {
   final int pttVirtualKeyCode;
   final int pttReleaseDelayMs;
   final AudioProcessingSettings audioProcessing;
+  final int microphoneGainPercent;
   final String? selectedInputDeviceId;
   final String? selectedOutputDeviceId;
   final AudioOutputRoute preferredOutputRoute;
@@ -58,6 +60,7 @@ class UserProfileSettings {
     int? pttVirtualKeyCode,
     int? pttReleaseDelayMs,
     AudioProcessingSettings? audioProcessing,
+    int? microphoneGainPercent,
     String? selectedInputDeviceId,
     bool clearSelectedInputDevice = false,
     String? selectedOutputDeviceId,
@@ -77,6 +80,8 @@ class UserProfileSettings {
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
       pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
       audioProcessing: audioProcessing ?? this.audioProcessing,
+      microphoneGainPercent:
+          (microphoneGainPercent ?? this.microphoneGainPercent).clamp(0, 200),
       selectedInputDeviceId: clearSelectedInputDevice
           ? null
           : (selectedInputDeviceId ?? this.selectedInputDeviceId),
@@ -100,6 +105,7 @@ class UserProfileSettings {
         'pttVirtualKeyCode': pttVirtualKeyCode,
         'pttReleaseDelayMs': pttReleaseDelayMs,
         'audioProcessing': audioProcessing.toJson(),
+        'microphoneGainPercent': microphoneGainPercent,
         'selectedInputDeviceId': selectedInputDeviceId,
         'selectedOutputDeviceId': selectedOutputDeviceId,
         'preferredOutputRoute': preferredOutputRoute.name,
@@ -131,6 +137,9 @@ class UserProfileSettings {
             ? json['audioProcessing'] as Map<String, dynamic>
             : null,
       ),
+      microphoneGainPercent: json['microphoneGainPercent'] is int
+          ? (json['microphoneGainPercent'] as int).clamp(0, 200)
+          : 100,
       selectedInputDeviceId: json['selectedInputDeviceId']?.toString(),
       selectedOutputDeviceId: json['selectedOutputDeviceId']?.toString(),
       preferredOutputRoute: AudioOutputRoute.values.firstWhere(
@@ -224,8 +233,15 @@ class FileBackedProfileStore implements ProfileStore {
     return initial;
   }
 
+  // Device changes and the gain slider may save together. Only one writer
+  // can own profile_settings.json.tmp at a time.
+  Future<void>? _writes;
+
   @override
-  Future<void> save(UserProfileSettings settings) async {
+  Future<void> save(UserProfileSettings settings) =>
+      _writes = (_writes ?? Future<void>.value()).then((_) => _write(settings));
+
+  Future<void> _write(UserProfileSettings settings) async {
     final encoded = jsonEncode(settings.toJson());
     final file = await _resolveProfileFile();
     if (file != null) {

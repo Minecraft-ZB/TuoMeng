@@ -235,13 +235,16 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
-  void _settings() {
-    Navigator.of(context).push(
+  Future<void> _settings() async {
+    final controller = room;
+    controller.showAudioSettings(true);
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) =>
             SettingsPage(controller: room, updateService: widget.updateService),
       ),
     );
+    controller.showAudioSettings(false);
   }
 
   @override

@@ -48,6 +48,7 @@ class SettingsPage extends StatelessWidget {
         final settings = controller.settings;
         final ap = settings.audioProcessing;
         final bridge = controller.bridge;
+        final windows = bridge.platformName == 'windows';
         final updateState = updateService.state;
 
         final busy =
@@ -203,29 +204,40 @@ class SettingsPage extends StatelessWidget {
                           title: '声音处理',
                           child: Column(
                             children: <Widget>[
+                              if (windows) ...[
+                                _MicrophoneGain(controller),
+                                const Divider(height: 24, color: nightLine),
+                              ],
                               if (controller.microphoneError != null)
                                 ListTile(
                                   contentPadding: EdgeInsets.zero,
                                   title: Text(
                                     controller.microphoneError!,
                                     style: TextStyle(
-                                      color: Theme.of(context).colorScheme.error,
+                                      color: Theme.of(
+                                        context,
+                                      ).colorScheme.error,
                                       fontSize: 13,
                                     ),
                                   ),
                                   trailing: controller.isMicActivelyPublishing
                                       ? TextButton(
-                                          onPressed: controller.retryMicrophoneSettings,
+                                          onPressed: controller
+                                              .retryMicrophoneSettings,
                                           child: const Text('重试'),
                                         )
                                       : null,
                                 )
-                              else if (controller.isInRoom && !controller.isMicActivelyPublishing)
+                              else if (controller.isInRoom &&
+                                  !controller.isMicActivelyPublishing)
                                 const ListTile(
                                   contentPadding: EdgeInsets.zero,
                                   title: Text(
                                     '当前没有开麦，改动会在下次开麦时生效。',
-                                    style: TextStyle(color: starlight, fontSize: 13),
+                                    style: TextStyle(
+                                      color: starlight,
+                                      fontSize: 13,
+                                    ),
                                   ),
                                 ),
                               SwitchListTile(
@@ -277,10 +289,8 @@ class SettingsPage extends StatelessWidget {
                       page('devices', [
                         // 3. 麦克风和耳机
                         _SectionCard(
-                          title: '音频设备与输出路由',
-                          trailing:
-                              bridge.platformName == 'windows' &&
-                                  controller.audioDevices.isEmpty
+                          title: windows ? '通话设备' : '音频设备与输出路由',
+                          trailing: windows && controller.audioDevices.isEmpty
                               ? TextButton(
                                   onPressed: controller.refreshAudioDevices,
                                   child: const Text('加载设备'),
@@ -293,7 +303,25 @@ class SettingsPage extends StatelessWidget {
                           child: Column(
                             crossAxisAlignment: CrossAxisAlignment.start,
                             children: <Widget>[
-                              if (bridge.platformName == 'windows') ...[
+                              if (windows) ...[
+                                _WindowsDevicePicker(controller, input: true),
+                                const SizedBox(height: 18),
+                                _WindowsDevicePicker(controller, input: false),
+                                if (controller.audioDeviceWarning
+                                    case final warning?)
+                                  _AudioWarning(warning),
+                                const SizedBox(height: 10),
+                                Text(
+                                  controller.audioDevices.isEmpty
+                                      ? '点「加载设备」查看可用的麦克风、耳机和音箱。'
+                                      : '选「跟随系统」后，托梦会随 Windows 的默认设备一起切换。',
+                                  style: const TextStyle(
+                                    color: starlight,
+                                    fontSize: 13,
+                                    height: 1.5,
+                                  ),
+                                ),
+                                const Divider(height: 28, color: nightLine),
                                 const Text(
                                   '要保留游戏和直播音量，在「通信」中选择「不执行任何操作」。此设置影响所有通话软件。',
                                 ),
@@ -315,8 +343,7 @@ class SettingsPage extends StatelessWidget {
                                   },
                                 ),
                                 const SizedBox(height: 8),
-                              ],
-                              if (bridge
+                              ] else if (bridge
                                   .supportsExplicitAudioDeviceSelection) ...<
                                 Widget
                               >[
@@ -327,9 +354,7 @@ class SettingsPage extends StatelessWidget {
                                 const SizedBox(height: 6),
                                 if (controller.inputDevices.isEmpty)
                                   Text(
-                                    bridge.platformName == 'windows'
-                                        ? '默认使用系统设备。点击“加载设备”或加入语音后可切换。'
-                                        : '加入语音后可以切换麦克风。',
+                                    '加入语音后可以切换麦克风。',
                                     style: const TextStyle(
                                       fontSize: 12,
                                       color: Color(0xFF94A3B8),
@@ -639,6 +664,195 @@ class SettingsPage extends StatelessWidget {
           ),
         );
       },
+    );
+  }
+}
+
+class _MicrophoneGain extends StatelessWidget {
+  const _MicrophoneGain(this.controller);
+  final VoiceRoomController controller;
+
+  @override
+  Widget build(BuildContext context) {
+    final gain = controller.settings.microphoneGainPercent;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Row(
+          children: [
+            const Expanded(
+              child: Text(
+                '麦克风发送音量',
+                style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+              ),
+            ),
+            TextButton(
+              onPressed: gain == 100
+                  ? null
+                  : () => controller.setMicrophoneGainPercent(100),
+              child: const Text('还原 100%'),
+            ),
+          ],
+        ),
+        Row(
+          children: [
+            Icon(
+              gain == 0 ? Icons.volume_off_rounded : Icons.graphic_eq_rounded,
+              color: gain == 0 ? starlight : dreamMint,
+              size: 20,
+            ),
+            Expanded(
+              child: Semantics(
+                label: '麦克风发送音量',
+                child: Slider(
+                  key: const Key('microphone_gain'),
+                  value: gain.toDouble(),
+                  max: 200,
+                  divisions: 200,
+                  activeColor: dreamMint,
+                  inactiveColor: nightLine,
+                  semanticFormatterCallback: (v) => '${v.round()}%',
+                  onChanged: (v) =>
+                      controller.setMicrophoneGainPercent(v.round()),
+                ),
+              ),
+            ),
+            SizedBox(
+              width: 56,
+              child: Text(
+                '$gain%',
+                textAlign: TextAlign.end,
+                style: TextStyle(
+                  color: gain == 0 ? dreamCoral : dreamMint,
+                  fontWeight: FontWeight.w700,
+                ),
+              ),
+            ),
+          ],
+        ),
+        Text(
+          gain == 0
+              ? '当前发送音量为零，队友听不到你的声音。'
+              : '调整队友听到的音量（0–200%）。调得太高可能失真，也会放大环境声。',
+          style: const TextStyle(color: starlight, fontSize: 13, height: 1.5),
+        ),
+        if (controller.microphoneGainError case final error?)
+          _AudioWarning(error),
+      ],
+    );
+  }
+}
+
+class _AudioWarning extends StatelessWidget {
+  const _AudioWarning(this.message);
+  final String message;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(top: 10),
+    child: Semantics(
+      liveRegion: true,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          const Icon(Icons.info_outline_rounded, color: dreamCoral, size: 18),
+          const SizedBox(width: 8),
+          Expanded(
+            child: Text(
+              message,
+              style: const TextStyle(
+                color: dreamCoral,
+                fontSize: 13,
+                height: 1.5,
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+}
+
+class _WindowsDevicePicker extends StatelessWidget {
+  const _WindowsDevicePicker(this.controller, {required this.input});
+
+  final VoiceRoomController controller;
+  final bool input;
+
+  @override
+  Widget build(BuildContext context) {
+    final devices = input ? controller.inputDevices : controller.outputDevices;
+    final saved = input
+        ? controller.settings.selectedInputDeviceId
+        : controller.settings.selectedOutputDeviceId;
+    final id = saved == 'default' ? '' : saved ?? '';
+    final current = devices.where((d) => d.isDefault).firstOrNull?.label.trim();
+    final follow = current == null || current.isEmpty
+        ? '跟随系统'
+        : '跟随系统 · $current';
+    final choices = {
+      for (final device in devices)
+        if (device.id.isNotEmpty && device.id != 'default')
+          device.id: device.label,
+    };
+    final missing = id.isNotEmpty && !choices.containsKey(id);
+    final title = input ? '麦克风' : '输出设备';
+    final select = input
+        ? controller.selectInputDevice
+        : controller.selectOutputDevice;
+
+    // Select against the latest saved ID on every rebuild. A disconnected
+    // fixed device must never silently turn into the first visible device.
+    return InputDecorator(
+      decoration: InputDecoration(
+        labelText: input ? '输入设备（麦克风）' : '输出设备（耳机 / 扬声器）',
+        prefixIcon: Icon(
+          input ? Icons.mic_none_rounded : Icons.headphones_rounded,
+        ),
+        border: const OutlineInputBorder(),
+      ),
+      child: DropdownButtonHideUnderline(
+        child: DropdownButton<String>(
+          key: Key(input ? 'windows_input' : 'windows_output'),
+          value: id,
+          isDense: true,
+          isExpanded: true,
+          menuMaxHeight: 320,
+          borderRadius: BorderRadius.circular(12),
+          items: [
+            DropdownMenuItem(
+              value: '',
+              child: Text(follow, maxLines: 1, overflow: TextOverflow.ellipsis),
+            ),
+            if (missing)
+              DropdownMenuItem(
+                enabled: false,
+                value: id,
+                child: Text(
+                  controller.audioDevices.isEmpty &&
+                          controller.audioDeviceWarning == null
+                      ? '固定设备 · 待加载'
+                      : '固定的$title已离线',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: const TextStyle(color: dreamCoral),
+                ),
+              ),
+            for (final item in choices.entries)
+              DropdownMenuItem(
+                value: item.key,
+                child: Text(
+                  item.value,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                ),
+              ),
+          ],
+          onChanged: (next) {
+            if (next != null && next != id) select(next);
+          },
+        ),
+      ),
     );
   }
 }

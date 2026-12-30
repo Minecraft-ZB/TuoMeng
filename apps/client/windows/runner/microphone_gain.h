@@ -1,0 +1,9 @@
+#ifndef RUNNER_MICROPHONE_GAIN_H_
+#define RUNNER_MICROPHONE_GAIN_H_
+
+// Call on the Flutter platform thread, after WebRTC has started capturing.
+// Changes only this process's outgoing audio, never the Windows input level.
+bool SetMicrophoneGain(int percent);
+void ShutdownMicrophoneGain();
+
+#endif  // RUNNER_MICROPHONE_GAIN_H_

@@ -10,6 +10,7 @@ import 'package:win32/win32.dart' as win32;
 import 'package:window_manager/window_manager.dart';
 
 import 'platform_bridge.dart';
+import 'windows_audio.dart';
 
 /// 抽象的键位状态读取函数类型（默认使用 `win32.GetAsyncKeyState`，测试中可注入模拟函数）。
 typedef AsyncKeyStateReader = int Function(int virtualKeyCode);
@@ -21,7 +22,8 @@ typedef AsyncKeyStateReader = int Function(int virtualKeyCode);
 /// - 支持按 `--profile=<name>` 隔离本地目录；
 /// - 支持验签后启动 Inno Setup 安装器覆盖升级。
 class WindowsPlatformBridge extends PlatformBridge
-    with WindowListener, TrayListener {
+    with WindowListener, TrayListener
+    implements WindowsAudioControls {
   WindowsPlatformBridge({
     String profileId = 'default',
     AsyncKeyStateReader? keyStateReader,
@@ -60,6 +62,27 @@ class WindowsPlatformBridge extends PlatformBridge
   bool _trayReady = false;
   String? _selectedInputDeviceId;
   String? _selectedOutputDeviceId;
+  late final _monitor = WindowsAudioMonitor(_notifyAudioRoute);
+
+  @override
+  void watchDefaultDevices(bool enabled) {
+    if (Platform.isWindows) _monitor.watch(enabled);
+  }
+
+  @override
+  Future<bool> setMicrophoneGain(int percent) => _monitor.setGain(percent);
+
+  void _notifyAudioRoute() {
+    if (_lifecycleController.isClosed) return;
+    _lifecycleController.add(
+      CallLifecycleEvent(
+        type: CallLifecycleEventType.audioRouteChanged,
+        timestamp: DateTime.now(),
+        reason: '检测到 Windows 音频设备变化',
+        activeRoute: AudioOutputRoute.desktopDefault,
+      ),
+    );
+  }
 
   @override
   String get platformName => 'windows';
@@ -120,16 +143,7 @@ class WindowsPlatformBridge extends PlatformBridge
           );
           return;
         }
-        if (!_lifecycleController.isClosed) {
-          _lifecycleController.add(
-            CallLifecycleEvent(
-              type: CallLifecycleEventType.audioRouteChanged,
-              timestamp: DateTime.now(),
-              reason: '检测到 Windows 音频设备变化',
-              activeRoute: AudioOutputRoute.desktopDefault,
-            ),
-          );
-        }
+        _notifyAudioRoute();
       },
       onError: (_) {},
     );
@@ -459,12 +473,14 @@ class WindowsPlatformBridge extends PlatformBridge
     try {
       _listenForAudioDeviceChanges();
       final devices = await lk.Hardware.instance.enumerateDevices();
+      final defaults = await _monitor.refresh();
       final result = <PlatformAudioDevice>[];
       for (final d in devices) {
         if (d.kind != 'audioinput' && d.kind != 'audiooutput') {
           continue;
         }
         final isInput = d.kind == 'audioinput';
+        final systemId = isInput ? defaults?.input : defaults?.output;
         final activeId =
             isInput ? _selectedInputDeviceId : _selectedOutputDeviceId;
         result.add(
@@ -475,7 +491,8 @@ class WindowsPlatformBridge extends PlatformBridge
                 : (isInput ? '默认麦克风' : '默认扬声器/耳机'),
             kind: isInput ? AudioDeviceKind.input : AudioDeviceKind.output,
             route: AudioOutputRoute.desktopDefault,
-            isDefault: d.deviceId == 'default' || d.deviceId.isEmpty,
+            isDefault: d.deviceId.isNotEmpty &&
+                d.deviceId.toLowerCase() == systemId?.toLowerCase(),
             isActive: activeId != null && activeId == d.deviceId,
           ),
         );
@@ -628,6 +645,7 @@ class WindowsPlatformBridge extends PlatformBridge
 
   @override
   Future<void> dispose() async {
+    watchDefaultDevices(false);
     _pttPollTimer?.cancel();
     _pttPollTimer = null;
     await _deviceChangeSub?.cancel();

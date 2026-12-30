@@ -65,6 +65,11 @@ jobs:
       - name: Check startup placement on mixed-DPI displays
         run: c++ -std=c++17 -Wall -Wextra -Werror -fsyntax-only packaging/windows/test-startup-bounds.cpp
 
+      - name: Test microphone gain and peak limiting
+        run: |
+          c++ -std=c++17 -Wall -Wextra -Werror packaging/windows/test-microphone-gain.cpp -o "$RUNNER_TEMP/test-mic"
+          "$RUNNER_TEMP/test-mic"
+
       - name: Run local release drill (isolated staging)
         run: node scripts/release-local-drill.mjs
 

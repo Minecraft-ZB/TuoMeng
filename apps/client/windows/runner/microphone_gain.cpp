@@ -1,0 +1,55 @@
+#include "microphone_gain.h"
+
+#include "microphone_gain_filter.h"
+
+// Use the same WebRTC instance as LiveKit. Keep third-party header warnings
+// local to those headers; runner code still builds with /W4 /WX.
+#ifdef _MSC_VER
+#pragma warning(push, 0)
+#endif
+#include <flutter_common.h>
+#include <flutter_webrtc.h>
+#include <flutter_webrtc/flutter_web_r_t_c_plugin.h>
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+namespace {
+
+class CaptureGain final : public libwebrtc::RTCAudioProcessing::CustomProcessing {
+ public:
+  void Initialize(int, int channels) override { filter.Initialize(channels); }
+  void Process(int, int frames, int capacity, float* buffer) override {
+    filter.Process(frames, capacity, buffer);
+  }
+  void Reset(int) override { filter.Reset(); }
+  void Release() override { filter.Initialize(0); }
+
+  tuomeng::MicrophoneGainFilter filter;
+};
+
+// m150 stores a non-owning callback pointer and can dereference a null
+// replacement during registration. Outlive the plugin and bypass on shutdown.
+CaptureGain capture;
+bool attached = false;  // Flutter platform thread only.
+
+}  // namespace
+
+bool SetMicrophoneGain(int percent) {
+  if (!tuomeng::MicrophoneGainFilter::Valid(percent)) return false;
+  if (!attached) {
+    if (percent == 100) return true;
+    auto* plugin = FlutterWebRTCPluginSharedInstance();
+    if (!plugin) return false;
+    auto audio = plugin->audio_processing();
+    if (!audio.get()) return false;
+    audio->SetCapturePostProcessing(&capture);
+    attached = true;
+  }
+  return capture.filter.Set(percent);
+}
+
+void ShutdownMicrophoneGain() {
+  capture.filter.Set(100);
+  attached = false;
+}

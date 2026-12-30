@@ -83,8 +83,10 @@ class _RoomPageState extends State<RoomPage> {
     };
   }
 
-  void _openSettings() {
-    Navigator.of(context).push(
+  Future<void> _openSettings() async {
+    final controller = widget.controller;
+    controller.showAudioSettings(true);
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => SettingsPage(
           controller: widget.controller,
@@ -92,6 +94,7 @@ class _RoomPageState extends State<RoomPage> {
         ),
       ),
     );
+    controller.showAudioSettings(false);
   }
 
   Widget _header(VoiceRoomController ctrl, double width, bool short) {
