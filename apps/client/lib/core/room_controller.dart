@@ -60,6 +60,8 @@ class VoiceRoomController extends ChangeNotifier {
   ValueListenable<PlaybackReport> get playbackReport => _playback;
 
   bool _background = false;
+  bool _androidMediaInterrupted = false;
+  bool _playingOtherMedia = false;
   late final _activity = LocalVoiceActivity(
     windows: _bridge.platformName == 'windows',
     readSender: () => _liveKit is RealLiveKitAdapter
@@ -185,6 +187,10 @@ class VoiceRoomController extends ChangeNotifier {
 
   Timer? _pttReleaseTimer;
   Timer? _sessionRenewTimer;
+  int? _renewingCall;
+  Timer? _voiceRecheck;
+  int _resumeChecks = 0;
+  bool _missingVoice = false;
   Timer? _statePollTimer;
   bool _reconnectingSession = false;
   Future<void>? _leaving;
@@ -262,6 +268,17 @@ class VoiceRoomController extends ChangeNotifier {
       !_disposed && channelSoundsEnabled && !_policy.shouldSilenceRemoteAudio;
   bool get isHostMuted => _policy.hostMuted;
   bool get isInterruptedBySystem => _policy.interruptedBySystem;
+  bool get canResumeCallAudio => _androidMediaInterrupted &&
+      _policy.interruptedBySystem && _readyForAudioFeedback;
+
+  Future<bool> resumeCallAudio() async {
+    if (!canResumeCallAudio || _background) return false;
+    final call = _audioSession;
+    final accepted = await _bridge.resumeCallAudio();
+    // An acknowledgement is not permission to re-open the microphone.
+    // The normal focus-gained event reapplies mute, deafen and host policy.
+    return accepted && _currentCall(call);
+  }
   bool get supportsPushToTalk =>
       _bridge.platformName != 'android' && _bridge.platformName != 'ios';
   bool get _needsMobileUnmute =>
@@ -473,7 +490,10 @@ class VoiceRoomController extends ChangeNotifier {
         );
         if (!_reconnectingSession &&
             _connectionPhase == RoomConnectionPhase.connected) {
-          if (joined) unawaited(refreshRoomState());
+          if (joined) {
+            unawaited(refreshRoomState());
+            if (_playingOtherMedia) unawaited(_applyRemoteVolumesToLiveKit());
+          }
           _channelSounds.roster(_liveKitRemotes.keys,
               audible: _canPlayChannelSounds);
         }
@@ -985,6 +1005,11 @@ class VoiceRoomController extends ChangeNotifier {
     );
     if (_needsMobileUnmute) _statusMessage = _mobileMuteNotice;
     _policy.setInputMode(_settings.inputMode);
+    if (_bridge.platformName == 'android') {
+      // Start while the activity is visible, before the media handshake.
+      await _bridge.startCallBackgroundSession(_buildNotificationConfig());
+      if (!_currentCall(audioSession)) return;
+    }
     await _prepareVoiceQuality();
     if (!_currentCall(audioSession)) return;
     await _prepareWindowsCall();
@@ -1014,7 +1039,11 @@ class VoiceRoomController extends ChangeNotifier {
     if (!_currentCall(audioSession)) return;
 
     // 启用后台通话保活、Windows 全局 PTT（如处于 PTT 模式）与托盘状态同步。
-    await _bridge.startCallBackgroundSession(_buildNotificationConfig());
+    if (_bridge.platformName == 'android') {
+      await _bridge.updateCallBackgroundSession(_buildNotificationConfig());
+    } else {
+      await _bridge.startCallBackgroundSession(_buildNotificationConfig());
+    }
     if (!_currentCall(audioSession)) return;
     await _configureGlobalPttIfSupported();
     if (!_currentCall(audioSession)) return;
@@ -1046,6 +1075,8 @@ class VoiceRoomController extends ChangeNotifier {
     _cancelTimers();
     _session = null;
     ++_audioSession;
+    _androidMediaInterrupted = false;
+    _playingOtherMedia = false;
     _openingMedia = false;
     _reconnectingSession = false;
     _recoveringMic = null;
@@ -1553,6 +1584,9 @@ class VoiceRoomController extends ChangeNotifier {
     }
     final generation = _audioSession;
     final request = ++_snapshotRequest;
+    final checkVoice = _bridge.platformName == 'android' &&
+        (_background || _resumeChecks > 0 || _missingVoice) &&
+        _readyForAudioFeedback && !_openingMedia;
     bool stale() => !_currentCall(generation) || request != _snapshotRequest ||
         _session?.sessionToken != current.sessionToken;
     try {
@@ -1560,12 +1594,35 @@ class VoiceRoomController extends ChangeNotifier {
         serverUrl: _settings.serverUrl,
         roomId: current.roomId,
         sessionToken: current.sessionToken,
+        checkVoice: checkVoice,
       );
       if (stale() || _session?.participantId != current.participantId ||
           _session?.roomId != current.roomId) {
         return;
       }
       _serverSnapshot = snapshot;
+      if (checkVoice && _readyForAudioFeedback && !_openingMedia) {
+        if (_resumeChecks > 0) _resumeChecks--;
+        final confirmedMissing = _missingVoice && snapshot.voiceConnected == false;
+        _missingVoice = snapshot.voiceConnected == false;
+        _voiceRecheck?.cancel();
+        if (confirmedMissing) {
+          // A control session can outlive its media connection. Renew this
+          // exact seat only. A new admission could steal a call from the PC.
+          _missingVoice = false;
+          await _handleUnexpectedLiveKitDisconnect(
+            const LiveKitDisconnectInfo(reasonName: 'mediaAbsent'),
+          );
+          return;
+        }
+        if (_missingVoice) {
+          _voiceRecheck = Timer(const Duration(seconds: 1), () {
+            if (_currentCall(generation) && _missingVoice) {
+              unawaited(refreshRoomState());
+            }
+          });
+        }
+      }
       final selfInServer = snapshot.members
           .where((m) => m.participantId == current.participantId)
           .firstOrNull;
@@ -1597,6 +1654,13 @@ class VoiceRoomController extends ChangeNotifier {
     } on ApiException catch (e) {
       if (stale() || _session?.participantId != current.participantId ||
           _session?.roomId != current.roomId) {
+        return;
+      }
+      // Android can defer timers while another app is playing. The state
+      // endpoint has no grace period; renewal can still validate this seat.
+      if (e.code == ApiErrorCode.unauthorized && !_openingMedia &&
+          !_reconnectingSession) {
+        await _performBackgroundSessionRenew();
         return;
       }
       if (e.code == ApiErrorCode.voiceReplaced ||
@@ -1663,8 +1727,21 @@ class VoiceRoomController extends ChangeNotifier {
 
   Future<void> _handlePlatformLifecycleEvent(CallLifecycleEvent event) async {
     switch (event.type) {
+      case CallLifecycleEventType.mediaPlaybackBegan:
+      case CallLifecycleEventType.mediaPlaybackEnded:
+        if (!isInRoom || _bridge.platformName != 'android') return;
+        final playing = event.type == CallLifecycleEventType.mediaPlaybackBegan;
+        if (_playingOtherMedia == playing) return;
+        // Media playback alone never changes capture, membership, or a
+        // user's volume settings. Hard interruptions still silence both ways.
+        _playingOtherMedia = playing;
+        await _applyRemoteVolumesToLiveKit();
       case CallLifecycleEventType.audioInterruptionBegan:
       case CallLifecycleEventType.phoneCallStarted:
+        _androidMediaInterrupted = isInRoom && _bridge.platformName == 'android' &&
+            event.type == CallLifecycleEventType.audioInterruptionBegan &&
+            const {'audio_focus_loss', 'audio_focus_loss_transient',
+              'audio_focus_denied', 'audio_focus_delayed'}.contains(event.reason);
         _pttReleaseTimer?.cancel();
         _policy.onSystemInterruptionBegan();
         _channelSounds.silence();
@@ -1677,6 +1754,7 @@ class VoiceRoomController extends ChangeNotifier {
 
       case CallLifecycleEventType.audioInterruptionEnded:
       case CallLifecycleEventType.phoneCallEnded:
+        _androidMediaInterrupted = false;
         // 关键铁律：中断结束绝不清除 manualMuted！
         _policy.onSystemInterruptionEnded();
         if (isInRoom && event.shouldResumeAudio) {
@@ -1737,6 +1815,19 @@ class VoiceRoomController extends ChangeNotifier {
         _background = event.type == CallLifecycleEventType.appEnteredBackground;
         _syncMicFeedback();
         if (isInRoom) {
+          if (!_background && _bridge.platformName == 'android') {
+            final generation = _audioSession;
+            final active = await _bridge.isBackgroundCallActive();
+            if (!_currentCall(generation) || _background) return;
+            if (active == false && !_policy.interruptedBySystem) {
+              await _bridge.startCallBackgroundSession(_buildNotificationConfig());
+              if (!_currentCall(generation) || _background) return;
+            }
+            _resumeChecks = 2;
+            if (_readyForAudioFeedback && !_openingMedia) {
+              unawaited(refreshRoomState());
+            }
+          }
           await _syncBackgroundAndTray();
         }
     }
@@ -1812,6 +1903,8 @@ class VoiceRoomController extends ChangeNotifier {
 
     if (_reconnectingSession) return;
     _reconnectingSession = true;
+    _missingVoice = false;
+    _voiceRecheck?.cancel();
     _sessionRenewTimer?.cancel();
     _openingMedia = true;
     _channelSounds.suspend();
@@ -2044,7 +2137,10 @@ class VoiceRoomController extends ChangeNotifier {
       return;
     }
     await _liveKit.applyRemoteVolumes(
-      participantVolumes: _memberVolumes,
+      participantVolumes: _playingOtherMedia ? {
+        for (final id in {..._memberVolumes.keys, ..._liveKitRemotes.keys})
+          id: (_memberVolumes[id] ?? 1.0) * .8,
+      } : _memberVolumes,
       deafened: _policy.shouldSilenceRemoteAudio,
     );
   }
@@ -2083,6 +2179,9 @@ class VoiceRoomController extends ChangeNotifier {
   CallSessionNotificationConfig _buildNotificationConfig() {
     final current = _session;
     final statusText = switch (_connectionPhase) {
+      _ when _openingMedia && !_reconnectingSession => '正在连接...',
+      RoomConnectionPhase.connected when _policy.interruptedBySystem =>
+          '通话声音已暂停，仍在频道',
       RoomConnectionPhase.connected => _policy.deafened
           ? '已闭耳'
           : (_policy.manualMuted || _policy.hostMuted ? '已静音' : '语音通话中'),
@@ -2132,9 +2231,12 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> _performBackgroundSessionRenew() async {
     final current = _session;
     final generation = _audioSession;
-    if (current == null || _disposed || _reconnectingSession || _settings.serverUrl.isEmpty) {
+    if (current == null || _disposed || _reconnectingSession ||
+        _renewingCall == generation || _settings.serverUrl.isEmpty) {
       return;
     }
+    _renewingCall = generation;
+    _sessionRenewTimer?.cancel();
     bool stale() => !_currentCall(generation) || _reconnectingSession ||
         _session?.sessionToken != current.sessionToken;
     try {
@@ -2155,6 +2257,7 @@ class VoiceRoomController extends ChangeNotifier {
         livekitToken: renewed.livekitToken,
       );
       _scheduleSessionRenewal(_session!);
+      return;
     } on ApiException catch (e) {
       if (stale()) return;
       if (e.code == ApiErrorCode.voiceReplaced ||
@@ -2163,10 +2266,17 @@ class VoiceRoomController extends ChangeNotifier {
           e.code == ApiErrorCode.unauthorized) {
         if (e.code == ApiErrorCode.voiceReplaced) _voiceReplaced = true;
         await leaveRoom(notice: e.displayMessage);
+        return;
       }
     } catch (_) {
-      // 下次重连或定时重试。
+      // A one-shot timer must be rearmed even after a transient failure.
+    } finally {
+      if (_renewingCall == generation) _renewingCall = null;
     }
+    if (stale()) return;
+    _sessionRenewTimer = Timer(const Duration(seconds: 10), () {
+      if (!stale()) unawaited(_performBackgroundSessionRenew());
+    });
   }
 
   void _startRoomStatePolling() {
@@ -2179,6 +2289,10 @@ class VoiceRoomController extends ChangeNotifier {
   }
 
   void _cancelTimers() {
+    _voiceRecheck?.cancel();
+    _voiceRecheck = null;
+    _resumeChecks = 0;
+    _missingVoice = false;
     _pttReleaseTimer?.cancel();
     _pttReleaseTimer = null;
     _sessionRenewTimer?.cancel();

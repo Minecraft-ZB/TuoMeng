@@ -288,11 +288,13 @@ class TuoMengApiClient {
     required String serverUrl,
     required String roomId,
     required String sessionToken,
+    bool checkVoice = false,
   }) async {
     final encodedRoom = Uri.encodeComponent(roomId);
+    final state = _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/state');
     final data = await _requestJson(
       'GET',
-      _buildUri(serverUrl, '/api/v1/rooms/$encodedRoom/state'),
+      checkVoice ? state.replace(queryParameters: {'checkVoice': '1'}) : state,
       headers: <String, String>{
         'Authorization': 'Bearer $sessionToken',
       },

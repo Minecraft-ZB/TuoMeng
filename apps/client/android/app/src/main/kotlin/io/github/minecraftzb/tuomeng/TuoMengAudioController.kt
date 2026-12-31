@@ -18,6 +18,9 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import androidx.core.content.ContextCompat
+import io.github.minecraftzb.tuomeng.CallAudioFocus.Change
+import io.github.minecraftzb.tuomeng.CallAudioFocus.Event
+import io.github.minecraftzb.tuomeng.CallAudioFocus.MediaDecision
 
 /**
  * Android 原生通信音频会话、音频焦点（来电打断/恢复）与音频输出路由控制器。
@@ -34,11 +37,17 @@ class TuoMengAudioController(private val appContext: Context) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
     @Volatile
-    private var isCallSessionActive: Boolean = false
-    private var previousAudioMode: Int? = null
+    var isCallSessionActive: Boolean = false
+        private set
+    private var ownsMode = false
     private var audioFocusRequest: AudioFocusRequest? = null
-    private var interruptedByPhoneCall: Boolean = false
-    private var interruptedByFocusLoss: Boolean = false
+    private var focus = CallAudioFocus()
+    private var audioFocusListener: AudioManager.OnAudioFocusChangeListener? = null
+    private val media = CallMediaMonitor(audioManager, mainHandler) { checkPlayback() }
+    private var mediaLoss: Change? = null
+    private var awaitingPlayback = false
+    private var mediaPlaying = false
+    private val playbackDeadline = Runnable { checkPlayback(deadline = true) }
     private var preferredRoute: String? = null
     private var scoStartedByUs: Boolean = false
     private var lastReportedRoute: String? = null
@@ -46,10 +55,6 @@ class TuoMengAudioController(private val appContext: Context) {
 
     private var commDeviceListenerApi31: AudioManager.OnCommunicationDeviceChangedListener? = null
     private var modeChangedListenerApi31: AudioManager.OnModeChangedListener? = null
-
-    private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        handleAudioFocusChange(focusChange)
-    }
 
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>) {
@@ -233,33 +238,60 @@ class TuoMengAudioController(private val appContext: Context) {
         }
     }
 
-    fun startCallSession() {
+    fun startCallSession(allowFocus: Boolean) {
+        // Retrying a missing foreground service is not a request to take audio
+        // focus back from a video or phone call.
+        if (isCallSessionActive) return
         activeSharedInstance = this
         startMonitoring()
-
-        if (!isCallSessionActive) {
-            previousAudioMode = audioManager.mode
-            isCallSessionActive = true
+        focus = CallAudioFocus()
+        isCallSessionActive = true
+        if (systemBusy()) {
+            observeFocus(Change.LOSS, "system_phone_call", true)
+        } else if (!allowFocus) {
+            observeFocus(Change.LOSS, "audio_focus_denied", false)
+        } else {
+            when (requestVoiceAudioFocus(acceptDelayed = true)) {
+                AudioManager.AUDIOFOCUS_REQUEST_GRANTED -> {
+                    if (systemBusy()) observeFocus(Change.MODE, "system_phone_call", true)
+                    else enterCommunicationMode()
+                }
+                AudioManager.AUDIOFOCUS_REQUEST_DELAYED ->
+                    observeFocus(Change.TRANSIENT_LOSS, "audio_focus_delayed")
+                else -> observeFocus(Change.LOSS, "audio_focus_denied")
+            }
         }
-        interruptedByPhoneCall = false
-        interruptedByFocusLoss = false
-
-        requestVoiceAudioFocus()
-
-        try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        } catch (e: RuntimeException) {
-            Log.w(TAG, "Failed to enter MODE_IN_COMMUNICATION", e)
-        }
-
         notifyRouteChanged("call_session_started", force = true)
+    }
+
+    fun recheckCallMode() {
+        // Android 11 and earlier lack a mode listener. After a permanent
+        // loss there may be no further focus callbacks either. Recheck the
+        // mode on return, but never request focus simply for opening the app.
+        if (isCallSessionActive && focus.paused) handleAudioModeChanged(currentMode())
+        if (isCallSessionActive && mediaLoss != null) checkPlayback()
+    }
+
+    fun resumeCallAudio(): Boolean {
+        if (!isCallSessionActive || !focus.paused || systemBusy() || media.signal().blocked) return false
+        abandonVoiceAudioFocus()
+        if (requestVoiceAudioFocus(acceptDelayed = false) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
+            observeFocus(Change.LOSS, "audio_focus_denied")
+            return false
+        }
+        if (systemBusy()) {
+            abandonVoiceAudioFocus()
+            observeFocus(Change.LOSS, "system_phone_call", true)
+            return false
+        }
+        observeFocus(Change.RETRY_GRANTED, "audio_focus_regained", false)
+        return !focus.paused
     }
 
     fun stopCallSession() {
         if (!isCallSessionActive) return
         isCallSessionActive = false
-        interruptedByPhoneCall = false
-        interruptedByFocusLoss = false
+        stopPlaybackChecks()
         preferredRoute = null
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -281,16 +313,13 @@ class TuoMengAudioController(private val appContext: Context) {
         abandonVoiceAudioFocus()
 
         try {
-            val restoreMode = previousAudioMode ?: AudioManager.MODE_NORMAL
-            audioManager.mode = if (restoreMode == AudioManager.MODE_IN_COMMUNICATION) {
-                AudioManager.MODE_NORMAL
-            } else {
-                restoreMode
-            }
+            // Release our own communication-mode request, never request a
+            // system-owned mode saved during an incoming call.
+            if (ownsMode) audioManager.mode = AudioManager.MODE_NORMAL
         } catch (e: RuntimeException) {
             Log.w(TAG, "Failed to restore audio mode", e)
         } finally {
-            previousAudioMode = null
+            ownsMode = false
         }
 
         if (activeSharedInstance === this) {
@@ -409,14 +438,11 @@ class TuoMengAudioController(private val appContext: Context) {
 
     fun setAudioOutputRoute(route: String): Boolean {
         if (!isCallSessionActive || route !in VALID_OUTPUT_ROUTES ||
-            audioManager.mode == AudioManager.MODE_IN_CALL || audioManager.mode == AudioManager.MODE_RINGTONE) {
+            focus.paused || systemBusy()) {
             return false
         }
 
-        try {
-            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-        } catch (_: RuntimeException) {
-        }
+        enterCommunicationMode()
 
         val switched = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             setRouteApi31(route)
@@ -432,6 +458,7 @@ class TuoMengAudioController(private val appContext: Context) {
     }
 
     fun selectAudioOutputDevice(deviceId: String): Boolean {
+        if (!isCallSessionActive || focus.paused || systemBusy()) return false
         if (!deviceId.startsWith("android_out_")) return false
         val numericId = deviceId.removePrefix("android_out_").toIntOrNull() ?: return false
 
@@ -560,146 +587,194 @@ class TuoMengAudioController(private val appContext: Context) {
         }
     }
 
-    private fun requestVoiceAudioFocus() {
-        try {
+    private fun requestVoiceAudioFocus(acceptDelayed: Boolean): Int {
+        // Each request has its own listener. Ignore queued callbacks from a
+        // previous channel or from before an explicit resume.
+        val listener = object : AudioManager.OnAudioFocusChangeListener {
+            override fun onAudioFocusChange(focusChange: Int) {
+                if (audioFocusListener === this && isCallSessionActive) {
+                    handleAudioFocusChange(focusChange)
+                }
+            }
+        }
+        audioFocusListener = listener
+        return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 val attrs = AudioAttributes.Builder()
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
-                // 使用 AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK 以便边打手游边语音，同时可被系统电话中断。
                 val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
                     .setAudioAttributes(attrs)
-                    .setAcceptsDelayedFocusGain(true)
+                    .setAcceptsDelayedFocusGain(acceptDelayed)
                     .setWillPauseWhenDucked(false)
-                    .setOnAudioFocusChangeListener(audioFocusListener, mainHandler)
+                    .setOnAudioFocusChangeListener(listener, mainHandler)
                     .build()
                 audioFocusRequest = req
                 audioManager.requestAudioFocus(req)
             } else {
                 @Suppress("DEPRECATION")
                 audioManager.requestAudioFocus(
-                    audioFocusListener,
+                    listener,
                     AudioManager.STREAM_VOICE_CALL,
                     AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
                 )
             }
         } catch (e: RuntimeException) {
             Log.w(TAG, "requestAudioFocus failed", e)
+            AudioManager.AUDIOFOCUS_REQUEST_FAILED
         }
     }
 
     private fun abandonVoiceAudioFocus() {
+        val listener = audioFocusListener ?: return
+        audioFocusListener = null
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-                audioFocusRequest = null
             } else {
                 @Suppress("DEPRECATION")
-                audioManager.abandonAudioFocus(audioFocusListener)
+                audioManager.abandonAudioFocus(listener)
             }
         } catch (e: RuntimeException) {
             Log.w(TAG, "abandonAudioFocus failed", e)
+        } finally {
+            audioFocusRequest = null
         }
     }
 
-    private fun handleAudioFocusChange(focusChange: Int) {
-        if (!isCallSessionActive) return
+    private fun currentMode(): Int = try {
+        audioManager.mode
+    } catch (_: RuntimeException) {
+        AudioManager.MODE_INVALID
+    }
 
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-            AudioManager.AUDIOFOCUS_LOSS,
-            -> {
-                val mode = audioManager.mode
-                val isPhoneCall =
-                    mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_RINGTONE
-                if (isPhoneCall) {
-                    if (!interruptedByPhoneCall) {
-                        interruptedByPhoneCall = true
-                        interruptedByFocusLoss = false
-                        TuoMengEventBridge.emitLifecycleEvent(
-                            type = "phoneCallStarted",
-                            reason = if (mode == AudioManager.MODE_RINGTONE) {
-                                "incoming_ringtone"
-                            } else {
-                                "system_phone_call"
-                            },
-                            shouldResumeAudio = false,
-                        )
-                    }
-                } else if (!interruptedByFocusLoss && !interruptedByPhoneCall) {
-                    interruptedByFocusLoss = true
-                    TuoMengEventBridge.emitLifecycleEvent(
-                        type = "audioInterruptionBegan",
-                        reason = if (focusChange == AudioManager.AUDIOFOCUS_LOSS) {
-                            "audio_focus_loss"
-                        } else {
-                            "audio_focus_loss_transient"
-                        },
-                        shouldResumeAudio = false,
-                    )
-                }
-            }
+    // Include call screening, call redirection, and unknown modes. A normal
+    // focus loss alone does not identify the other app as a media player.
+    private fun systemBusy(mode: Int = currentMode()) =
+        mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_IN_COMMUNICATION
 
+    private fun enterCommunicationMode() {
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+            ownsMode = true
+        } catch (e: RuntimeException) {
+            Log.w(TAG, "Failed to enter MODE_IN_COMMUNICATION", e)
+        }
+    }
+
+    private fun handleAudioFocusChange(change: Int) {
+        when (change) {
+            AudioManager.AUDIOFOCUS_LOSS -> beginPlaybackCheck(Change.LOSS)
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> beginPlaybackCheck(Change.TRANSIENT_LOSS)
             AudioManager.AUDIOFOCUS_GAIN -> {
-                try {
-                    audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-                } catch (_: RuntimeException) {
+                if (focus.paused && !systemBusy() && media.signal().blocked) {
+                    observeFocus(Change.LOSS, "audio_focus_loss")
+                } else {
+                    observeFocus(Change.GAIN, "audio_focus_regained")
                 }
-                restoreRouteAfterInterruption()
-                val activeRoute = getCurrentAudioOutputRoute()
-                if (interruptedByPhoneCall) {
-                    interruptedByPhoneCall = false
-                    TuoMengEventBridge.emitLifecycleEvent(
-                        type = "phoneCallEnded",
-                        reason = "audio_focus_regained",
-                        shouldResumeAudio = true,
-                        activeRoute = activeRoute,
-                    )
-                } else if (interruptedByFocusLoss) {
-                    interruptedByFocusLoss = false
-                    TuoMengEventBridge.emitLifecycleEvent(
-                        type = "audioInterruptionEnded",
-                        reason = "audio_focus_regained",
-                        shouldResumeAudio = true,
-                        activeRoute = activeRoute,
-                    )
-                }
+                stopPlaybackChecks()
+            }
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK ->
+                if (systemBusy()) observeFocus(Change.MODE, "system_phone_call", true)
+        }
+    }
+
+    private fun beginPlaybackCheck(change: Change) {
+        if (mediaLoss != Change.LOSS) mediaLoss = change
+        if (!awaitingPlayback) {
+            awaitingPlayback = true
+            // A player commonly requests focus before the first output frame.
+            // Repeated requests must not keep extending the decision window.
+            mainHandler.postDelayed(playbackDeadline, 400)
+        }
+        media.start()
+        checkPlayback()
+    }
+
+    private fun checkPlayback(deadline: Boolean = false) {
+        val loss = mediaLoss ?: return
+        val phone = systemBusy()
+        val signal = media.signal()
+        val blocked = phone || signal.blocked
+        if (!awaitingPlayback && !blocked && !focus.paused) {
+            // Permanent losses don't receive GAIN. Observe subsequent video
+            // starts/stops without requesting focus or resuming a paused mic.
+            notifyMediaPlayback(signal.playing)
+            return
+        }
+        when (focus.mediaDecision(signal.playing, blocked, deadline)) {
+            MediaDecision.WAIT -> Unit
+            MediaDecision.MIX -> {
+                awaitingPlayback = false
+                mainHandler.removeCallbacks(playbackDeadline)
+                notifyMediaPlayback(true)
+            }
+            MediaDecision.PAUSE -> {
+                val reason = if (loss == Change.LOSS) "audio_focus_loss" else "audio_focus_loss_transient"
+                observeFocus(loss, reason, phone)
+                stopPlaybackChecks()
             }
         }
+    }
+
+    private fun notifyMediaPlayback(playing: Boolean) {
+        if (mediaPlaying == playing) return
+        mediaPlaying = playing
+        if (!isCallSessionActive) return
+        TuoMengEventBridge.emitLifecycleEvent(
+            type = if (playing) "mediaPlaybackBegan" else "mediaPlaybackEnded",
+            reason = if (playing) "media_playback_active" else "media_playback_inactive",
+            shouldResumeAudio = false,
+        )
+    }
+
+    private fun stopPlaybackChecks() {
+        mediaLoss = null
+        awaitingPlayback = false
+        mainHandler.removeCallbacks(playbackDeadline)
+        media.stop()
+        notifyMediaPlayback(false)
     }
 
     private fun handleAudioModeChanged(newMode: Int) {
         if (!isCallSessionActive) return
-        val inPhoneCall =
-            newMode == AudioManager.MODE_IN_CALL || newMode == AudioManager.MODE_RINGTONE
-
-        if (inPhoneCall && !interruptedByPhoneCall) {
-            interruptedByPhoneCall = true
-            interruptedByFocusLoss = false
-            TuoMengEventBridge.emitLifecycleEvent(
-                type = "phoneCallStarted",
-                reason = if (newMode == AudioManager.MODE_RINGTONE) {
-                    "audio_mode_ringtone"
-                } else {
-                    "audio_mode_in_call"
-                },
-                shouldResumeAudio = false,
-            )
-        } else if (!inPhoneCall && interruptedByPhoneCall) {
-            interruptedByPhoneCall = false
-            try {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            } catch (_: RuntimeException) {
-            }
-            restoreRouteAfterInterruption()
-            TuoMengEventBridge.emitLifecycleEvent(
-                type = "phoneCallEnded",
-                reason = "audio_mode_restored",
-                shouldResumeAudio = true,
-                activeRoute = getCurrentAudioOutputRoute(),
-            )
+        val reason = when (newMode) {
+            AudioManager.MODE_RINGTONE -> "audio_mode_ringtone"
+            AudioManager.MODE_IN_CALL -> "audio_mode_in_call"
+            else -> "audio_mode_restored"
         }
+        // The callback may already be stale by the time it runs.
+        val phone = systemBusy(newMode) || systemBusy()
+        if (phone) {
+            observeFocus(mediaLoss ?: Change.MODE, reason, true)
+            stopPlaybackChecks()
+        } else if (focus.paused && media.signal().blocked) {
+            observeFocus(Change.LOSS, "audio_focus_loss", false)
+        } else {
+            observeFocus(Change.MODE, reason, false)
+        }
+    }
+
+    private fun observeFocus(change: Change, reason: String, phone: Boolean = systemBusy()) {
+        val event = focus.observe(change, phone) ?: return
+        if (event.resume) {
+            enterCommunicationMode()
+            restoreRouteAfterInterruption()
+        }
+        val eventReason = when {
+            event == Event.PHONE_START && reason != "audio_mode_in_call" &&
+                reason != "audio_mode_ringtone" -> "system_phone_call"
+            event == Event.PAUSE && change == Change.MODE ->
+                if (focus.needsUserResume) "audio_focus_loss" else "audio_focus_loss_transient"
+            else -> reason
+        }
+        TuoMengEventBridge.emitLifecycleEvent(
+            type = event.type,
+            reason = eventReason,
+            shouldResumeAudio = event.resume,
+            activeRoute = if (event.resume) getCurrentAudioOutputRoute() else null,
+        )
     }
 
     private fun restoreRouteAfterInterruption() {

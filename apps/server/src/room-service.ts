@@ -132,6 +132,7 @@ export interface RoomStateResult {
   inviteActive: boolean;
   inviteCode: string | null;
   members: RoomStateMemberView[];
+  voiceConnected?: boolean;
 }
 
 const CONTROL_CHARS_RE = /[\u0000-\u001F\u007F]/;
@@ -761,6 +762,22 @@ export class RoomService {
       livekitUrl: ctx.livekitUrl,
       livekitToken,
     };
+  }
+
+  public async getRoomStateWithVoice(bearerToken: string, roomId: string): Promise<RoomStateResult> {
+    const { member } = this.authenticateRoomMember(bearerToken, roomId);
+    const { participantId } = member;
+    if (!this.livekit.participantConnected || this.transfers.has(participantId)) {
+      return this.getRoomState(bearerToken, roomId);
+    }
+    const connected = await this.livekit.participantConnected(roomId, participantId).catch(() => undefined);
+    // Re-authenticate after the lookup. A kick, revocation or takeover during
+    // the request invalidates the old caller's entire response, even on timeout.
+    const state = this.getRoomState(bearerToken, roomId);
+    if (typeof connected === 'boolean' && !this.transfers.has(participantId)) {
+      state.voiceConnected = connected;
+    }
+    return state;
   }
 
   public getRoomState(bearerToken: string, roomId: string): RoomStateResult {

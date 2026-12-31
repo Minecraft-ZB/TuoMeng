@@ -73,7 +73,7 @@ class TuoMengVoiceService : Service() {
                 return START_NOT_STICKY
             }
 
-            ACTION_START_OR_UPDATE, null -> {
+            ACTION_START_OR_UPDATE -> {
                 val roomName = intent?.getStringExtra(EXTRA_ROOM_NAME)
                     ?.trim()
                     .orEmpty()
@@ -97,6 +97,12 @@ class TuoMengVoiceService : Service() {
                     memberCount = memberCount,
                 )
 
+                // Two requests can arrive before the first onStartCommand.
+                // Never promote an existing microphone service a second time.
+                if (foreground === this) {
+                    refreshNotification(notification)
+                    return START_NOT_STICKY
+                }
                 val promoted = promoteToForeground(notification)
                 if (!promoted) {
                     stopAndCleanup()
@@ -104,7 +110,7 @@ class TuoMengVoiceService : Service() {
                 }
 
                 acquireLocks()
-                isRunning = true
+                foreground = this
                 return START_NOT_STICKY
             }
 
@@ -121,8 +127,21 @@ class TuoMengVoiceService : Service() {
 
     override fun onDestroy() {
         releaseLocks()
-        isRunning = false
+        if (foreground === this) foreground = null
         super.onDestroy()
+    }
+
+    private fun refreshNotification(notification: Notification): Boolean {
+        return try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return false
+            manager.notify(NOTIFICATION_ID, notification)
+            true
+        } catch (e: RuntimeException) {
+            // A rejected notification refresh must not tear down an active call.
+            Log.w(TAG, "Could not refresh call notification", e)
+            false
+        }
     }
 
     private fun promoteToForeground(notification: Notification): Boolean {
@@ -145,7 +164,7 @@ class TuoMengVoiceService : Service() {
 
     private fun stopAndCleanup() {
         releaseLocks()
-        isRunning = false
+        if (foreground === this) foreground = null
         try {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         } catch (e: RuntimeException) {
@@ -316,9 +335,10 @@ class TuoMengVoiceService : Service() {
         const val EXTRA_IS_DEAFENED = "isDeafened"
         const val EXTRA_MEMBER_COUNT = "memberCount"
 
-        @Volatile
-        var isRunning: Boolean = false
-            private set
+        // MethodChannel and Service callbacks run on the main thread. Clear
+        // this reference before a rapid rejoin can update a stopping service.
+        @Volatile private var foreground: TuoMengVoiceService? = null
+        val isRunning: Boolean get() = foreground != null
 
         fun hasRecordAudioPermission(context: Context): Boolean {
             return ContextCompat.checkSelfPermission(
@@ -329,6 +349,7 @@ class TuoMengVoiceService : Service() {
 
         fun startOrUpdate(
             context: Context,
+            allowStart: Boolean,
             roomName: String,
             statusText: String,
             isMuted: Boolean,
@@ -338,6 +359,13 @@ class TuoMengVoiceService : Service() {
             if (!hasRecordAudioPermission(context)) {
                 return false
             }
+            foreground?.let { service ->
+                return service.refreshNotification(
+                    service.buildCallNotification(roomName, statusText, isMuted, isDeafened, memberCount),
+                )
+            }
+            // A background update is not permission to create a microphone service.
+            if (!allowStart) return false
             val intent = Intent(context, TuoMengVoiceService::class.java).apply {
                 action = ACTION_START_OR_UPDATE
                 putExtra(EXTRA_ROOM_NAME, roomName)
@@ -356,13 +384,11 @@ class TuoMengVoiceService : Service() {
         }
 
         fun stop(context: Context) {
-            if (!isRunning) return
-            val intent = Intent(context, TuoMengVoiceService::class.java).apply {
-                action = ACTION_STOP
-            }
-            try {
-                context.startService(intent)
-            } catch (_: RuntimeException) {
+            val service = foreground
+            if (service != null) {
+                service.stopAndCleanup()
+            } else {
+                // Leaving immediately after join can race a queued first start.
                 context.stopService(Intent(context, TuoMengVoiceService::class.java))
             }
         }

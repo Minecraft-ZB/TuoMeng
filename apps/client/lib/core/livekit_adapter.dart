@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show visibleForTesting;
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart' as lk;
 
+import 'android_call_audio.dart';
 import 'direct_voice.dart';
 import 'livekit_microphone.dart';
 import 'local_voice_activity.dart';
@@ -301,6 +302,8 @@ class RealLiveKitAdapter
   }) async {
     final generation = ++_generation;
     await _disconnectRoom();
+    if (_generation != generation) return;
+    await prepareAndroidCallAudio();
     if (_generation != generation) return;
     _intentionalDisconnect = false;
     _connectionPhaseController.add(RoomConnectionPhase.connecting);

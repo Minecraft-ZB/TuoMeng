@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:tuomeng/core/api_client.dart';
@@ -65,6 +67,20 @@ class _Call extends VoiceRoomController {
   AudioOutputRoute currentOutputRoute = AudioOutputRoute.unknown;
   bool ignoreRequest = false;
 
+  @override
+  bool canResumeCallAudio = false;
+  @override
+  bool get isInterruptedBySystem => canResumeCallAudio;
+  @override
+  int callGeneration = 1;
+  Completer<bool>? audioRequest;
+
+  @override
+  Future<bool> resumeCallAudio() async {
+    actions.add('resume');
+    return audioRequest == null ? true : audioRequest!.future;
+  }
+
   final actions = <String>[];
   void refresh() => notifyListeners();
 
@@ -127,6 +143,7 @@ Future<void> _render(
   double width, {
   bool compact = false,
   bool short = false,
+  bool keyboard = false,
 }) async {
   await tester.pumpWidget(
     MaterialApp(
@@ -138,7 +155,13 @@ Future<void> _render(
             child: MediaQuery(
               data: MediaQueryData(
                 size: Size(width, short ? 320 : 568),
-                viewInsets: EdgeInsets.only(bottom: short ? 180 : 0),
+                viewInsets: EdgeInsets.only(
+                  bottom: keyboard
+                      ? 360
+                      : short
+                      ? 180
+                      : 0,
+                ),
                 textScaler: TextScaler.linear(width == 300 ? 1.5 : 1),
               ),
               child: WorkspaceVoiceDock(
@@ -162,6 +185,108 @@ Future<void> _render(
 Finder _key(String value) => find.byKey(Key(value));
 
 void main() {
+  testWidgets(
+    'Android audio recovery keeps mute and hangup across phone layouts',
+    (tester) async {
+      final room = _fixture(tester, 'android')
+        ..canResumeCallAudio = true
+        ..isManualMuted = true;
+      final restore = _key('resume_call_audio_button');
+      final leave = _key('leave_room_button');
+      for (final width in [214.0, 300.0, 320.0, 360.0, 390.0, 760.0]) {
+        for (final layout in ['portrait', 'landscape', 'keyboard']) {
+          await _render(
+            tester,
+            room,
+            width,
+            compact: true,
+            short: layout == 'landscape',
+            keyboard: layout == 'keyboard',
+          );
+          expect(find.text('声音被其他应用打断，仍在频道'), findsOneWidget);
+          expect(find.text('恢复声音'), findsOneWidget);
+          expect(restore.hitTestable(), findsOneWidget);
+          expect(leave.hitTestable(), findsOneWidget);
+          expect(tester.getSize(restore).height, greaterThanOrEqualTo(48));
+          expect(tester.getSize(leave).width, greaterThanOrEqualTo(48));
+          expect(
+            tester.getSize(find.byType(WorkspaceVoiceDock)).height,
+            lessThanOrEqualTo(layout == 'portrait' ? 116 : 52),
+          );
+          expect(tester.takeException(), isNull);
+        }
+      }
+      await tester.tap(restore);
+      await tester.pumpAndSettle();
+      expect(room.actions, ['resume']);
+      // Only the native focus-gained event may restore the connected state.
+      expect(restore, findsOneWidget);
+      room
+        ..canResumeCallAudio = false
+        ..refresh();
+      await tester.pumpAndSettle();
+      expect(restore, findsNothing);
+      expect(room.isManualMuted, isTrue);
+      expect(leave.hitTestable(), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'retry is single-flight, scoped to the call and hidden on hangup',
+    (tester) async {
+      final room = _fixture(tester, 'android')
+        ..canResumeCallAudio = true
+        ..isManualMuted = true
+        ..audioRequest = Completer<bool>();
+      final restore = _key('resume_call_audio_button');
+      final failure = find.text('请先暂停其他应用，再重试');
+      await _render(tester, room, 320, compact: true);
+      await tester.tap(restore);
+      await tester.pump();
+      expect(find.text('恢复中'), findsOneWidget);
+      await _render(tester, room, 320, compact: true, keyboard: true);
+      await tester.tap(restore);
+      expect(room.actions, ['resume']);
+      room.audioRequest!.complete(false);
+      await tester.pumpAndSettle();
+      expect(failure, findsOneWidget);
+      room.audioRequest = Completer<bool>();
+      await tester.tap(restore);
+      await tester.pump();
+      await tester.tap(_key('leave_room_button'));
+      room
+        ..isInRoom = false
+        ..refresh();
+      await tester.pump();
+      room.audioRequest!.complete(false);
+      await tester.pumpAndSettle();
+      expect(failure, findsNothing);
+      expect(restore, findsNothing);
+      expect(find.byType(SnackBar), findsNothing);
+      expect(room.isManualMuted, isTrue);
+      expect(room.actions, ['resume', 'resume', 'leave']);
+      expect(tester.takeException(), isNull);
+    },
+  );
+
+  testWidgets('delayed failure cannot cross a channel switch', (tester) async {
+    final room = _fixture(tester, 'android')
+      ..canResumeCallAudio = true
+      ..audioRequest = Completer<bool>();
+    await _render(tester, room, 360, compact: true);
+    await tester.tap(_key('resume_call_audio_button'));
+    await tester.pump();
+    room
+      ..callGeneration = 2
+      ..refresh();
+    await tester.pump();
+    room.audioRequest!.complete(false);
+    await tester.pumpAndSettle();
+    expect(find.text('请先暂停其他应用，再重试'), findsNothing);
+    expect(find.text('恢复声音'), findsOneWidget);
+    expect(room.actions, ['resume']);
+  });
+
   testWidgets('mobile speaker toggles the real route and preserves mute', (
     tester,
   ) async {

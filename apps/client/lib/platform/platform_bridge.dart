@@ -123,6 +123,8 @@ class CallSessionNotificationConfig {
 
 /// 通话后台/中断/设备路由生命周期事件类型。
 enum CallLifecycleEventType {
+  mediaPlaybackBegan,
+  mediaPlaybackEnded,
   audioInterruptionBegan,
   audioInterruptionEnded,
   phoneCallStarted,
@@ -380,6 +382,12 @@ abstract class PlatformBridge {
 
   /// 停止通话后台保活。
   Future<void> stopCallBackgroundSession();
+
+  /// Null for platforms without an Android microphone foreground service.
+  Future<bool?> isBackgroundCallActive() async => null;
+
+  /// User-initiated request. Only an interruption-ended event restores audio.
+  Future<bool> resumeCallAudio() async => false;
 
   /// 列出可用音频输入/输出设备。
   Future<List<PlatformAudioDevice>> listAudioDevices();

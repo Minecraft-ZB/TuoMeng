@@ -41,6 +41,7 @@ class MainActivity : FlutterActivity() {
     private var pendingMicPermissionResult: MethodChannel.Result? = null
     private var pendingDeepLink: String? = null
     private var channelCue: MediaPlayer? = null
+    private var resumed = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -55,11 +56,18 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        resumed = true
         network?.resumed()
+        if (::audioController.isInitialized) audioController.recheckCallMode()
         TuoMengEventBridge.emitLifecycleEvent(
             type = "appResumed",
             reason = "activity_resumed",
         )
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
     }
 
     override fun onStop() {
@@ -181,18 +189,24 @@ class MainActivity : FlutterActivity() {
                 val isDeafened = call.argument<Boolean>("isDeafened") ?: false
                 val memberCount = call.argument<Int>("memberCount") ?: 1
 
-                audioController.startCallSession()
-                maybeRequestAuxiliaryCallPermissions()
+                audioController.startCallSession(allowFocus = resumed)
 
                 val started = TuoMengVoiceService.startOrUpdate(
                     context = this,
+                    allowStart = resumed,
                     roomName = roomName,
                     statusText = statusText,
                     isMuted = isMuted,
                     isDeafened = isDeafened,
                     memberCount = memberCount,
                 )
+                if (resumed) maybeRequestAuxiliaryCallPermissions()
                 result.success(started)
+            }
+
+            "resumeCallAudio" -> {
+                // Only a visible, user-initiated action may retry after permanent loss.
+                result.success(resumed && hasWindowFocus() && audioController.resumeCallAudio())
             }
 
             "updateCallBackgroundSession" -> {
@@ -204,6 +218,7 @@ class MainActivity : FlutterActivity() {
 
                 val updated = TuoMengVoiceService.startOrUpdate(
                     context = this,
+                    allowStart = resumed && audioController.isCallSessionActive,
                     roomName = roomName,
                     statusText = statusText,
                     isMuted = isMuted,

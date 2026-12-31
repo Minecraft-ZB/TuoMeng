@@ -55,6 +55,27 @@ class _ControllableBridge extends FallbackPlatformBridge {
 
 class _MobileBridge extends _ControllableBridge {
   _MobileBridge(this.platformName);
+  bool focusGranted = false;
+  bool running = false;
+  int starts = 0;
+
+  @override
+  Future<bool> resumeCallAudio() async => focusGranted;
+
+  @override
+  Future<bool> isBackgroundCallActive() async => running;
+
+  @override
+  Future<void> startCallBackgroundSession(CallSessionNotificationConfig config) async {
+    starts++;
+    running = true;
+  }
+
+  void send(CallLifecycleEventType type, [String? reason]) {
+    lifecycleCtrl.add(CallLifecycleEvent(
+      type: type, reason: reason, timestamp: DateTime.now(),
+    ));
+  }
 
   @override
   final String platformName;
@@ -325,6 +346,9 @@ void main() {
       InMemoryProfileStore? profile,
       _FakeLiveKitAdapter? adapter,
       Future<void> Function()? onRenew,
+      bool? Function()? mediaCheck,
+      bool Function()? expired,
+      int lifetime = 900,
       Future<void> Function()? onLeave,
       String? replacedAt,
       Future<void> Function(VoiceRoomController)? beforeJoin,
@@ -360,7 +384,7 @@ void main() {
               'isLocked': false,
               'isHostMuted': false,
               'sessionToken': 'tok_1',
-              'sessionExpiresAt': DateTime.now().toUtc().add(const Duration(minutes: 15)).toIso8601String(),
+              'sessionExpiresAt': DateTime.now().toUtc().add(Duration(seconds: lifetime)).toIso8601String(),
               'livekitUrl': 'ws://127.0.0.1:7880',
               'livekitToken': 'lk_1',
             },
@@ -389,9 +413,14 @@ void main() {
           );
         }
         if (request.url.path.endsWith('/state')) {
+          if (expired?.call() == true) {
+            return jsonResp({'error': {'code':'UNAUTHORIZED','message':'已过期'}}, 401);
+          }
           final second = request.url.path.endsWith('/rm_next/state');
           return jsonResp(
             <String, Object?>{
+              if (request.url.queryParameters['checkVoice'] == '1')
+                'voiceConnected': mediaCheck?.call(),
               'roomId': second ? 'rm_next' : 'rm_test',
               'roomName': second ? '新房间' : '开黑测试房',
               'isLocked': false,
@@ -978,6 +1007,118 @@ void main() {
       expect(room.voiceReplaced, isTrue);
       expect(room.statusMessage, '另一台设备已加入语音');
       expect(renewals, 0);
+    });
+
+    testWidgets('Android media playback keeps voice active, while hard interruptions require focus', (tester) async {
+      final bridge = _MobileBridge('android');
+      final adapter = _FakeLiveKitAdapter();
+      adapter.duringConnect = () async => expect(bridge.running, isTrue);
+      final env = await createJoinedController(platform: bridge, adapter: adapter);
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await bridge.dispose(); });
+      await room.setManualMuted(false);
+      await room.setMemberVolume('friend', 1.5);
+      await tester.pump();
+      expect(room.isMicActivelyPublishing, isTrue);
+      adapter.micEnabledHistory.clear();
+      bridge.send(CallLifecycleEventType.appEnteredBackground);
+      bridge.send(CallLifecycleEventType.mediaPlaybackBegan);
+      await tester.pump();
+      expect(adapter.lastVolumes['friend'], closeTo(1.2, .001));
+      expect(adapter.lastDeafened, isFalse);
+      expect(adapter.micEnabledHistory, isEmpty);
+      expect(room.isMicActivelyPublishing, isTrue);
+      expect(room.isInRoom, isTrue);
+      bridge.send(CallLifecycleEventType.mediaPlaybackEnded);
+      await tester.pump();
+      expect(adapter.lastVolumes['friend'], 1.5);
+      await room.setManualMuted(true);
+      adapter.micEnabledHistory.clear();
+      bridge.send(CallLifecycleEventType.audioInterruptionBegan, 'audio_focus_loss');
+      await tester.pump();
+      expect(room.canResumeCallAudio, isTrue);
+      expect(adapter.lastDeafened, isTrue);
+      expect(await room.resumeCallAudio(), isFalse);
+      bridge.send(CallLifecycleEventType.appResumed);
+      await tester.pump();
+      expect(await room.resumeCallAudio(), isFalse);
+      bridge.focusGranted = true;
+      expect(await room.resumeCallAudio(), isTrue);
+      expect(room.isInterruptedBySystem, isTrue);
+      bridge.send(CallLifecycleEventType.audioInterruptionEnded, 'audio_focus_regained');
+      await tester.pump();
+      expect(room.canResumeCallAudio, isFalse);
+      expect(adapter.lastDeafened, isFalse);
+      bridge.send(CallLifecycleEventType.phoneCallStarted);
+      bridge.send(CallLifecycleEventType.mediaPlaybackEnded);
+      await tester.pump();
+      expect(room.canResumeCallAudio, isFalse);
+      expect(await room.resumeCallAudio(), isFalse);
+      expect(adapter.lastDeafened, isTrue);
+      expect(adapter.micEnabledHistory, isNot(contains(true)));
+      expect(adapter.connectedTokens, ['lk_1']);
+      expect(bridge.starts, 1);
+      await room.leaveRoom();
+    });
+
+    for (final status in [false, true, null]) {
+      testWidgets('Android foreground rechecks a missing media seat before renewing ($status)', (tester) async {
+        final bridge = _MobileBridge('android');
+        var probes = 0;
+        final env = await createJoinedController(
+          platform: bridge,
+          mediaCheck: () => ++probes == 1 ? false : status,
+        );
+        final room = env.controller;
+        addTearDown(() async { room.dispose(); await bridge.dispose(); });
+        await room.setManualMuted(true);
+        env.liveKit.micEnabledHistory.clear();
+        bridge.send(CallLifecycleEventType.appEnteredBackground);
+        await tester.pump();
+        bridge.running = false;
+        bridge.send(CallLifecycleEventType.appResumed);
+        await tester.pump();
+        expect(bridge.starts, 2);
+        expect(probes, 1);
+        expect(env.liveKit.connectedTokens, ['lk_1']);
+        await tester.pump(const Duration(seconds: 1));
+        expect(probes, 2);
+        await tester.pump(const Duration(seconds: 1));
+        expect(env.liveKit.connectedTokens, ['lk_1', if (status == false) 'lk_2']);
+        expect(room.isInRoom, isTrue);
+        expect(room.isManualMuted, isTrue);
+        expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+        await room.leaveRoom();
+      });
+    }
+
+    testWidgets('Android failed background renewal retries and expired poll can use renewal grace', (tester) async {
+      var attempts = 0;
+      var expired = false;
+      final bridge = _MobileBridge('android');
+      final env = await createJoinedController(
+        platform: bridge, lifetime: 90,
+        expired: () => expired,
+        onRenew: () async {
+          if (++attempts == 1) throw StateError('offline');
+          expired = false;
+        },
+      );
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await bridge.dispose(); });
+      bridge.send(CallLifecycleEventType.appEnteredBackground);
+      await tester.pump(const Duration(seconds: 30));
+      expect(attempts, 1);
+      await tester.pump(const Duration(seconds: 10));
+      expect(attempts, 2);
+      expect(room.session?.sessionToken, 'tok_2');
+      expired = true;
+      bridge.send(CallLifecycleEventType.appResumed);
+      await tester.pump();
+      expect(attempts, 3);
+      expect(room.isInRoom, isTrue);
+      expect(env.liveKit.connectedTokens, ['lk_1']);
+      await room.leaveRoom();
     });
 
     testWidgets('exhausted renewals release the old room and allow a muted same-channel retry', (tester) async {

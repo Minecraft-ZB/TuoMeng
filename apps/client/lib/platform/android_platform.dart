@@ -255,11 +255,23 @@ class AndroidPlatformBridge extends PlatformBridge {
   }
 
   /// 查询当前 Android 前台语音保活服务是否处于运行状态。
+  @override
   Future<bool> isBackgroundCallActive() async {
     try {
       final active =
           await _methodChannel.invokeMethod<bool>('isBackgroundCallActive');
       return active ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  @override
+  Future<bool> resumeCallAudio() async {
+    try {
+      return await _methodChannel.invokeMethod<bool>('resumeCallAudio') ?? false;
     } on MissingPluginException {
       return false;
     } on PlatformException {

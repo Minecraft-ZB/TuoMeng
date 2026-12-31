@@ -517,6 +517,7 @@ class ServerRoomMember {
 /// 服务端房间状态快照（`GET /api/v1/rooms/:roomId/state`）。
 class RoomServerSnapshot {
   const RoomServerSnapshot({
+    this.voiceConnected,
     required this.roomId,
     required this.roomName,
     required this.isLocked,
@@ -531,6 +532,8 @@ class RoomServerSnapshot {
   final bool inviteActive;
   final String? inviteCode;
   final List<ServerRoomMember> members;
+  /// Null when the media server didn't confirm either state.
+  final bool? voiceConnected;
 
   factory RoomServerSnapshot.fromJson(Map<String, dynamic> json) {
     final rawMembers = json['members'];
@@ -541,6 +544,7 @@ class RoomServerSnapshot {
             .toList(growable: false)
         : const <ServerRoomMember>[];
     return RoomServerSnapshot(
+      voiceConnected: json['voiceConnected'] is bool ? json['voiceConnected'] as bool : null,
       roomId: (json['roomId'] ?? '').toString(),
       roomName: (json['roomName'] ?? '托梦小队').toString(),
       isLocked: json['isLocked'] == true,

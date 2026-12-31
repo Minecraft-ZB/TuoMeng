@@ -11,6 +11,7 @@ extension _MobileControls on WorkspaceVoiceDock {
     final reconnecting =
         room.connectionPhase == RoomConnectionPhase.reconnecting;
     final interrupted = room.isInterruptedBySystem || !_ready;
+    final recover = room.isInRoom && room.canResumeCallAudio;
     final tiny = short && width < 470;
 
     Widget action(
@@ -29,7 +30,13 @@ extension _MobileControls on WorkspaceVoiceDock {
       final glyph = Icon(icon, size: 23, color: fg);
       return Expanded(
         child: Padding(
-          padding: EdgeInsets.symmetric(horizontal: small ? 2 : 4),
+          padding: EdgeInsets.symmetric(
+            horizontal: width < 220
+                ? 1
+                : small
+                ? 2
+                : 4,
+          ),
           child: Tooltip(
             message: tip,
             child: Semantics(
@@ -95,6 +102,36 @@ extension _MobileControls on WorkspaceVoiceDock {
       Icons.settings_outlined,
       room.isBusy ? null : openSettings,
     );
+    final mic = action(
+      'mute_toggle_button',
+      room.isHostMuted
+          ? '禁麦中'
+          : muted
+          ? '已闭麦'
+          : interrupted
+          ? '已暂停'
+          : '开麦中',
+      room.isHostMuted
+          ? '房主禁麦中'
+          : deaf
+          ? '先取消闭耳'
+          : muted
+          ? '取消静音'
+          : '静音',
+      muted || interrupted ? Icons.mic_off_rounded : Icons.mic_rounded,
+      locked ? null : room.toggleMute,
+      tint: muted || interrupted ? dreamCoral : dreamMint,
+    );
+    final hangUp = action(
+      'leave_room_button',
+      '挂断',
+      '离开语音房',
+      Icons.call_end_rounded,
+      (!reconnecting && !recover && room.isBusy) || !room.isInRoom
+          ? null
+          : () => room.leaveRoom(notice: '已离开语音房'),
+      hangUp: true,
+    );
     final controls = Row(
       children: [
         if (short) ...[
@@ -105,29 +142,14 @@ extension _MobileControls on WorkspaceVoiceDock {
           ),
           if (!tiny || !reconnecting) settings(),
         ],
-        action(
-          'mute_toggle_button',
-          room.isHostMuted
-              ? '禁麦中'
-              : muted
-              ? '已闭麦'
-              : interrupted
-              ? '已暂停'
-              : '开麦中',
-          room.isHostMuted
-              ? '房主禁麦中'
-              : deaf
-              ? '先取消闭耳'
-              : muted
-              ? '取消静音'
-              : '静音',
-          muted || interrupted ? Icons.mic_off_rounded : Icons.mic_rounded,
-          locked ? null : room.toggleMute,
-          tint: muted || interrupted ? dreamCoral : dreamMint,
-        ),
+        mic,
         action(
           'deafen_toggle_button',
-          deaf ? '已闭耳' : '收听中',
+          deaf
+              ? '已闭耳'
+              : interrupted
+              ? '已暂停'
+              : '收听中',
           deaf ? '取消闭耳' : '闭耳',
           deaf ? Icons.headset_off_rounded : Icons.headphones_rounded,
           _ready ? room.toggleDeafen : null,
@@ -156,16 +178,7 @@ extension _MobileControls on WorkspaceVoiceDock {
               : null,
           tint: speaker ? dreamMint : null,
         ),
-        action(
-          'leave_room_button',
-          '挂断',
-          '离开语音房',
-          Icons.call_end_rounded,
-          (!reconnecting && room.isBusy) || !room.isInRoom
-              ? null
-              : () => room.leaveRoom(notice: '已离开语音房'),
-          hangUp: true,
-        ),
+        hangUp,
       ],
     );
     return Material(
@@ -177,29 +190,46 @@ extension _MobileControls on WorkspaceVoiceDock {
           small ? 4 : 7,
           short ? 2 : 8,
         ),
-        child: short
-            ? controls
-            : Column(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  SizedBox(
-                    height: 48,
-                    child: Row(
-                      children: [
-                        if (width >= 300)
-                          SizedBox(
-                            width: 44,
-                            child: Center(child: _identity(iconOnly: true)),
-                          ),
-                        Expanded(child: channel()),
-                        status(),
-                        settings(),
-                      ],
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (recover)
+              SizedBox(
+                height: 48,
+                child: Row(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Expanded(
+                      flex: width < 280 ? 2 : 4,
+                      child: _ResumeCallAudio(
+                        key: ValueKey((room, room.callGeneration)),
+                        room: room,
+                      ),
                     ),
-                  ),
-                  controls,
-                ],
+                    if (short && width >= 320) mic,
+                    if (short) hangUp,
+                  ],
+                ),
+              )
+            else if (!short)
+              SizedBox(
+                height: 48,
+                child: Row(
+                  children: [
+                    if (width >= 300)
+                      SizedBox(
+                        width: 44,
+                        child: Center(child: _identity(iconOnly: true)),
+                      ),
+                    Expanded(child: channel()),
+                    status(),
+                    settings(),
+                  ],
+                ),
               ),
+            if (!short || !recover) controls,
+          ],
+        ),
       ),
     );
   }
@@ -278,5 +308,123 @@ extension _MobileControls on WorkspaceVoiceDock {
     ScaffoldMessenger.maybeOf(
       context,
     )?.showSnackBar(const SnackBar(content: Text('手机没有切换到所选设备，请检查通话输出。')));
+  }
+}
+
+/// Keep the retry state attached to this call, including while the keyboard
+/// opens. Never send mute or route commands to recover Android audio focus.
+class _ResumeCallAudio extends StatefulWidget {
+  const _ResumeCallAudio({required this.room, required super.key});
+  final VoiceRoomController room;
+
+  @override
+  State<_ResumeCallAudio> createState() => _ResumeCallAudioState();
+}
+
+class _ResumeCallAudioState extends State<_ResumeCallAudio> {
+  bool _busy = false, _failed = false;
+
+  Future<void> _request() async {
+    final room = widget.room;
+    if (_busy || !room.isInRoom || !room.canResumeCallAudio) return;
+    final generation = room.callGeneration;
+    setState(() {
+      _busy = true;
+      _failed = false;
+    });
+    var accepted = false;
+    try {
+      accepted = await room.resumeCallAudio();
+    } catch (_) {
+      // A missing native channel should leave the user able to retry.
+    }
+    if (!mounted || generation != room.callGeneration || !room.isInRoom) return;
+    setState(() {
+      _busy = false;
+      _failed = !accepted;
+    });
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final hint = _failed ? '请先暂停其他应用，再重试' : '声音被其他应用打断，仍在频道';
+    final label = _busy ? '恢复中' : '恢复声音';
+    final onTap = _busy ? null : _request;
+    final description = FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Text(
+        hint,
+        maxLines: 1,
+        style: const TextStyle(
+          color: _waiting,
+          fontSize: 13,
+          fontWeight: FontWeight.w500,
+        ),
+      ),
+    );
+    final action = FittedBox(
+      fit: BoxFit.scaleDown,
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(
+            _busy ? Icons.sync_rounded : Icons.volume_up_rounded,
+            color: moonlight,
+            size: 18,
+          ),
+          const SizedBox(width: 4),
+          Text(
+            label,
+            maxLines: 1,
+            style: const TextStyle(
+              color: moonlight,
+              fontSize: 14,
+              fontWeight: FontWeight.bold,
+            ),
+          ),
+        ],
+      ),
+    );
+    return Semantics(
+      button: true,
+      liveRegion: true,
+      enabled: !_busy,
+      label: '$hint。$label',
+      onTap: onTap,
+      excludeSemantics: true,
+      child: Material(
+        color: const Color(0xff403425),
+        borderRadius: BorderRadius.circular(14),
+        child: InkWell(
+          key: const Key('resume_call_audio_button'),
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(14),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+            child: LayoutBuilder(
+              builder: (_, box) {
+                if (box.maxWidth < 265) {
+                  return Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      Flexible(child: description),
+                      Flexible(child: action),
+                    ],
+                  );
+                }
+                return Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Flexible(flex: 2, child: description),
+                    const SizedBox(width: 8),
+                    Flexible(child: action),
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+      ),
+    );
   }
 }

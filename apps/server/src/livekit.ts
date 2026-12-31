@@ -1,4 +1,4 @@
-import { AccessToken, RoomServiceClient } from 'livekit-server-sdk';
+import { AccessToken, ParticipantInfo_State, RoomServiceClient, ServerError } from 'livekit-server-sdk';
 import type { RoomRole } from './security.js';
 import { Errors } from './errors.js';
 
@@ -17,6 +17,7 @@ export interface LiveKitGateway {
   ensureRoom(roomId: string, maxParticipants: number): Promise<void>;
   deleteRoom(roomId: string): Promise<void>;
   removeParticipant(roomId: string, participantId: string): Promise<void>;
+  participantConnected?(roomId: string, participantId: string): Promise<boolean | undefined>;
   renameParticipant?(roomId: string, participantId: string, nickname: string): Promise<void>;
   setParticipantHostMuted(roomId: string, participantId: string, muted: boolean, textMuted?: boolean): Promise<void>;
   issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string>;
@@ -84,6 +85,24 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       return true;
     } catch {
       return false;
+    }
+  }
+
+  public async participantConnected(roomId: string, participantId: string): Promise<boolean | undefined> {
+    try {
+      const participant = await withTimeout(
+        this.client.getParticipant(roomId, participantId),
+        this.healthTimeoutMs,
+      );
+      if (participant.identity !== participantId) return undefined;
+      if (participant.state === ParticipantInfo_State.ACTIVE) return true;
+      if (participant.state === ParticipantInfo_State.DISCONNECTED) return false;
+      // JOINING and JOINED are in transit. A muted or listen-only user can be ACTIVE.
+      return undefined;
+    } catch (err) {
+      // A proxy 404 or a timeout is not evidence that the caller lost their seat.
+      if (err instanceof ServerError && err.status === 404 && err.code === 'not_found') return false;
+      return undefined;
     }
   }
 

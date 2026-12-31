@@ -217,7 +217,9 @@ async function handleRequest(
 
     if (method === 'GET' && action === 'state') {
       const token = extractBearerToken(req);
-      const state = roomService.getRoomState(token, roomId);
+      const state = parsedUrl.searchParams.get('checkVoice') === '1'
+        ? await roomService.getRoomStateWithVoice(token, roomId)
+        : roomService.getRoomState(token, roomId);
       sendJson(res, 200, state);
       return;
     }

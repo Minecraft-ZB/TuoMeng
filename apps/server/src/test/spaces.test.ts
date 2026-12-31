@@ -378,6 +378,37 @@ test('a delayed leave during admission cannot cancel a new device in a one-perso
   }
 });
 
+test('a late voice probe cannot tell an old device to reclaim a call during or after a transfer', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const probe = deferred(), removing = deferred(), finish = deferred();
+  let calls = 0;
+  const { spaces, rooms } = setup(db, {
+    async participantConnected() {
+      calls++;
+      await probe.promise;
+      return false;
+    },
+    async removeParticipant() {
+      removing.resolve();
+      await finish.promise;
+    },
+  });
+  const { id } = spaces.create(owner, '切换设备');
+  const first = await spaces.voice(owner, id, ctx);
+  const check = () => rooms.getRoomStateWithVoice(first.sessionToken, first.roomId);
+  const pending = check();
+  const second = spaces.voice(owner, id, ctx);
+  await removing.promise;
+  probe.resolve();
+  assert.equal('voiceConnected' in await pending, false);
+  assert.equal('voiceConnected' in await check(), false);
+  finish.resolve();
+  await second;
+  await assert.rejects(check(), { code: 'VOICE_REPLACED' });
+  assert.equal(calls, 1);
+});
+
 test('a pending transfer waits for real media removal, never hands off a renewal, and rolls back a failure', async t => {
   for (const result of ['success', 'failure', 'failure-after-leave']) {
     const db = new DatabaseSync(':memory:');

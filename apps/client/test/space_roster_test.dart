@@ -19,6 +19,7 @@ class _RosterApi extends TuoMengApiClient {
     required String serverUrl,
     required String roomId,
     required String sessionToken,
+    bool checkVoice = false,
   }) async {
     requests++;
     final held = holdNext;

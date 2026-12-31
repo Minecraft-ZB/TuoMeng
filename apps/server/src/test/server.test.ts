@@ -17,7 +17,7 @@ import {
   type ServerConfig,
 } from '../config.js';
 import { Errors } from '../errors.js';
-import type { IssueLiveKitTokenParams, LiveKitGateway } from '../livekit.js';
+import { LiveKitServiceGateway, type IssueLiveKitTokenParams, type LiveKitGateway } from '../livekit.js';
 import { configuredProviders } from '../social-provider.js';
 
 interface LiveKitCallRecord {
@@ -320,6 +320,74 @@ test('HTTP avatars persist, require current membership, reject stale versions an
   assert.equal((await get('spaces', member.token)).body.user.avatarVersion, undefined);
   assert.deepEqual((await post(icon + '/clear', owner.token)).body, { avatarVersion: null });
   assert.equal((await get(icon, owner.token)).status, 404);
+});
+
+test('LiveKit voice checks distinguish an absent caller from uncertain transport and joining states', async t => {
+  const gateway = (timeout?: number) =>
+    new LiveKitServiceGateway('http://127.0.0.1', DEV_LIVEKIT_API_KEY, DEV_LIVEKIT_API_SECRET, timeout);
+  let response: () => Promise<Response>;
+  const fetch = t.mock.method(globalThis, 'fetch', () => response());
+  const check = () => gateway().participantConnected('room', 'self');
+  for (const [state, expected] of [
+    ['ACTIVE', true], ['DISCONNECTED', false], ['JOINING', undefined], ['JOINED', undefined],
+  ] as const) {
+    response = async () => Response.json({ identity: 'self', state, tracks: [] });
+    assert.equal(await check(), expected, state);
+  }
+  const [url, request] = fetch.mock.calls[0]!.arguments;
+  assert.equal(new URL(String(url)).pathname, '/twirp/livekit.RoomService/GetParticipant');
+  assert.deepEqual(JSON.parse(String(request?.body)), { room: 'room', identity: 'self' });
+  response = async () => Response.json({ identity: 'someone-else', state: 'DISCONNECTED' });
+  assert.equal(await check(), undefined);
+  response = async () => Response.json({ code: 'not_found', msg: 'participant not found' }, { status: 404 });
+  assert.equal(await check(), false);
+  response = async () => new Response('page not found', { status: 404 });
+  assert.equal(await check(), undefined);
+  response = async () => Response.json({ code: 'internal', msg: 'upstream not found' }, { status: 500 });
+  assert.equal(await check(), undefined);
+  response = async () => {
+    await new Promise(resolve => setTimeout(resolve, 50));
+    return Response.json({ identity: 'self', state: 'DISCONNECTED' });
+  };
+  assert.equal(await gateway(5).participantConnected('room', 'self'), undefined);
+});
+
+test('HTTP voice status is opt-in, scoped to the authenticated caller, and rechecks membership', async t => {
+  const server = await startTestServer();
+  t.after(() => server.close());
+  const post = (path: string, body: object) => jsonRequest(server.baseUrl, 'POST', '/api/v1/rooms' + path, { body });
+  const host = (await post('', { nickname: '队长', clientId: 'owner' })).body;
+  const member = (await post('/join', { nickname: '队员', clientId: 'phone', inviteCode: host.inviteCode })).body;
+  const get = (query: string, token = member.sessionToken) => jsonRequest(
+    server.baseUrl, 'GET', '/api/v1/rooms/' + host.roomId + '/state' + query, { headers: bearer(token) },
+  );
+  const checks: string[][] = [];
+  let result: boolean | undefined;
+  server.app.livekit.participantConnected = async (room, participant) => {
+    checks.push([room, participant]);
+    return result;
+  };
+  const plain = await get('');
+  assert.equal(plain.status, 200);
+  assert.equal('voiceConnected' in plain.body, false);
+  assert.deepEqual((await get('?checkVoice=0')).body, plain.body);
+  assert.equal((await get('?checkVoice=1', 'invalid')).status, 401);
+  assert.deepEqual(checks, []);
+  for (result of [true, false, undefined]) {
+    const checked = await get('?checkVoice=1&participantId=' + host.participantId);
+    assert.equal(checked.status, 200);
+    assert.equal(checked.headers.get('cache-control'), 'no-store');
+    assert.deepEqual(checked.body, result === undefined ? plain.body : { ...plain.body, voiceConnected: result });
+  }
+  assert.deepEqual(checks, Array(3).fill([host.roomId, member.participantId]));
+  server.app.livekit.participantConnected = async () => {
+    await server.app.roomService.kickParticipant(host.sessionToken, host.roomId, member.participantId);
+    throw new Error('probe interrupted');
+  };
+  const removed = await get('?checkVoice=1');
+  assert.equal(removed.status, 403);
+  assert.equal(removed.body.error.code, 'PARTICIPANT_KICKED');
+  assert.equal('members' in removed.body || 'voiceConnected' in removed.body, false);
 });
 
 test('two logged-in devices transfer a single voice presence without revoking either account', async t => {
