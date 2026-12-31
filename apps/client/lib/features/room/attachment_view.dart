@@ -6,6 +6,8 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
+import 'package:crypto/crypto.dart';
+import 'package:path_provider/path_provider.dart';
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart'
@@ -18,6 +20,7 @@ import '../dream_ui.dart';
 import 'chat_paste.dart';
 
 part 'chat_documents.dart';
+part 'channel_images.dart';
 
 const _fileAction = Color(0xffb6b9ff);
 const _fileSurface = Color(0xff202128);
@@ -106,11 +109,13 @@ class SharedFileTile extends StatefulWidget {
     super.key,
     required this.client,
     required this.channel,
+    this.images,
     required this.file,
   });
 
   final SpaceClient client;
   final String channel;
+  final ChannelImages? images;
   final SharedFile file;
 
   @override
@@ -137,6 +142,21 @@ class _SharedFileTileState extends State<SharedFileTile> {
     _unavailable = false;
     final source = widget;
     if (!source.file.image || !_inlineImage(source.file)) return;
+    final images = source.images;
+    if (images != null) {
+      _thumb = images.lookup(source.file);
+      if (_thumb != null) return;
+      unawaited(
+        images.fetch(source.file).then((_) {
+          if (!mounted || revision != _request) return;
+          setState(() {
+            _thumb = images.lookup(source.file);
+            _unavailable = _thumb == null;
+          });
+        }),
+      );
+      return;
+    }
     _ImageQueue.add(() async {
       if (!mounted || revision != _request) return;
       try {
@@ -166,6 +186,7 @@ class _SharedFileTileState extends State<SharedFileTile> {
   bool _sameFile(SharedFileTile other) =>
       mounted &&
       identical(other.client, widget.client) &&
+      identical(other.images, widget.images) &&
       other.channel == widget.channel &&
       other.file.id == widget.file.id;
 
@@ -218,6 +239,7 @@ class _SharedFileTileState extends State<SharedFileTile> {
       if (_sameFile(source)) {
         if (e is ApiException && [401, 403, 404].contains(e.statusCode)) {
           _request++;
+          source.images?.revoke(source.file);
           _thumb?.dispose();
           _thumb = null;
           _unavailable = true;
@@ -244,6 +266,21 @@ class _SharedFileTileState extends State<SharedFileTile> {
     }
     final image = _thumb;
     if (image == null) {
+      final previous = widget.images?.dimensions(widget.file);
+      if (previous != null) {
+        return LayoutBuilder(
+          builder: (_, bounds) {
+            final scale = math.min(
+              1.0,
+              math.min(bounds.maxWidth / previous.width, 280 / previous.height),
+            );
+            return SizedBox(
+              width: math.max(1, previous.width * scale),
+              height: math.max(1, previous.height * scale),
+            );
+          },
+        );
+      }
       return Container(
         height: 106,
         decoration: BoxDecoration(

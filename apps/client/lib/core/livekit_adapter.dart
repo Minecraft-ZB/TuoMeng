@@ -8,6 +8,7 @@ import 'android_call_audio.dart';
 import 'diagnostics.dart';
 import 'direct_voice.dart';
 import 'livekit_microphone.dart';
+import 'microphone_flow.dart';
 import 'local_voice_activity.dart';
 import 'models.dart';
 import 'rtc_network_metrics.dart';
@@ -100,15 +101,16 @@ abstract interface class VoiceQualityControls {
 }
 
 abstract interface class MicrophoneHealthSource {
-  Stream<void> get microphoneRecoveryStream;
+  Stream<MicRecoveryRequest> get microphoneRecoveryStream;
 }
 
 /// 基于官方 `livekit_client` + `flutter_webrtc` 的真实语音房间适配器。
 class RealLiveKitAdapter
     implements LiveKitAdapter, VoiceQualityControls, MicrophoneHealthSource {
-  final _recovery = StreamController<void>.broadcast(sync: true);
+  final _flow = MicrophoneFlow();
+  final _recovery = StreamController<MicRecoveryRequest>.broadcast(sync: true);
   @override
-  Stream<void> get microphoneRecoveryStream => _recovery.stream;
+  Stream<MicRecoveryRequest> get microphoneRecoveryStream => _recovery.stream;
   Timer? _healthTimer;
   int _generation = 0;
   int _monitorGeneration = 0;
@@ -212,7 +214,7 @@ class RealLiveKitAdapter
           'phase': 'stalled',
           'missing': _misses,
         }, level: 'warn');
-        _recovery.add(null);
+        _recovery.add(const MicRecoveryRequest.detached());
       }
     } catch (e) {
       if (generation == _monitorGeneration) {
@@ -409,6 +411,7 @@ class RealLiveKitAdapter
         if (!_current(room)) return;
         if (event.participant == room.localParticipant) {
           _localAudioChanged.add(null);
+          _flow.reset();
           _monitor?.resetSender();
         }
         _emitRemoteParticipantsSnapshot(room);
@@ -417,6 +420,7 @@ class RealLiveKitAdapter
         if (!_current(room)) return;
         if (event.participant == room.localParticipant) {
           _localAudioChanged.add(null);
+          _flow.reset();
           _monitor?.resetSender();
         }
         _emitRemoteParticipantsSnapshot(room);
@@ -424,6 +428,7 @@ class RealLiveKitAdapter
       ..on<lk.LocalTrackPublishedEvent>((_) {
         if (!_current(room)) return;
         _localAudioChanged.add(null);
+        _flow.reset();
         _monitor?.resetSender();
       })
       ..on<lk.LocalTrackUnpublishedEvent>((event) {
@@ -432,6 +437,7 @@ class RealLiveKitAdapter
           return;
         }
         _localAudioChanged.add(null);
+        _flow.reset();
         _monitor?.resetSender();
         unawaited(_checkMicrophone(room));
       })
@@ -506,6 +512,51 @@ class RealLiveKitAdapter
       });
   }
 
+  void _observeSender(lk.Room room, List<rtc.StatsReport> reports, int? pulse) {
+    if (!_current(room)) return;
+    final mic = _microphone;
+    final track = room.localParticipant
+        ?.getTrackPublicationBySource(lk.TrackSource.microphone)
+        ?.track;
+    final id = track?.mediaStreamTrack.id;
+    if (mic == null ||
+        track is! lk.LocalAudioTrack ||
+        id == null ||
+        !isMicrophoneLive) {
+      _flow.reset();
+      return;
+    }
+    final issue = _flow.observe(
+      reports,
+      trackId: id,
+      hasPeers: room.remoteParticipants.isNotEmpty,
+      pulse: pulse,
+    );
+    if (issue == null || _recovery.isClosed) return;
+    final revision = _flow.generation;
+    Diagnostics.event('audio.issue', {
+      'reason': issue.name,
+      'phase': 'stalled',
+      'stalled': true,
+      'durationMs': _flow.stalledMs,
+      'count': room.remoteParticipants.length,
+    }, level: 'error');
+    _recovery.add(
+      MicRecoveryRequest.frozen(
+        issue,
+        () =>
+            _current(room) &&
+            room.remoteParticipants.isNotEmpty &&
+            _flow.generation == revision &&
+            _flow.reported &&
+            identical(_microphone, mic) &&
+            track.mediaStreamTrack.id == id &&
+            isMicrophoneLive &&
+            mic.prepareRepublish(track),
+      ),
+    );
+  }
+
   void _startMonitoring(lk.Room room) {
     if (!identical(room, _room) || _intentionalDisconnect) return;
     _stopMonitoring();
@@ -523,6 +574,9 @@ class RealLiveKitAdapter
         // ignore: invalid_use_of_internal_member
         room.engine.subscriber?.pc,
       ].whereType<rtc.RTCPeerConnection>(),
+      // ignore: invalid_use_of_internal_member
+      publisher: () => room.engine.publisher?.pc,
+      onPublisherStats: (stats, pulse) => _observeSender(room, stats, pulse),
       microphoneEnabled: () =>
           room.localParticipant?.isMicrophoneEnabled() ?? false,
       onSample: (metrics) {
@@ -534,6 +588,7 @@ class RealLiveKitAdapter
   }
 
   void _stopMonitoring() {
+    _flow.reset();
     ++_monitorGeneration;
     _healthTimer?.cancel();
     _healthTimer = null;
@@ -618,6 +673,10 @@ class RealLiveKitAdapter
       );
     }
     try {
+      if (!enabled || forceRestartTrack) {
+        _flow.reset();
+        _monitor?.resetSender();
+      }
       await _microphone!.apply(
         enabled,
         _buildCaptureOptions(audioProcessing, inputDeviceId),

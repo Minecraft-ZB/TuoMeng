@@ -94,6 +94,34 @@ void main() {
   });
   tearDown(() => mic.close());
 
+  for (final windows in [true, false]) {
+    test(
+      'healthy flags do not conceal a proven stall, pending repair yields to mute windows=$windows',
+      () async {
+        mic.close();
+        local = _Local();
+        mic = LiveKitMicrophone(
+          local,
+          windows: windows,
+          publisher: () => peer,
+          canEnable: () => permitted,
+        );
+        await mic.apply(true, _options);
+        expect(await mic.needsRecovery(), isFalse);
+        final track = local.publication!.track;
+        expect(mic.prepareRepublish(_Track()), false);
+        expect(mic.prepareRepublish(track), true);
+        final repair = mic.apply(true, _options, forceRestart: true);
+        await local.removing.future;
+        final mute = mic.apply(false, _options);
+        local.release.complete();
+        await Future.wait([repair, mute]);
+        expect(track.mediaStreamTrack.enabled, false);
+        expect(local.publication, isNull);
+      },
+    );
+  }
+
   test(
     'quiet but live audio needs no action; native disable and loss are detected',
     () async {

@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 
 import 'models.dart';
+import 'microphone_flow.dart';
 import 'diagnostics.dart';
 
 /// Each connection owns its own report IDs. Keep the primary media path
@@ -12,11 +13,16 @@ class RtcNetworkMonitor {
     required this.connections,
     required this.microphoneEnabled,
     required this.onSample,
+    this.publisher,
+    this.onPublisherStats,
   });
 
   final Iterable<rtc.RTCPeerConnection> Function() connections;
   final bool Function() microphoneEnabled;
   final void Function(NetworkMetricsSnapshot) onSample;
+  final rtc.RTCPeerConnection? Function()? publisher;
+  final void Function(List<rtc.StatsReport> stats, int? pulse)?
+  onPublisherStats;
   final _sampler = RtcMetricsSampler();
   Timer? _timer;
   bool _polling = false;
@@ -66,12 +72,21 @@ class RtcNetworkMonitor {
     final revision = _micRevision;
     _failure = null;
     try {
-      final reports = await Future.wait(connections().toSet().map(_read));
+      final peers = connections().toSet().toList();
+      final pc = publisher?.call();
+      final index = pc == null ? -1 : peers.indexWhere((p) => identical(p, pc));
+      final pulse = index >= 0 && microphoneEnabled() ? capturePulse() : null;
+      final reports = await Future.wait(peers.map(_read));
+      final frames = await pulse;
       if (owner != _timer) return;
-      final sample = _sampler.sample(
-        reports,
-        sending: revision == _micRevision && microphoneEnabled(),
+      final sending = revision == _micRevision && microphoneEnabled();
+      onPublisherStats?.call(
+        sending && index >= 0 && identical(pc, publisher?.call())
+            ? reports[index]
+            : const [],
+        frames,
       );
+      final sample = _sampler.sample(reports, sending: sending);
       onSample(sample);
       _report(sample, reports.every((s) => s.isEmpty));
     } catch (e) {

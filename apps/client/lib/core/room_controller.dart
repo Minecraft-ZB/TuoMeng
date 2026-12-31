@@ -13,6 +13,7 @@ import 'livekit_adapter.dart';
 import 'local_voice_activity.dart';
 import 'member_latency.dart';
 import 'mic_policy.dart';
+import 'microphone_flow.dart';
 import 'models.dart';
 import 'profile_store.dart';
 
@@ -200,6 +201,9 @@ class VoiceRoomController extends ChangeNotifier {
   bool _reconnectingSession = false;
   Future<void>? _leaving;
   int? _recoveringMic;
+  Stopwatch? _micRepairWindow;
+  int _micRepairs=0;
+  MicFlowIssue? _waitingForSender;
   bool _openingMedia = false;
   int _snapshotRequest = 0;
   bool _disposed = false;
@@ -463,8 +467,8 @@ class VoiceRoomController extends ChangeNotifier {
       }));
     }
     if (_liveKit case MicrophoneHealthSource source) {
-      _subscriptions.add(source.microphoneRecoveryStream.listen((_) {
-        unawaited(_recoverMissingMicrophone());
+      _subscriptions.add(source.microphoneRecoveryStream.listen((request) {
+        unawaited(_recoverMissingMicrophone(request));
       }));
     }
     _subscriptions.add(
@@ -512,6 +516,14 @@ class VoiceRoomController extends ChangeNotifier {
       _liveKit.networkMetricsStream.listen((metrics) {
         if (!_readyForAudioFeedback) return;
         _networkMetrics = metrics;
+        if (_waitingForSender case final reason?) {
+          if (_micRunning && isMicActivelyPublishing && (metrics.sendKbps ?? 0)>0) {
+            Diagnostics.event('audio.issue', {
+              'phase':'restored','reason':reason.name,'attempt':_micRepairs,
+            });
+            _waitingForSender=null;
+          }
+        }
         _memberLatency.sample(
           _session!.participantId,
           metrics,
@@ -1107,6 +1119,9 @@ class VoiceRoomController extends ChangeNotifier {
     _openingMedia = false;
     _reconnectingSession = false;
     _recoveringMic = null;
+    _micRepairWindow=null;
+    _waitingForSender=null;
+    _micRepairs=0;
     ++_gainRevision;
     _activeInput = null;
     _activeOutput = null;
@@ -2001,6 +2016,7 @@ class VoiceRoomController extends ChangeNotifier {
       'duplicateIdentity' => 'duplicate_identity',
       'mediaAbsent' => 'media_absent',
       'sdkTimeout' => 'sdk_timeout',
+      'micStalled' => 'mic_stalled',
       'serverShutdown' || 'serverRestart' || 'migration' => 'server_restart',
       'signal' || 'signalClose' || 'signalLoss' || 'signalDisconnected' ||
       'stateMismatch' => 'signal',
@@ -2036,7 +2052,7 @@ class VoiceRoomController extends ChangeNotifier {
     _connectionPhase = RoomConnectionPhase.reconnecting;
     _networkMetrics = const NetworkMetricsSnapshot();
     _memberLatency.clear();
-    _statusMessage = '网络波动，正在自动重连语音…';
+    _statusMessage = reason=='mic_stalled'?'麦克风发送中断，正在重新连接语音…':'网络波动，正在自动重连语音…';
     Diagnostics.event('voice.reconnect', {'phase': 'start', 'reason': reason});
     final elapsed = Stopwatch()..start();
     _retryDeadline = Timer(const Duration(minutes: 5), () {
@@ -2050,7 +2066,7 @@ class VoiceRoomController extends ChangeNotifier {
     _safeNotify();
     if (!_currentCall(generation)) return;
     unawaited(_syncRecoveryNotification());
-    if (reason == 'sdk_timeout' || reason == 'media_absent') {
+    if (reason == 'sdk_timeout' || reason == 'media_absent' || reason == 'mic_stalled') {
       // We took over a transport that the SDK still thinks is alive. Stop
       // that retry loop before it can publish a stale microphone track.
       await _closeLostTransport();
@@ -2242,7 +2258,7 @@ class VoiceRoomController extends ChangeNotifier {
     }
   }
 
-  Future<void> _recoverMissingMicrophone() async {
+  Future<void> _recoverMissingMicrophone(MicRecoveryRequest request) async {
     final generation = _audioSession;
     final revision = _micRevision;
     bool eligible() =>
@@ -2260,7 +2276,32 @@ class VoiceRoomController extends ChangeNotifier {
       // instead of silently capturing from another input.
       if (_windowsAudio != null) await refreshAudioDevices();
       if (!eligible() || revision != _micRevision) return;
+      final issue=request.issue;
+      if(issue!=null){
+        if(_micRepairWindow==null || _micRepairWindow!.elapsed>=const Duration(seconds:90)){
+          _micRepairs=0;
+          _micRepairWindow=Stopwatch()..start();
+        }
+        if(_micRepairs>=2){
+          _microphoneError='语音仍未发出，请检查麦克风，或退出后重新加入。';
+          _safeNotify();
+          return;
+        }
+        if(request.confirm?.call()!=true)return;
+        _waitingForSender=issue;
+        _micRepairs++;
+        Diagnostics.event('audio.issue',{'phase':'attempt','reason':issue.name,'attempt':_micRepairs},level:'warn');
+        if(_micRepairs==2){
+          await _handleUnexpectedLiveKitDisconnect(const LiveKitDisconnectInfo(reasonName:'micStalled'));
+          return;
+        }
+      }
       await _applyMicPolicyToLiveKit(forceRestartTrack: true);
+      if(issue!=null && eligible() && _microphoneError!=null && _micRepairs<2){
+        _micRepairs=2;
+        await _handleUnexpectedLiveKitDisconnect(const LiveKitDisconnectInfo(reasonName:'micStalled'));
+        return;
+      }
       if (!_currentCall(generation)) return;
       _safeNotify();
     } finally {
@@ -2275,6 +2316,7 @@ class VoiceRoomController extends ChangeNotifier {
       return;
     }
     final enabled = isMicActivelyPublishing;
+    if(!enabled)_waitingForSender=null;
     if (!enabled || forceRestartTrack) {
       _micRunning = false;
       _syncMicFeedback();

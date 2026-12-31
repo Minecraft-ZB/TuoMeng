@@ -1,5 +1,7 @@
 #include "microphone_gain.h"
 
+#include <atomic>
+
 #include "microphone_gain_filter.h"
 #include "microphone_activity.h"
 #include "playback_suppression.h"
@@ -28,7 +30,10 @@ class CaptureGain final : public libwebrtc::RTCAudioProcessing::CustomProcessing
   void Process(int, int frames, int capacity, float* buffer) override {
     const bool far_only = mono_ && tuomeng::SuppressPlayback(frames, capacity, buffer);
     filter.Process(frames, capacity, buffer, far_only);
-    if (mono_) activity.Measure(frames, capacity, buffer);
+    if (mono_ && activity.Measure(frames, capacity, buffer))
+      voiced.fetch_add(1u, std::memory_order_relaxed);
+    if (frames > 0 && frames <= capacity && buffer)
+      frames_seen.fetch_add(1u, std::memory_order_relaxed);
   }
   void Reset(int) override {
     tuomeng::ResetPlaybackAnalysis();
@@ -38,6 +43,8 @@ class CaptureGain final : public libwebrtc::RTCAudioProcessing::CustomProcessing
 
   tuomeng::MicrophoneGainFilter filter;
   tuomeng::MicrophoneActivity activity;
+  // Only keep callback counts. Never retain samples or peak values here.
+  std::atomic<uint32_t> frames_seen{0}, voiced{0};
   bool mono_ = false;
 };
 
@@ -70,6 +77,13 @@ bool EnableMicrophoneActivity(bool enabled) {
   if (enabled && !AttachMicrophoneProcessing()) return false;
   capture.activity.Enable(enabled);
   return true;
+}
+
+int64_t MicrophoneCapturePulse() {
+  if (!attached) return -1;
+  const auto frames = capture.frames_seen.load(std::memory_order_relaxed);
+  const auto voiced = capture.voiced.load(std::memory_order_relaxed);
+  return (static_cast<int64_t>(voiced & 0x7fffffffu) << 32) | frames;
 }
 
 int TakeMicrophoneActivity() { return capture.activity.Take(); }

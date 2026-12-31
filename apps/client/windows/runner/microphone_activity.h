@@ -25,20 +25,21 @@ class MicrophoneActivity {
   }
 
   // WebRTC capture thread. No value (-1) is distinct from silence (0).
-  void Measure(int frames, int capacity, const float* samples) {
+  bool Measure(int frames, int capacity, const float* samples) {
     auto previous = state_.load();
     if (!(previous & kEnabled) || !samples || frames <= 0 || frames > capacity)
-      return;
+      return false;
     double energy = 0;
     for (int i = 0; i < frames; ++i) {
       const double sample = samples[i];
       energy += sample * sample;
     }
     const double rms = std::sqrt(energy / frames);
-    if (!std::isfinite(rms)) return;
+    if (!std::isfinite(rms)) return false;
     const auto level = static_cast<uint32_t>(rms > 32767 ? 32767 : rms) + 1u;
-    if (level <= (previous & kLevel)) return;
-    state_.compare_exchange_strong(previous, (previous & ~kLevel) | level);
+    if (level > (previous & kLevel))
+      state_.compare_exchange_strong(previous, (previous & ~kLevel) | level);
+    return rms >= 459.0;
   }
 
  private:

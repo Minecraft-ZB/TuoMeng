@@ -174,6 +174,10 @@ final _enums = <String, Set<String>>{
   'reason': {
     'signal',
     'media_absent',
+    'capture',
+    'sender',
+    'noPackets',
+    'mic_stalled',
     'sdk_timeout',
     'sdk_recover',
     'sdk_disconnect',

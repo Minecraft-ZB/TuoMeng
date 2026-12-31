@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:typed_data';
 
+import 'package:crypto/crypto.dart';
+
 import 'api_client.dart';
 import 'models.dart';
 import 'portraits.dart';
@@ -179,6 +181,9 @@ class SpaceClient {
   final TuoMengApiClient _api;
   final String _server, _token;
   final String id, name;
+  String imageScope(String account, String channel) => sha256
+      .convert(utf8.encode(jsonEncode([_server, account, id, channel])))
+      .toString();
   String get _path => 'spaces/${Uri.encodeComponent(id)}';
   String _channel(String channel) =>
       '$_path/channels/${Uri.encodeComponent(channel)}';

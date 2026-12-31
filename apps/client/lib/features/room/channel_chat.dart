@@ -34,6 +34,7 @@ class ChannelChat extends StatefulWidget {
 }
 
 class _ChannelChatState extends State<ChannelChat> {
+  late ChannelImages _images;
   final _messages = SplayTreeMap<int, SpaceMessage>();
   final _text = TextEditingController();
   final _focus = FocusNode();
@@ -53,6 +54,7 @@ class _ChannelChatState extends State<ChannelChat> {
   @override
   void initState() {
     super.initState();
+    _images = ChannelImages(widget.client, widget.channel, widget.self);
     unawaited(_refresh());
     _timer = Timer.periodic(
       const Duration(seconds: 2),
@@ -63,6 +65,7 @@ class _ChannelChatState extends State<ChannelChat> {
   @override
   void dispose() {
     _timer?.cancel();
+    _images.dispose();
     _clearFiles();
     _text.dispose();
     _focus.dispose();
@@ -74,6 +77,7 @@ class _ChannelChatState extends State<ChannelChat> {
     if (e is! ApiException || ![401, 403, 404].contains(e.statusCode)) {
       return false;
     }
+    _images.dispose(denied: true);
     _messages.clear();
     _dragRows = null;
     _dragPointer = null;
@@ -94,6 +98,7 @@ class _ChannelChatState extends State<ChannelChat> {
     } else {
       _polling = true;
     }
+    final scope = _images;
     final initial = _lastReceived == null;
     final after = older ? null : _lastReceived;
     try {
@@ -102,7 +107,7 @@ class _ChannelChatState extends State<ChannelChat> {
         before: older ? _messages.firstKey() : null,
         after: after,
       );
-      if (!mounted || _denied) return;
+      if (!mounted || _denied || !identical(scope, _images)) return;
       for (final m in page.messages) {
         _messages[m.id] = m;
       }
@@ -125,9 +130,11 @@ class _ChannelChatState extends State<ChannelChat> {
       }
       _refreshError = null;
     } catch (e) {
-      if (mounted && !_lost(e)) _refreshError = '消息同步失败，正在重试';
+      if (mounted && identical(scope, _images) && !_lost(e)) {
+        _refreshError = '消息同步失败，正在重试';
+      }
     } finally {
-      if (mounted) {
+      if (mounted && identical(scope, _images)) {
         setState(() {
           if (older) {
             _older = false;
@@ -158,11 +165,26 @@ class _ChannelChatState extends State<ChannelChat> {
   @override
   void didUpdateWidget(ChannelChat oldWidget) {
     super.didUpdateWidget(oldWidget);
+    // A renewed login can replace the client while the same channel is open.
+    _images.client = widget.client;
     // Workspace normally keys this state by account/server/channel. Also
     // protect embedded uses when a channel changes during a native read.
     if (oldWidget.channel != widget.channel ||
         oldWidget.self != widget.self ||
         oldWidget.client.id != widget.client.id) {
+      _images.dispose();
+      _images = ChannelImages(widget.client, widget.channel, widget.self);
+      _messages.clear();
+      _dragRows = null;
+      _dragPointer = null;
+      _lastReceived = null;
+      _denied = _more = _done = _muted = _older = _polling = false;
+      _timer?.cancel();
+      _timer = Timer.periodic(
+        const Duration(seconds: 2),
+        (_) => unawaited(_refresh()),
+      );
+      unawaited(_refresh());
       _draftGeneration++;
       _text.clear();
       _clearFiles();
@@ -558,6 +580,7 @@ class _ChannelChatState extends State<ChannelChat> {
                     if (m.file case final file?)
                       SharedFileTile(
                         key: ValueKey(file.id),
+                        images: _images,
                         client: widget.client,
                         channel: widget.channel,
                         file: file,

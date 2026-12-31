@@ -59,6 +59,21 @@ class LiveKitMicrophone {
 
   bool get _allowed => !_closed && _requested && (canEnable?.call() ?? true);
 
+  // Require the same currently enabled track even after a pending device
+  // refresh. A stall needs a fresh RTP sender, not only another capture input.
+  bool prepareRepublish(lk.LocalAudioTrack expected) {
+    if (_applying ||
+        !_allowed ||
+        !identical(expected, _track) ||
+        expected.muted ||
+        !expected.isActive ||
+        !expected.mediaStreamTrack.enabled) {
+      return false;
+    }
+    _detached = expected;
+    return true;
+  }
+
   // Silence is normal with DTX. Check the publication and native sender,
   // never a quiet speaker, a low bitrate or an unavailable statistics sample.
   Future<bool?> needsRecovery() async {

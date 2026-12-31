@@ -7,6 +7,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:tuomeng/core/api_client.dart';
 import 'package:tuomeng/core/livekit_adapter.dart';
+import 'package:tuomeng/core/microphone_flow.dart';
 import 'package:tuomeng/core/mic_policy.dart';
 import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/profile_store.dart';
@@ -173,14 +174,14 @@ class _WindowsBridge extends _ControllableBridge
 }
 
 class _FakeLiveKitAdapter implements LiveKitAdapter, MicrophoneHealthSource {
-  final recovery = StreamController<void>.broadcast();
+  final recovery = StreamController<MicRecoveryRequest>.broadcast();
   final initialMics = <bool>[];
   final connectedTokens = <String>[];
   final micUpdates = <({bool enabled, bool forced})>[];
   Future<void> Function()? duringConnect;
 
   @override
-  Stream<void> get microphoneRecoveryStream => recovery.stream;
+  Stream<MicRecoveryRequest> get microphoneRecoveryStream => recovery.stream;
 
   final StreamController<Set<String>> speakers =
       StreamController<Set<String>>.broadcast();
@@ -911,10 +912,47 @@ void main() {
       expect(adapter.initialMics, [false]);
       expect(adapter.micUpdates.last.enabled, isTrue);
       adapter.micUpdates.clear();
-      adapter.recovery.add(null);
+      adapter.recovery.add(const MicRecoveryRequest.detached());
       await Future<void>.delayed(Duration.zero);
       expect(adapter.micUpdates, contains((enabled: true, forced: true)));
     });
+
+    for(final os in ['windows','android']){
+      testWidgets('$os sender stall repairs mic first, renews only on repeated failure and preserves mute',(tester)async{
+        int renewed=0;
+        final env=await createJoinedController(
+          platform:os=='windows'?_WindowsBridge():_MobileBridge('android'),
+          onRenew:()async{renewed++;},
+        );
+        final room=env.controller;
+        addTearDown(()async{room.dispose();await env.bridge.dispose();});
+        if(room.isManualMuted)await room.setManualMuted(false);
+        await tester.pump();
+        expect(room.isMicActivelyPublishing,true);
+        final adapter=env.liveKit;
+        adapter.micUpdates.clear();
+        adapter.recovery.add(MicRecoveryRequest.frozen(MicFlowIssue.sender,()=>false));
+        await tester.pump();
+        expect(adapter.micUpdates.where((r)=>r.forced),isEmpty);
+        void failSender()=>adapter.recovery.add(MicRecoveryRequest.frozen(MicFlowIssue.sender,()=>true));
+        failSender();
+        await tester.pump();
+        expect(adapter.micUpdates,contains((enabled:true,forced:true)));
+        expect(renewed,0);
+        failSender();
+        await tester.pump();
+        expect(room.connectionPhase,RoomConnectionPhase.reconnecting);
+        await room.setManualMuted(true);
+        adapter.micEnabledHistory.clear();
+        await tester.pump(const Duration(seconds:1));
+        expect(renewed,1);
+        expect(room.connectionPhase,RoomConnectionPhase.connected);
+        expect(adapter.micEnabledHistory,isNot(contains(true)));
+        expect(room.isManualMuted,true);
+        await room.leaveRoom();
+        await tester.pump(const Duration(seconds:4));
+      });
+    }
 
     for (final mode in ['manual mute', 'idle PTT', 'deafened', 'host muted']) {
       test('a microphone health event never starts audio during $mode', () async {
@@ -939,7 +977,8 @@ void main() {
         }
         expect(room.isMicActivelyPublishing, isFalse);
         adapter.micEnabledHistory.clear();
-        adapter.recovery.add(null);
+        adapter.recovery.add(const MicRecoveryRequest.detached());
+        adapter.recovery.add(MicRecoveryRequest.frozen(MicFlowIssue.capture,()=>fail('muted repair')));
         await Future<void>.delayed(Duration.zero);
         expect(adapter.micEnabledHistory, isNot(contains(true)));
         expect(room.isMicActivelyPublishing, isFalse);
@@ -961,7 +1000,7 @@ void main() {
       await Future<void>.delayed(Duration.zero);
       expect(env.controller.isPttTransmitting, isTrue);
       env.liveKit.micUpdates.clear();
-      env.liveKit.recovery.add(null);
+      env.liveKit.recovery.add(const MicRecoveryRequest.detached());
       await Future<void>.delayed(Duration.zero);
       expect(env.liveKit.micUpdates, isEmpty);
     });

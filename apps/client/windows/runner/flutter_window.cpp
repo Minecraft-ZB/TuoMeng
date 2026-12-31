@@ -124,6 +124,10 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     result->Success(Value(EnableMicrophoneActivity(*enabled)));
     return;
   }
+  if (call.method_name() == "microphoneCapturePulse") {
+    result->Success(Value(MicrophoneCapturePulse()));
+    return;
+  }
   if (call.method_name() == "takeMicrophoneActivity") {
     result->Success(Value(TakeMicrophoneActivity()));
     return;

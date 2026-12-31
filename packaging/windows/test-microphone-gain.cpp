@@ -15,9 +15,9 @@ int main() {
   meter.Measure(4, 4, nullptr);
   meter.Measure(5, 4, speech);
   assert(meter.Take() == -1);
-  meter.Measure(4, 4, quiet);
+  assert(!meter.Measure(4, 4, quiet));
   assert(meter.Take() == 0);
-  meter.Measure(4, 4, speech);
+  assert(meter.Measure(4, 4, speech));
   meter.Measure(4, 4, quiet);
   assert(meter.Take() == 1280);
   assert(meter.Take() == -1);
