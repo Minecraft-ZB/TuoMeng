@@ -5,6 +5,8 @@ import '../../core/portraits.dart';
 import '../../core/room_controller.dart';
 import '../dream_ui.dart';
 
+const _missingPing = '暂时没有延迟数据，灰色不代表掉线。互看延迟需要双方都使用托梦 0.3.1 或更新版本。';
+
 /// Room-only RTT, never a guess based on a different listener's connection.
 class VoicePing extends StatelessWidget {
   const VoicePing({super.key, required this.rttMs});
@@ -29,7 +31,7 @@ class VoicePing extends StatelessWidget {
       Color(0xffffc467),
       Color(0xff55dc9a),
     ][bars];
-    final caption = ms == null ? '暂时没有这位成员的延迟数据' : '到语音服务器往返 $ms 毫秒';
+    final caption = ms == null ? _missingPing : '到语音服务器往返 $ms 毫秒';
     return Tooltip(
       message: caption,
       child: Semantics(
@@ -129,6 +131,18 @@ Future<void> showVoiceVolume(
                     VoicePing(rttMs: current.rttMs),
                   ],
                 ),
+                if (!current.isLocal && current.rttMs == null)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 8),
+                    child: Text(
+                      _missingPing,
+                      style: TextStyle(
+                        color: moonlight,
+                        fontSize: 12,
+                        height: 1.5,
+                      ),
+                    ),
+                  ),
                 const SizedBox(height: 16),
                 if (!current.isLocal || room.bridge.platformName == 'windows')
                   RoomVolume(controller: room, member: current),

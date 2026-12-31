@@ -102,7 +102,7 @@ class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
   Future<void> toggleDeafen() async {}
   @override
   List<RoomMemberView> members = [];
-  void roster({bool rejoined = false}) {
+  void roster({bool rejoined = false, bool waiting = false}) {
     members = [
       for (final id in ['b', rejoined ? 'replacement' : 'a'])
         RoomMemberView(
@@ -116,7 +116,7 @@ class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
           isDeafened: false,
           inputMode: VoiceInputMode.vad,
           volume: 1,
-          rttMs: id == 'b' ? 42.6 : 0.8,
+          rttMs: waiting ? null : (id == 'b' ? 42.6 : 0.8),
         ),
     ];
     notifyListeners();
@@ -124,6 +124,34 @@ class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
 }
 
 void main() {
+  testWidgets('missing ping explains compatibility until a report arrives', (
+    t,
+  ) async {
+    t.view.physicalSize = const Size(320, 560);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final room = _Call()..roster(waiting: true);
+    await t.pumpWidget(const MaterialApp(home: Scaffold()));
+    final dialog = showVoiceVolume(
+      t.element(find.byType(Scaffold)),
+      room,
+      room.members.first,
+    );
+    await t.pumpAndSettle();
+    expect(find.textContaining('0.3.1'), findsOneWidget);
+    expect(find.byTooltip(RegExp('灰色不代表掉线')), findsOneWidget);
+    expect(find.text('—'), findsOneWidget);
+    room.roster();
+    await t.pumpAndSettle();
+    expect(find.textContaining('0.3.1'), findsNothing);
+    expect(find.text('43 ms'), findsOneWidget);
+    await t.tap(find.text('完成'));
+    await t.pumpAndSettle();
+    await dialog;
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets(
     'only adjacent posts from the same account, name and day within five minutes share an avatar',
     (t) async {
