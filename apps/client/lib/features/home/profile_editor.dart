@@ -34,7 +34,7 @@ Future<Uint8List?> choosePortrait() async {
   );
   if (file == null) return null;
   final length = await file.length();
-  if (length <= 0 || length > TuoMengApiClient.attachmentLimit) {
+  if (length <= 0 || length > TuoMengApiClient.avatarLimit) {
     throw const FormatException('请选择一张不超过 10 MB 的图片。');
   }
   final bytes = await file.readAsBytes();

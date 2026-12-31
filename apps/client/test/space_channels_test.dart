@@ -118,7 +118,7 @@ void main() {
     await tester.tap(find.byKey(const Key('chat_send_button')));
     await tester.pumpAndSettle();
     expect(api.paths[1], path);
-    expect(api.bodies[1], {'text': '消息12'});
+    expect(api.bodies[1], {'text': ' 消息12 '});
     expect(api.paths.last, '$path?limit=50&after=10');
     expect(_text(11), findsOneWidget);
     expect(_text(12), findsOneWidget);

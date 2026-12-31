@@ -2,34 +2,63 @@ import 'dart:convert';
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
-import '../../core/api_client.dart';
+import 'package:file_selector/file_selector.dart';
 
-/// Clipboard access is user-initiated only. Nothing is polled or persisted.
+/// Clipboard access is user-initiated only. Native drafts live only until removal, sending or channel exit.
 /// Never turn plain text paths, links or URI strings into file reads.
 class ChatAttachment {
-  const ChatAttachment(this.name, this.bytes);
+  ChatAttachment(this.name, Uint8List data)
+    : bytes = data,
+      length = data.length,
+      picked = null,
+      native = null;
+  ChatAttachment.source(this.name, this.length, {this.picked, this.native})
+    : bytes = null;
   final String name;
-  final Uint8List bytes;
-  static const maxFiles = 5;
-  static const maxTotal = 20 * 1024 * 1024;
+  final int length;
+  final Uint8List? bytes;
+  final XFile? picked;
+  final String? native;
+
+  Stream<List<int>> openRead() async* {
+    if (picked != null) {
+      yield* picked!.openRead();
+    } else if (native != null) {
+      var offset = 0;
+      while (offset < length) {
+        final chunk = await _channel.invokeMethod<Uint8List>('readPart', {
+          'id': native,
+          'offset': offset,
+        });
+        if (chunk == null || chunk.isEmpty || offset + chunk.length > length) {
+          throw const FormatException('未能完整读取附件，请重新粘贴。');
+        }
+        yield chunk;
+        offset += chunk.length;
+      }
+    } else {
+      yield bytes!;
+    }
+  }
+
+  Future<void> release() async {
+    if (native == null) return;
+    try {
+      await _channel.invokeMethod<void>('release', native);
+    } on PlatformException {
+      // The native owner also releases remaining drafts on detach.
+    }
+  }
+
   static const _channel = MethodChannel('tuomeng/chat_clipboard');
 
   static List<ChatAttachment> validate(
     List<ChatAttachment> current,
     List<ChatAttachment> additions,
   ) {
-    if (current.length + additions.length > maxFiles) {
-      throw const FormatException('一次最多发送 5 个附件。');
-    }
     final sanitized = <ChatAttachment>[];
-    var total = current.fold<int>(0, (n, f) => n + f.bytes.length);
     for (final item in additions) {
-      if (item.bytes.isEmpty ||
-          item.bytes.length > TuoMengApiClient.attachmentLimit) {
-        throw const FormatException('附件不能为空，每个文件最大 10 MB。');
-      }
-      total += item.bytes.length;
-      if (total > maxTotal) throw const FormatException('待发送附件合计不能超过 20 MB。');
+      if (item.length <= 0) throw const FormatException('附件不能为空。');
       var filename = p.windows
           .basename(item.name)
           .replaceAll(
@@ -46,9 +75,30 @@ class ChatAttachment {
         filename = '_$filename';
       }
       if (utf8.encode(filename).length > 240) {
-        throw const FormatException('文件名太长，请缩短后再发送。');
+        var ext = p.extension(filename);
+        if (utf8.encode(ext).length > 40) ext = '';
+        final head = StringBuffer();
+        var size = utf8.encode(ext).length;
+        for (final rune in filename.runes) {
+          final char = String.fromCharCode(rune);
+          size += utf8.encode(char).length;
+          if (size > 240) break;
+          head.write(char);
+        }
+        filename =
+            '${head.toString().trimRight().replaceFirst(RegExp(r'[. ]+$'), '')}$ext';
+        if (filename.isEmpty) filename = '附件';
       }
-      sanitized.add(ChatAttachment(filename, item.bytes));
+      sanitized.add(
+        item.bytes != null
+            ? ChatAttachment(filename, item.bytes!)
+            : ChatAttachment.source(
+                filename,
+                item.length,
+                picked: item.picked,
+                native: item.native,
+              ),
+      );
     }
     return sanitized;
   }
@@ -68,6 +118,12 @@ class ChatAttachment {
           switch (item) {
             {'name': final String name, 'bytes': final Uint8List bytes} =>
               ChatAttachment(name, bytes),
+            {
+              'name': final String name,
+              'native': final String id,
+              'size': final int size,
+            } =>
+              ChatAttachment.source(name, size, native: id),
             _ => throw const FormatException('未能读取附件，请用左侧加号选择文件。'),
           },
       ];
@@ -76,8 +132,8 @@ class ChatAttachment {
       return const [];
     } on PlatformException catch (e) {
       throw FormatException(switch (e.code) {
-        'too_large' => '附件大小超过限制，每个最大 10 MB，合计最大 20 MB。',
-        'too_many' => '一次最多粘贴 5 个文件。',
+        'too_large' => '截图占用内存过大，请改用加号发送原文件。',
+        'storage' => '设备存储空间不足，无法暂存剪贴板文件。',
         'unsupported' => '暂不支持粘贴这种内容，请使用左侧加号选择文件。',
         _ => '暂时无法读取剪贴板，请重新复制或用左侧加号选择文件。',
       });

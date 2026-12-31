@@ -242,7 +242,7 @@ void main() {
     await t.tap(find.byKey(const Key('chat_attach_button')));
     await t.pumpAndSettle();
     expect(find.text('发送图片'), findsOneWidget);
-    expect(find.textContaining('10 MB'), findsOneWidget);
+    expect(find.text('发送文件'), findsOneWidget);
     await t.tapAt(const Offset(700, 500));
     await t.pumpAndSettle();
     expect(find.text('未发草稿'), findsOneWidget);

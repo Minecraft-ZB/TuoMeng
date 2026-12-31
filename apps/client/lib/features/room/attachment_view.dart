@@ -8,16 +8,25 @@ import 'dart:ui' as ui;
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart'
+    show Clipboard, ClipboardData, MethodChannel;
 import 'package:path/path.dart' as path;
 
 import '../../core/models.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
+import 'chat_paste.dart';
+
+part 'chat_documents.dart';
 
 const _fileAction = Color(0xffb6b9ff);
 const _fileSurface = Color(0xff202128);
 
-bool get _canSave => Platform.isWindows || Platform.isMacOS || Platform.isLinux;
+bool get _canSave =>
+    Platform.isAndroid ||
+    Platform.isWindows ||
+    Platform.isMacOS ||
+    Platform.isLinux;
 
 // Neither the sender's path nor invisible direction overrides should reach
 // the system's Save As dialog. Only the user-selected path is written.
@@ -127,7 +136,7 @@ class _SharedFileTileState extends State<SharedFileTile> {
     _thumb = null;
     _unavailable = false;
     final source = widget;
-    if (!source.file.image) return;
+    if (!source.file.image || !_inlineImage(source.file)) return;
     _ImageQueue.add(() async {
       if (!mounted || revision != _request) return;
       try {
@@ -181,22 +190,30 @@ class _SharedFileTileState extends State<SharedFileTile> {
     });
     try {
       if (preview) {
-        final data = await source.client.download(source.channel, source.file);
-        if (!mounted || !_sameFile(source)) return;
-        final save = await showDialog<bool>(
-          context: context,
-          builder: (_) => _Preview(file: source.file, data: data),
-        );
+        bool? save;
+        if (source.file.text &&
+            (source.file.longMessage || source.file.bytes > 128 * 1024)) {
+          save = await showDialog<bool>(
+            context: context,
+            builder: (_) =>
+                _TextDocument(source: source, active: () => _sameFile(source)),
+          );
+        } else {
+          final data = await source.client.download(
+            source.channel,
+            source.file,
+          );
+          if (!mounted || !_sameFile(source)) return;
+          save = await showDialog<bool>(
+            context: context,
+            builder: (_) => _Preview(file: source.file, data: data),
+          );
+        }
         if (save != true || !_sameFile(source)) return;
       }
-      final target = await getSaveLocation(suggestedName: name);
-      if (target == null || !_sameFile(source)) return;
-      // A preview is not an authorization to download again. Membership
-      // may have changed while the preview or system dialog was open.
-      final bytes = await source.client.download(source.channel, source.file);
-      if (!_sameFile(source)) return;
-      await File(target.path).writeAsBytes(bytes, flush: true);
-      if (_sameFile(source)) _saved = true;
+      // Membership is checked again, even after a successful preview.
+      final saved = await _saveDocument(source, name, () => _sameFile(source));
+      if (_sameFile(source)) _saved = saved;
     } catch (e) {
       if (_sameFile(source)) {
         if (e is ApiException && [401, 403, 404].contains(e.statusCode)) {
@@ -289,11 +306,11 @@ class _SharedFileTileState extends State<SharedFileTile> {
     final links = Wrap(
       spacing: 2,
       children: [
-        if (file.image || file.text)
+        if (_inlineImage(file) || file.text)
           TextButton(
             style: actions,
             onPressed: _busy ? null : () => _open(preview: true),
-            child: const Text('预览'),
+            child: Text(file.longMessage ? '展开全文' : '预览'),
           ),
         if (_canSave)
           TextButton.icon(
@@ -330,7 +347,9 @@ class _SharedFileTileState extends State<SharedFileTile> {
           mainAxisSize: MainAxisSize.min,
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
-            if (file.image) ...[
+            if (file.longMessage)
+              links
+            else if (_inlineImage(file)) ...[
               _picture(name),
               LayoutBuilder(
                 builder: (_, box) {
@@ -437,9 +456,8 @@ class _SharedFileTileState extends State<SharedFileTile> {
 /// A pasted screenshot is held only by the draft. Reuse the same bounded
 /// decoder as received attachments and release it immediately on removal.
 class DraftThumbnail extends StatefulWidget {
-  const DraftThumbnail({super.key, required this.data, required this.name});
-  final Uint8List data;
-  final String name;
+  const DraftThumbnail({super.key, required this.attachment});
+  final ChatAttachment attachment;
   @override
   State<DraftThumbnail> createState() => _DraftThumbnailState();
 }
@@ -450,15 +468,24 @@ class _DraftThumbnailState extends State<DraftThumbnail> {
   void initState() {
     super.initState();
     if (!RegExp(
-      r'\.(png|jpe?g|gif|bmp|webp|avif|heic)$',
-      caseSensitive: false,
-    ).hasMatch(widget.name)) {
+          r'\.(png|jpe?g|gif|bmp|webp|avif|heic)$',
+          caseSensitive: false,
+        ).hasMatch(widget.attachment.name) ||
+        widget.attachment.length > 16 * 1024 * 1024) {
       return;
     }
     _ImageQueue.add(() async {
       if (!mounted) return;
       try {
-        final frame = await _firstFrame(widget.data, 112);
+        final attachment = widget.attachment;
+        final bytes = BytesBuilder(copy: false);
+        await for (final block in attachment.openRead()) {
+          if (!mounted || bytes.length + block.length > attachment.length) {
+            return;
+          }
+          bytes.add(block);
+        }
+        final frame = await _firstFrame(bytes.takeBytes(), 112);
         if (!mounted) {
           frame.image.dispose();
           return;
@@ -504,7 +531,7 @@ class _Preview extends StatefulWidget {
 class _PreviewState extends State<_Preview> {
   ui.Image? _image;
   String? _text, _error;
-  bool _truncated = false, _animated = false;
+  bool _animated = false;
 
   @override
   void initState() {
@@ -515,18 +542,7 @@ class _PreviewState extends State<_Preview> {
       try {
         final value = utf8.decode(widget.data);
         if (value.contains('\x00')) throw const FormatException();
-        // Bound the size of a single selectable paragraph, including logs
-        // and minified JSON. Saving always uses the complete original.
-        const limit = 32000;
-        _truncated = value.length > limit;
-        if (_truncated) {
-          // Never split a UTF-16 surrogate pair at the preview boundary.
-          final last = value.codeUnitAt(limit - 1);
-          final end = last >= 0xd800 && last <= 0xdbff ? limit - 1 : limit;
-          _text = value.substring(0, end);
-        } else {
-          _text = value;
-        }
+        _text = value;
       } on FormatException {
         _error = '无法按 UTF-8 文本预览此文件。';
       }
@@ -583,9 +599,7 @@ class _PreviewState extends State<_Preview> {
 
   @override
   Widget build(BuildContext context) {
-    final hint = _truncated
-        ? '仅显示开头部分'
-        : _image != null
+    final hint = _image != null
         ? (_animated ? '仅预览首帧 · 滚轮或双指缩放' : '滚轮或双指缩放')
         : widget.file.size;
     return Dialog(
@@ -635,6 +649,11 @@ class _PreviewState extends State<_Preview> {
                       ),
                     ),
                   ),
+                  if (_text != null)
+                    TextButton(
+                      onPressed: () => _copyText(context, _text!),
+                      child: const Text('复制全文'),
+                    ),
                   if (_canSave)
                     TextButton.icon(
                       onPressed: () => Navigator.pop(context, true),

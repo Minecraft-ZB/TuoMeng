@@ -8,6 +8,8 @@ import 'package:http/http.dart' as http;
 import 'direct_network.dart';
 import 'models.dart';
 
+part 'chat_transfer.dart';
+
 /// 托梦房间、邀请、短期凭证与房主管控 HTTP API 客户端（严格对齐 `docs/protocol-v1.md` 第 3 节）。
 class TuoMengApiClient {
   TuoMengApiClient({
@@ -49,7 +51,7 @@ class TuoMengApiClient {
     );
   }
 
-  static const attachmentLimit = 10 * 1024 * 1024;
+  static const avatarLimit = 10 * 1024 * 1024;
 
   Future<Uint8List> spaceFile(String server, String path, String token, {
     String? name,
@@ -60,7 +62,7 @@ class TuoMengApiClient {
       ..followRedirects = false
       ..headers['Authorization'] = 'Bearer $token';
     if (bytes != null) {
-      if (bytes.isEmpty || bytes.length > attachmentLimit || name == null) {
+      if (bytes.isEmpty || bytes.length > avatarLimit || name == null) {
         throw const FormatException('请选择 10 MB 以内的非空文件');
       }
       request.headers['X-File-Name'] = Uri.encodeComponent(name);
@@ -71,7 +73,7 @@ class TuoMengApiClient {
     final response = await _http.send(request).timeout(timeout);
     final output = BytesBuilder(copy: false);
     await for (final chunk in response.stream.timeout(timeout)) {
-      if (output.length + chunk.length > attachmentLimit) {
+      if (output.length + chunk.length > avatarLimit) {
         throw const FormatException('文件超过 10 MB');
       }
       output.add(chunk);

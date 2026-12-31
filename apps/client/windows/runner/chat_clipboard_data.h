@@ -7,16 +7,12 @@
 
 namespace tuomeng::paste {
 
-constexpr size_t kFileBytes = 10 * 1024 * 1024;
-constexpr size_t kTotalBytes = 20 * 1024 * 1024;
-constexpr size_t kFileCount = 5;
+// Only clipboard bitmap conversion needs a memory ceiling. Files stream from
+// disk and use 64-bit offsets, independent of the number of pending drafts.
 constexpr size_t kPixels = 24 * 1024 * 1024;
-
-inline const char* CheckSize(size_t count, size_t total, uint64_t bytes) {
-  if (count >= kFileCount) return "too_many";
-  if (!bytes) return "unsupported";
-  if (bytes > kFileBytes || total > kTotalBytes - bytes) return "too_large";
-  return nullptr;
+constexpr size_t kBitmapBytes = kPixels * 5;
+inline bool ValidFileLength(uint64_t size) {
+  return size > 0 && size <= INT64_MAX;
 }
 
 // Validate the entire local path before making any filesystem query. Reject
@@ -63,7 +59,7 @@ inline const char* PngSize(const uint8_t* p, size_t capacity, size_t& bytes) {
     if (length > capacity - i - 12) return "unsupported";
     const uint32_t kind = Big(p + i + 4);
     i += length + 12;
-    if (i > kFileBytes) return "too_large";
+    if (i > kBitmapBytes) return "too_large";
     if (kind == 0x49444154 && length) data = true;  // IDAT
     if (kind == 0x49454e44 && !length && data) {  // IEND
       bytes = i;

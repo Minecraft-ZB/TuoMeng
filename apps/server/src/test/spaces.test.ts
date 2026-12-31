@@ -711,7 +711,7 @@ test('admin mutes immediately reach media, survive renew and rejoin, and blockin
   assert.ok(!spaces.details(member, id).members.some(m => m.id === guest.id));
 });
 
-test('uploads enforce streaming byte limits, re-check membership, and cascade file removal with history', async t => {
+test('uploads stream beyond former limits, re-check membership, and cascade file removal with history', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
   const { spaces } = setup(db);
@@ -726,7 +726,7 @@ test('uploads enforce streaming byte limits, re-check membership, and cascade fi
     return chat.upload(() => member, id, channelId, req);
   };
   const max = Buffer.alloc(10 * 1024 * 1024);
-  await assert.rejects(upload([max, Buffer.alloc(1)]), { code: 'INVALID_INPUT' });
+  await assert.rejects(upload([]), { code: 'INVALID_INPUT' });
   await assert.rejects(upload((async function* () {
     yield Buffer.from('a');
     await spaces.changeMember(owner, id, { action: 'block', userId: member.id, enabled: true });
@@ -734,10 +734,32 @@ test('uploads enforce streaming byte limits, re-check membership, and cascade fi
   })()), { code: 'PARTICIPANT_KICKED' });
   assert.equal(chat.history(owner, id, channelId, new URLSearchParams()).messages.length, 0);
   await spaces.changeMember(owner, id, { action: 'block', userId: member.id, enabled: false });
-  assert.equal((await upload([max])).attachment?.sizeBytes, max.length);
+  assert.equal((await upload([max, max, Buffer.alloc(1)])).attachment?.sizeBytes, max.length * 2 + 1);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM space_file_parts').get()?.n, 41);
   await spaces.changeChannel(owner, id, { action: 'delete', channelId, confirmHistory: true });
   assert.equal(db.prepare('SELECT count(*) AS n FROM space_files').get()?.n, 0);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM space_file_parts').get()?.n, 0);
   assert.equal(db.prepare('SELECT count(*) AS n FROM space_messages').get()?.n, 0);
+});
+
+test('abandoned parts expire without removing saved files or text', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { spaces } = setup(db);
+  const { id } = spaces.create(owner, '清理');
+  const channel = spaces.details(owner, id).channels.find(c => c.kind === 'text')!.id;
+  const send = (total: number) => {
+    const req = Readable.from([Buffer.alloc(512 * 1024)]) as IncomingMessage;
+    req.headers = { 'x-file-name': 'a.bin', 'x-upload-size': String(total), 'x-upload-offset': '0' };
+    return spaces.chat.receive(() => owner, id, channel, req);
+  };
+  await send(512 * 1024);
+  await send(512 * 1024 + 1);
+  spaces.chat.post(owner, id, channel, '留存');
+  db.exec('UPDATE space_transfers SET touched=1 WHERE touched IS NOT NULL');
+  const restarted = setup(db).spaces;
+  assert.equal(db.prepare('SELECT count(*) AS n FROM space_file_parts').get()?.n, 1);
+  assert.equal(restarted.chat.history(owner, id, channel, new URLSearchParams()).messages.length, 2);
 });
 
 test('media service outage cannot hide a failed disconnect or roll back a persistent restriction', async t => {

@@ -1,12 +1,10 @@
 import 'dart:async';
 import 'dart:collection';
-import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import '../../core/api_client.dart';
 import '../../core/models.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
@@ -65,6 +63,7 @@ class _ChannelChatState extends State<ChannelChat> {
   @override
   void dispose() {
     _timer?.cancel();
+    _clearFiles();
     _text.dispose();
     _focus.dispose();
     _scroll.dispose();
@@ -79,7 +78,7 @@ class _ChannelChatState extends State<ChannelChat> {
     _dragRows = null;
     _dragPointer = null;
     _draftGeneration++;
-    _pending.clear();
+    _clearFiles();
     _text.clear();
     _timer?.cancel();
     _denied = true;
@@ -114,7 +113,7 @@ class _ChannelChatState extends State<ChannelChat> {
         if (_muted != page.textMuted) {
           if (!_muted && page.textMuted) {
             _draftGeneration++;
-            _pending.clear();
+            _clearFiles();
           }
           _muted = page.textMuted;
           _sendError = null;
@@ -142,6 +141,14 @@ class _ChannelChatState extends State<ChannelChat> {
   }
 
   final _pending = <ChatAttachment>[];
+  double? _progress;
+  void _clearFiles() {
+    for (final item in _pending) {
+      unawaited(item.release());
+    }
+    _pending.clear();
+  }
+
   bool _reading = false;
   bool get _editable => mounted && !_denied && !_muted;
   int _draftGeneration = 0;
@@ -158,7 +165,7 @@ class _ChannelChatState extends State<ChannelChat> {
         oldWidget.client.id != widget.client.id) {
       _draftGeneration++;
       _text.clear();
-      _pending.clear();
+      _clearFiles();
       _sendError = null;
     }
   }
@@ -195,8 +202,19 @@ class _ChannelChatState extends State<ChannelChat> {
     });
     try {
       final files = await load();
-      if (!_current(generation) || files.isEmpty) return;
-      _stage(files);
+      if (files.isEmpty) return;
+      var staged = false;
+      try {
+        if (!_current(generation)) return;
+        _stage(files);
+        staged = true;
+      } finally {
+        if (!staged) {
+          for (final item in files) {
+            unawaited(item.release());
+          }
+        }
+      }
     } catch (e) {
       if (_current(generation)) {
         setState(
@@ -228,9 +246,7 @@ class _ChannelChatState extends State<ChannelChat> {
             composing: TextRange.empty,
           )
           .replaced(selection, text);
-      _text.value = LengthLimitingTextInputFormatter(
-        2000,
-      ).formatEditUpdate(old, value);
+      _text.value = value;
       _focus.requestFocus();
       return [];
     });
@@ -257,7 +273,7 @@ class _ChannelChatState extends State<ChannelChat> {
   }
 
   Future<void> _pick(bool image) => _read(() async {
-    final picked = await openFile(
+    final picked = await openFiles(
       acceptedTypeGroups: image
           ? const [
               XTypeGroup(
@@ -269,20 +285,11 @@ class _ChannelChatState extends State<ChannelChat> {
             ]
           : const [],
     );
-    if (picked == null || !_editable) return [];
-    final size = await picked.length();
-    if (size <= 0 || size > TuoMengApiClient.attachmentLimit) {
-      throw const FormatException('请选取不超过 10 MB 的非空文件');
-    }
-    final builder = BytesBuilder(copy: false);
-    await for (final part in picked.openRead()) {
-      if (!_editable) return [];
-      if (builder.length + part.length > TuoMengApiClient.attachmentLimit) {
-        throw const FormatException('文件不能超过 10 MB');
-      }
-      builder.add(part);
-    }
-    return [ChatAttachment(picked.name, builder.takeBytes())];
+    if (!_editable) return [];
+    return [
+      for (final file in picked)
+        ChatAttachment.source(file.name, await file.length(), picked: file),
+    ];
   });
 
   Future<void> _send() async {
@@ -304,19 +311,30 @@ class _ChannelChatState extends State<ChannelChat> {
       // the unsent tail intact, without duplicating earlier files on retry.
       while (_pending.isNotEmpty && _current(generation)) {
         final file = _pending.first;
-        final msg = await widget.client.upload(
-          widget.channel,
-          file.name,
-          file.bytes,
-        );
+        final msg = file.bytes != null && file.length <= 512 * 1024
+            ? await widget.client.upload(widget.channel, file.name, file.bytes!)
+            : await widget.client.uploadStream(
+                widget.channel,
+                file.name,
+                file.openRead(),
+                file.length,
+                active: () => _current(generation),
+                progress: (sent) {
+                  if (_current(generation)) {
+                    setState(() => _progress = sent / file.length);
+                  }
+                },
+              );
         if (!_current(generation)) return;
+        unawaited(file.release());
         setState(() {
           _messages[msg.id] = msg;
           _pending.removeAt(0);
+          _progress = null;
         });
       }
       if (draft.trim().isNotEmpty && _current(generation)) {
-        final msg = await widget.client.post(widget.channel, draft.trim());
+        final msg = await widget.client.post(widget.channel, draft);
         if (!_current(generation)) return;
         _messages[msg.id] = msg;
         if (_text.text == draft) _text.clear();
@@ -330,17 +348,25 @@ class _ChannelChatState extends State<ChannelChat> {
         _sendError = e is FormatException ? e.message : spaceError(e);
       }
     } finally {
-      if (mounted) setState(() => _sending = false);
+      if (mounted) {
+        setState(() {
+          _sending = false;
+          _progress = null;
+        });
+      }
     }
   }
 
   Widget _attachments() => Padding(
     padding: const EdgeInsets.fromLTRB(12, 4, 12, 4),
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        for (final item in _pending)
-          Container(
+    child: SizedBox(
+      height: _pending.length.clamp(1, 3) * 58.0,
+      child: ListView.builder(
+        primary: false,
+        itemCount: _pending.length,
+        itemBuilder: (_, index) {
+          final item = _pending[index];
+          return Container(
             key: ObjectKey(item),
             margin: const EdgeInsets.only(bottom: 3),
             padding: const EdgeInsets.only(left: 7),
@@ -350,7 +376,7 @@ class _ChannelChatState extends State<ChannelChat> {
             ),
             child: Row(
               children: [
-                DraftThumbnail(data: item.bytes, name: item.name),
+                DraftThumbnail(attachment: item),
                 const SizedBox(width: 8),
                 Expanded(
                   child: Column(
@@ -367,7 +393,9 @@ class _ChannelChatState extends State<ChannelChat> {
                         ),
                       ),
                       Text(
-                        '待发送 · ${(item.bytes.length / 1024).ceil()} KB',
+                        _sending && index == 0
+                            ? '正在发送 ${_progress == null ? '' : '${(_progress! * 100).floor()}%'} · 还剩 ${_pending.length} 个'
+                            : '待发送 · ${(item.length / 1024).ceil()} KB',
                         style: const TextStyle(
                           color: workspaceSubtle,
                           fontSize: 11,
@@ -383,13 +411,15 @@ class _ChannelChatState extends State<ChannelChat> {
                       ? null
                       : () => setState(() {
                           _pending.remove(item);
+                          unawaited(item.release());
                           _sendError = null;
                         }),
                 ),
               ],
             ),
-          ),
-      ],
+          );
+        },
+      ),
     ),
   );
 
@@ -509,7 +539,14 @@ class _ChannelChatState extends State<ChannelChat> {
                       ),
                       const SizedBox(height: 3),
                     ],
-                    if (m.text.isNotEmpty)
+                    if (m.file?.longMessage == true)
+                      Text(
+                        m.text,
+                        maxLines: 8,
+                        overflow: TextOverflow.ellipsis,
+                        style: const TextStyle(color: moonlight, height: 1.4),
+                      )
+                    else if (m.text.isNotEmpty)
                       MessageText(
                         m.text,
                         style: TextStyle(
@@ -731,7 +768,7 @@ class _ChannelChatState extends State<ChannelChat> {
                         children: [
                           Icon(Icons.attach_file_rounded, size: 19),
                           SizedBox(width: 10),
-                          Text('发送文件 · 最大 10 MB'),
+                          Text('发送文件'),
                         ],
                       ),
                     ),
@@ -759,7 +796,6 @@ class _ChannelChatState extends State<ChannelChat> {
                         ),
                     controller: _text,
                     focusNode: _focus,
-                    inputFormatters: [LengthLimitingTextInputFormatter(2000)],
                     minLines: 1,
                     maxLines: tiny
                         ? 1
@@ -809,7 +845,7 @@ class _ChannelChatState extends State<ChannelChat> {
                 ),
               if (!compact)
                 IconButton(
-                  tooltip: '发送文件，最大 10 MB',
+                  tooltip: '发送文件',
                   onPressed: maySend ? () => _pick(false) : null,
                   padding: EdgeInsets.zero,
                   constraints: iconBounds,
@@ -882,7 +918,8 @@ class _ChannelChatState extends State<ChannelChat> {
                       if (_pending.isNotEmpty && !_denied && !_muted)
                         _attachments(),
                       if (_sending || _reading)
-                        const LinearProgressIndicator(
+                        LinearProgressIndicator(
+                          value: _progress,
                           minHeight: 2,
                           color: _highlight,
                           backgroundColor: workspaceLine,

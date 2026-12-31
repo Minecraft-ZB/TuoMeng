@@ -128,13 +128,14 @@ class SharedFile {
     'image/webp',
     'image/gif',
   }.contains(mime);
+  bool get longMessage => mime == 'text/plain; charset=utf-8';
   bool get text =>
-      (mime == 'text/plain' ||
-          RegExp(
-            r'\.(txt|log|md|csv|json|yaml|srt|ini|xml)$',
-            caseSensitive: false,
-          ).hasMatch(name)) &&
-      bytes <= 512 * 1024;
+      longMessage ||
+      mime == 'text/plain' ||
+      RegExp(
+        r'\.(txt|log|md|csv|json|yaml|srt|ini|xml)$',
+        caseSensitive: false,
+      ).hasMatch(name);
 }
 
 class SpaceMessage {
@@ -251,32 +252,62 @@ class SpaceClient {
     return HistoryPage(await _call('${_channel(channel)}/messages?$query'));
   }
 
-  Future<SpaceMessage> post(String channel, String text) async => SpaceMessage(
-    await _call('${_channel(channel)}/messages', {'text': text}),
-  );
-  Future<SpaceMessage> upload(
-    String channel,
-    String name,
-    Uint8List bytes,
-  ) async {
-    final raw = await _api.spaceFile(
-      _server,
-      '${_channel(channel)}/files',
-      _token,
-      name: name,
-      bytes: bytes,
+  Future<SpaceMessage> post(String channel, String text) async {
+    if (text.length <= 128 * 1024 &&
+        utf8.encode(jsonEncode({'text': text})).length <= 384 * 1024) {
+      return SpaceMessage(
+        await _call('${_channel(channel)}/messages', {'text': text}),
+      );
+    }
+    final bytes = utf8.encode(text);
+    return SpaceMessage(
+      await _api.sendParts(
+        _server,
+        _channel(channel),
+        _token,
+        Stream.value(bytes),
+        bytes.length,
+      ),
     );
-    return SpaceMessage(jsonDecode(utf8.decode(raw)) as SpaceJson);
   }
 
-  Future<Uint8List> download(String channel, SharedFile file) async {
-    final data = await _api.spaceFile(
+  Future<SpaceMessage> upload(String channel, String name, Uint8List bytes) =>
+      uploadStream(channel, name, Stream.value(bytes), bytes.length);
+
+  Future<SpaceMessage> uploadStream(
+    String channel,
+    String name,
+    Stream<List<int>> input,
+    int length, {
+    bool Function()? active,
+    void Function(int)? progress,
+  }) async => SpaceMessage(
+    await _api.sendParts(
       _server,
-      '${_channel(channel)}/files/${Uri.encodeComponent(file.id)}',
+      _channel(channel),
       _token,
-    );
-    if (data.length != file.bytes) throw const FormatException('文件不完整');
-    return data;
+      input,
+      length,
+      name: name,
+      active: active,
+      progress: progress,
+    ),
+  );
+
+  Stream<List<int>> downloadStream(String channel, SharedFile file) =>
+      _api.chatBytes(
+        _server,
+        '${_channel(channel)}/files/${Uri.encodeComponent(file.id)}',
+        _token,
+        file.bytes,
+      );
+
+  Future<Uint8List> download(String channel, SharedFile file) async {
+    final out = BytesBuilder(copy: false);
+    await for (final data in downloadStream(channel, file)) {
+      out.add(data);
+    }
+    return out.takeBytes();
   }
 
   Future<RoomSessionData> admit(

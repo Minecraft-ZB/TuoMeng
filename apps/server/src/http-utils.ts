@@ -6,14 +6,14 @@ import type { RequestEndpointContext } from './room-service.js';
 
 const MAX_JSON_BODY_BYTES = 16 * 1024;
 
-export async function readJsonBody(req: http.IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJsonBody(req: http.IncomingMessage, maxBytes = MAX_JSON_BODY_BYTES): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let totalBytes = 0;
 
   for await (const chunk of req) {
     const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : (chunk as Buffer);
     totalBytes += buf.length;
-    if (totalBytes > MAX_JSON_BODY_BYTES) {
+    if (totalBytes > maxBytes) {
       throw Errors.invalidInput('请求体过大');
     }
     chunks.push(buf);

@@ -262,9 +262,14 @@
 | `POST /channels` | 房主、管理员可用 `create`、`rename`、`delete` 管理频道。默认大厅不可删。有人通话或待转入时不可删。已有历史时仅房主可传 `confirmHistory: true` 连同历史与附件删除。 |
 | `POST /members` | 以 `userId` 和 `action` 控制成员。`admin` 仅房主可操作。管理员仅能对普通成员执行 `voiceMute`、`textMute`、`block` 或 `move`。移动时传 `channelId`，其余传布尔值 `enabled`。 |
 | `GET /channels/:channelId/messages` | 每页默认 50 条，上限 100 条，按时间从早到晚返回。用 `before` 读旧消息或 `after` 拉增量，不可并用。返回 `messages`、`hasMore`、`textMuted`。 |
-| `POST /channels/:channelId/messages` | 提交 `text`，1 到 2000 字。文字禁言同时禁止发消息和上传附件。 |
-| `POST /channels/:channelId/files` | 文件名经百分号编码写入 `X-File-Name`，请求体为原始字节。单文件非空，最多 10 MiB。成功返回含附件的消息。 |
+| `POST /channels/:channelId/messages` | 提交非空白 `text`，原样保留前后空格和换行。JSON 请求体最多 512 KiB，超长消息走分块传输。文字禁言同时禁止发消息和上传附件。 |
+| `POST /channels/:channelId/files` | 文件名经百分号编码写入 `X-File-Name`，请求体为原始字节。兼容旧版的非空文件，成功返回含附件的消息。 |
+| `POST /channels/:channelId/transfers` | 0.3.8 起传输长文和文件，每块都要登录并有发言权限。全部传完才创建一条消息。 |
 | `GET /channels/:channelId/files/:fileId` | 登录后按频道权限获取原文件。没有公开下载地址。 |
+
+分块使用二进制请求体，`X-Upload-Size` 是总字节数，`X-Upload-Offset` 是本块的起始字节位置。首块从 0 开始，携带文件名 `X-File-Name` 或长消息标志 `X-Chat-Text: 1`。每块 512 KiB，UTF-8 消息遇到跨块字符可提前 1～3 字节断开，末块按实际余量发送。202 返回 `uploadId` 和 `received`，后续请求带上 `X-Upload-Id` 并从服务端确认的位置继续。201 返回唯一一条消息。分块长消息的 `text` 提供开头，`attachment.mimeType` 为 `text/plain; charset=utf-8`，用附件接口取回完整正文。旧版可按附件读取。历史页还按正文总字节数分页，跟随 `hasMore` 继续获取。
+
+未完成的传输仅归原账号、原小队和原频道，空闲 30 分钟后定期清理。上传时保留磁盘余量，服务繁忙时可按 429 返回的 `Retry-After` 重试。下载与发言权限独立检查。附件和长消息分块随原消息删除。
 
 0.3.0 增加以下约定。已有服务器保留原邀请范围、频道和历史，另建一个独立文字频道。按账号去重的累计成员数只从已有成员、权限和聊天记录补录。已离开的名单仅对管理层返回。
 

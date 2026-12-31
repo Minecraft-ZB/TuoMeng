@@ -34,6 +34,7 @@ class MainActivity : FlutterActivity() {
     private lateinit var audioController: TuoMengAudioController
     private lateinit var apkInstaller: TuoMengApkInstaller
     private var network: TuoMengNetwork? = null
+    private var chatSave: ChatSave? = null
     private var chatClipboard: TuoMengChatClipboard? = null
 
     private var methodChannel: MethodChannel? = null
@@ -88,6 +89,7 @@ class MainActivity : FlutterActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         network = TuoMengNetwork(applicationContext, messenger)
         chatClipboard = TuoMengChatClipboard(applicationContext, messenger)
+        chatSave = ChatSave(this, messenger)
         eventChannel = EventChannel(messenger, EVENT_CHANNEL_NAME).apply {
             setStreamHandler(TuoMengEventBridge)
         }
@@ -97,6 +99,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        chatSave?.close()
+        chatSave = null
         chatClipboard?.close()
         chatClipboard = null
         network?.close()
@@ -117,6 +121,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == ChatSave.REQUEST) {
+            chatSave?.selected(if (resultCode == RESULT_OK) data?.data else null)
+            return
+        }
         if (requestCode == TuoMengApkInstaller.REQUEST_INSTALL_PERMISSION) {
             if (::apkInstaller.isInitialized) apkInstaller.onPermissionResult()
             return

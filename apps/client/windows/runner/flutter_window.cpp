@@ -176,6 +176,43 @@ bool FlutterWindow::OnCreate() {
   clipboard_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<Value>& call,
              std::unique_ptr<flutter::MethodResult<Value>> result) {
+        if (call.method_name() == "release") {
+          const auto* id = std::get_if<std::string>(call.arguments());
+          if (id) draft_files_.erase(*id);
+          result->Success();
+          return;
+        }
+        if (call.method_name() == "readPart") {
+          const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+          if (!args || !args->count(Value("id")) || !args->count(Value("offset"))) {
+            result->Error("unavailable", "Missing draft");
+            return;
+          }
+          const auto* key = std::get_if<std::string>(&args->at(Value("id")));
+          const auto item = key ? draft_files_.find(*key) : draft_files_.end();
+          const auto& pos = args->at(Value("offset"));
+          const int64_t offset = std::holds_alternative<int32_t>(pos)
+              ? std::get<int32_t>(pos)
+              : std::holds_alternative<int64_t>(pos) ? std::get<int64_t>(pos) : -1;
+          if (item == draft_files_.end() || offset < 0 || offset >= item->second.size) {
+            result->Error("unavailable", "Draft unavailable");
+            return;
+          }
+          const auto raw = item->second.handle.get();
+          LARGE_INTEGER seek{};
+          seek.QuadPart = offset;
+          const int64_t left = item->second.size - offset;
+          const DWORD size = static_cast<DWORD>(left > 262144 ? 262144 : left);
+          std::vector<uint8_t> block(size);
+          DWORD count = 0;
+          if (!::SetFilePointerEx(raw, seek, nullptr, FILE_BEGIN) ||
+              !::ReadFile(raw, block.data(), size, &count, nullptr) || count != size) {
+            result->Error("unavailable", "Draft read failed");
+            return;
+          }
+          result->Success(Value(std::move(block)));
+          return;
+        }
         if (call.method_name() != "read") {
           result->NotImplemented();
           return;
@@ -211,6 +248,7 @@ void FlutterWindow::OnDestroy() {
     if (clipboard_channel_) {
       clipboard_channel_->SetMethodCallHandler(nullptr);
       clipboard_channel_.reset();
+      draft_files_.clear();
       paste_result_.reset();
       paste_request_.reset();
     }
@@ -252,7 +290,14 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
         for (auto& item : request->files) {
           flutter::EncodableMap entry;
           entry.emplace(Value("name"), Value(std::move(item.name)));
-          entry.emplace(Value("bytes"), Value(std::move(item.bytes)));
+          if (item.handle) {
+            const std::string id = std::to_string(++next_file_);
+            entry.emplace(Value("native"), Value(id));
+            entry.emplace(Value("size"), Value(item.size));
+            draft_files_.emplace(id, std::move(item));
+          } else {
+            entry.emplace(Value("bytes"), Value(std::move(item.bytes)));
+          }
           files.emplace_back(std::move(entry));
         }
         reply->Success(Value(std::move(files)));

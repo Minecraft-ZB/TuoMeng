@@ -41,7 +41,6 @@ const char* SnapshotClipboard(DWORD sequence, Snapshot& snapshot) {
     if (!drop) return "unavailable";
     const UINT count = ::DragQueryFileW(drop, 0xffffffffu, nullptr, 0);
     if (!count) return "unsupported";
-    if (count > kFileCount) return "too_many";
     for (UINT i = 0; i < count; ++i) {
       const UINT n = ::DragQueryFileW(drop, i, nullptr, 0);
       if (!n || n >= 32767) return "unsupported";
@@ -117,12 +116,13 @@ const char* EncodeDib(const Bytes& input, Bytes& output) {
     if (FAILED(frame->WritePixels(1, stride, stride, row.data()))) return "unavailable";
     if (y % 64 == 63) {
       if (FAILED(stream->Stat(&info, STATFLAG_NONAME))) return "unavailable";
-      if (info.cbSize.QuadPart > kFileBytes) return "too_large";
+      if (info.cbSize.QuadPart > kBitmapBytes) return "too_large";
     }
   }
   if (FAILED(frame->Commit()) || FAILED(encoder->Commit()) ||
       FAILED(stream->Stat(&info, STATFLAG_NONAME))) return "unavailable";
-  if (auto err = CheckSize(0, 0, info.cbSize.QuadPart)) return err;
+  if (!info.cbSize.QuadPart) return "unsupported";
+  if (info.cbSize.QuadPart > kBitmapBytes) return "too_large";
   if (FAILED(stream->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr))) return "unavailable";
   output.resize(info.cbSize.LowPart);
   ULONG read = 0;
@@ -134,8 +134,7 @@ const char* EncodeDib(const Bytes& input, Bytes& output) {
   return nullptr;
 }
 
-const char* ReadFileBytes(const std::wstring& path, size_t count,
-                          size_t total, File& file) {
+const char* OpenLocalFile(const std::wstring& path, File& file) {
   if (!LocalPath(path)) return "unsupported";
   const UINT drive = ::GetDriveTypeW(path.substr(0, 3).c_str());
   if (drive != DRIVE_FIXED && drive != DRIVE_REMOVABLE) return "unsupported";
@@ -155,7 +154,7 @@ const char* ReadFileBytes(const std::wstring& path, size_t count,
   const auto name = path.substr(path.rfind(L'\\') + 1);
   const int n = ::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.c_str(),
       -1, nullptr, 0, nullptr, nullptr);
-  if (n <= 1 || n > 241) return "unsupported";
+  if (n <= 1) return "unsupported";
   file.name.resize(static_cast<size_t>(n));
   if (::WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, name.c_str(), -1,
       file.name.data(), n, nullptr, nullptr) != n) return "unsupported";
@@ -163,32 +162,28 @@ const char* ReadFileBytes(const std::wstring& path, size_t count,
   HANDLE raw = ::CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
       OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
   if (raw == INVALID_HANDLE_VALUE) return "unavailable";
-  const std::unique_ptr<void, decltype(&::CloseHandle)> handle(raw, &::CloseHandle);
+  file.handle = std::shared_ptr<void>(raw, [](void* h) { ::CloseHandle(h); });
   BY_HANDLE_FILE_INFORMATION info{};
   if (::GetFileType(raw) != FILE_TYPE_DISK ||
       !::GetFileInformationByHandle(raw, &info)) return "unavailable";
   if (info.dwFileAttributes & (skip | FILE_ATTRIBUTE_DIRECTORY)) return "unsupported";
   const uint64_t bytes = (uint64_t{info.nFileSizeHigh} << 32) | info.nFileSizeLow;
-  if (auto err = CheckSize(count, total, bytes)) return err;
-  file.bytes.resize(info.nFileSizeLow);
-  DWORD read = 0;
-  if (!::ReadFile(raw, file.bytes.data(), info.nFileSizeLow, &read, nullptr) ||
-      read != info.nFileSizeLow) return "unavailable";
+  if (!ValidFileLength(bytes)) return "unsupported";
+  file.size = static_cast<int64_t>(bytes);
   return nullptr;
 }
 
 const char* Collect(Request& request) {
   Snapshot snapshot;
   if (auto err = SnapshotClipboard(request.sequence, snapshot)) return err;
-  size_t total = 0;
   for (const auto& path : snapshot.paths) {
     File file;
-    if (auto err = ReadFileBytes(path, request.files.size(), total, file)) return err;
-    total += file.bytes.size();
+    if (auto err = OpenLocalFile(path, file)) return err;
     request.files.emplace_back(std::move(file));
   }
   if (!snapshot.image.empty()) {
-    File screenshot{"screenshot.png", {}};
+    File screenshot;
+    screenshot.name = "screenshot.png";
     if (snapshot.dib) {
       if (auto err = EncodeDib(snapshot.image, screenshot.bytes)) return err;
     } else {

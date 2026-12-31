@@ -88,12 +88,11 @@ void TestDib(bool v5) {
 
 int main() {
   using namespace tuomeng::paste;
-  assert(!CheckSize(4, kFileBytes, kFileBytes));
-  assert(CheckSize(5, 0, 1));
-  assert(CheckSize(0, 0, 0));
-  assert(CheckSize(0, 0, kFileBytes + 1));
-  assert(CheckSize(2, kTotalBytes, 1));
-  assert(CheckSize(1, 1, UINT64_MAX));
+  assert(ValidFileLength(1));
+  assert(ValidFileLength(22ULL * 1024 * 1024));
+  assert(ValidFileLength(5ULL * 1024 * 1024 * 1024));
+  assert(!ValidFileLength(0));
+  assert(!ValidFileLength(UINT64_MAX));
   assert(!LocalPath(LR"(\\server\share\a.txt)"));
   for (const wchar_t letter : {L'A', L'Z', L'd'}) {
     const std::wstring drive{letter, L':'};

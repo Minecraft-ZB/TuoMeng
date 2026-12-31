@@ -269,20 +269,54 @@ void main() {
     expect(room.sent, isEmpty);
   });
 
-  test('reject empty, over-count and oversized attachment sets', () {
+  test('empty files still fail but count and combined byte size do not', () {
     expect(
       () => ChatAttachment.validate([], [ChatAttachment('file', Uint8List(0))]),
       throwsFormatException,
     );
-    final small = ChatAttachment('a.pdf', Uint8List(1));
+    final large = ChatAttachment('b.pdf', Uint8List(10 * 1024 * 1024 + 1));
     expect(
-      () => ChatAttachment.validate([], List.filled(6, small)),
-      throwsFormatException,
-    );
-    final max = ChatAttachment('b.pdf', Uint8List(10 * 1024 * 1024));
-    expect(
-      () => ChatAttachment.validate([max], [max, small]),
-      throwsFormatException,
+      ChatAttachment.validate([large], List.filled(7, large)),
+      hasLength(7),
     );
   });
+
+  testWidgets(
+    'long typing and paste preserve surrounding whitespace as one post',
+    (t) async {
+      await mount(t);
+      final first = '  头部😀' * 680;
+      final last = '换行\\文本\n' * 1200;
+      final messenger =
+          TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+      messenger.setMockMethodCallHandler(
+        SystemChannels.platform,
+        (call) async =>
+            call.method == 'Clipboard.getData' ? {'text': last} : null,
+      );
+      addTearDown(
+        () => messenger.setMockMethodCallHandler(SystemChannels.platform, null),
+      );
+      await t.enterText(input, first);
+      await paste(t);
+      expect(t.widget<TextField>(input).controller!.text, '$first$last');
+      await t.tap(send);
+      await t.pumpAndSettle();
+      expect(room.sent, ['chat:$first$last']);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
+
+  testWidgets(
+    'batch paste stays scrollable and sends every file in order',
+    (t) async {
+      await mount(t);
+      result = [for (var i = 0; i < 17; i++) file('清单$i.pdf')];
+      await paste(t);
+      await t.tap(send);
+      await t.pumpAndSettle();
+      expect(room.sent, [for (var i = 0; i < 17; i++) 'chat:清单$i.pdf']);
+    },
+    variant: TargetPlatformVariant.only(TargetPlatform.windows),
+  );
 }

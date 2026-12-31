@@ -15,6 +15,8 @@ constexpr UINT kComplete = WM_APP + 0x372;
 struct File {
   std::string name;
   std::vector<uint8_t> bytes;
+  std::shared_ptr<void> handle;
+  int64_t size = 0;
 };
 
 struct Request {

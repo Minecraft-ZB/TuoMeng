@@ -29,6 +29,7 @@ function loginPage(res: http.ServerResponse, success: boolean): void {
 
 export class Lobby {
   private readonly db: DatabaseSync;
+  private readonly uploadCleanup: NodeJS.Timeout;
   private readonly identities: IdentityService;
   private readonly spaces: SpaceService;
   private readonly avatars: Avatars;
@@ -40,10 +41,14 @@ export class Lobby {
     this.identities = new IdentityService(this.db, config.providers, now);
     this.spaces = new SpaceService(this.db, rooms, config);
     this.avatars = new Avatars(this.db);
+    this.uploadCleanup = setInterval(() => {
+      try { this.spaces.chat.expireUploads(); }
+      catch { /* retry on the next sweep, without logging database details */ }
+    }, 5 * 60_000).unref();
     this.attempts = new SlidingWindowRateLimiter(config.joinRateLimitWindowMs, config.joinRateLimitMaxAttempts);
   }
 
-  close(): void { this.db.close(); }
+  close(): void { clearInterval(this.uploadCleanup); this.db.close(); }
 
   async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: RequestEndpointContext): Promise<void> {
     const path = url.pathname.slice('/api/v1'.length);
@@ -163,7 +168,7 @@ export class Lobby {
     if (req.method === 'GET' && details) {
       return sendJson(res, 200, this.spaces.details(actor, details[1]!));
     }
-    const chat = /^\/spaces\/([a-f0-9-]+)\/channels\/(default|[a-f0-9-]+)\/(messages|files)(?:\/([a-f0-9-]+))?$/.exec(path);
+    const chat = /^\/spaces\/([a-f0-9-]+)\/channels\/(default|[a-f0-9-]+)\/(messages|files|transfers)(?:\/([a-f0-9-]+))?$/.exec(path);
     if (chat) {
       const id = chat[1]!;
       const channelId = chat[2]!;
@@ -172,9 +177,13 @@ export class Lobby {
       if (chat[3] === 'messages' && !fileId) {
         if (req.method === 'GET') return sendJson(res, 200, service.history(actor, id, channelId, url.searchParams));
         if (post) {
-          const { text } = await readJsonBody(req);
+          const { text } = await readJsonBody(req, 512 * 1024);
           return sendJson(res, 201, service.post(this.identities.authenticate(token), id, channelId, text));
         }
+      }
+      if (chat[3] === 'transfers' && post && !fileId) {
+        const result = await service.receive(() => this.identities.authenticate(token), id, channelId, req);
+        return sendJson(res, 'uploadId' in result ? 202 : 201, result);
       }
       if (chat[3] === 'files') {
         if (post && !fileId) {
@@ -182,18 +191,7 @@ export class Lobby {
           return sendJson(res, 201, message);
         }
         if (req.method === 'GET' && fileId) {
-          const file = service.download(actor, id, channelId, fileId);
-          const name = encodeURIComponent(file.name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16));
-          res.writeHead(200, {
-            'Content-Type': file.mimeType,
-            'Content-Length': String(file.data.byteLength),
-            'Content-Disposition': "attachment; filename*=UTF-8''" + name,
-            'X-Content-Type-Options': 'nosniff',
-            'Content-Security-Policy': "default-src 'none'; sandbox",
-            'Cache-Control': 'private, no-store',
-          });
-          res.end(file.data);
-          return;
+          return service.sendFile(res, () => this.identities.authenticate(token), id, channelId, fileId);
         }
       }
     }

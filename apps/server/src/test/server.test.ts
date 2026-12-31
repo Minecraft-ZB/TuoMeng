@@ -634,7 +634,7 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
     assert.equal(result.body.nickname, '小伙伴');
     assert.equal(result.body.id, i);
   }
-  assert.equal((await post(history, { text: '空'.repeat(2001) }, member.headers)).status, 400);
+  assert.equal((await post(history, { text: '含控制符\x00' }, member.headers)).status, 400);
   assert.equal((await post(history, { text: '  ' }, member.headers)).status, 400);
   assert.equal((await get(lobby, member.headers)).status, 400);
   assert.equal((await post(lobby, { text: '误发' }, owner.headers)).status, 400);
@@ -659,6 +659,10 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
     assert.equal((await get(history + '?' + params, owner.headers)).status, 400);
   }
 
+  const longText = '  开头\n' + '多行😀\t'.repeat(5000) + '尾部  \n';
+  const long = await post(history, { text: longText }, member.headers);
+  assert.equal(long.status, 201);
+  assert.equal((await get(history + '?after=5', owner.headers)).body.messages[0].text, longText);
   const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
   const upload = (name: string, data: Buffer, headers = member.headers) =>
     fetch(server.baseUrl + '/api/v1/' + scope + '/files', {
@@ -695,9 +699,48 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   assert.match(response.headers.get('content-disposition')!, /^attachment;/);
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), png);
 
+  // Each chunk is authenticated independently. No partial messages, mixed
+  // senders, stale offsets or corrupted multi-byte characters after restart.
+  const part = 512 * 1024;
+  const first = Buffer.from('头'.repeat(Math.floor(part / 3)));
+  const last = Buffer.from('🌕 末尾\n');
+  const transfer = (data: Buffer, uploadId?: string, headers = member.headers, pos = first.length, text = true) =>
+    fetch(server.baseUrl + '/api/v1/' + scope + '/transfers', {
+      method: 'POST', headers: {
+        ...headers, 'X-Upload-Size': String(first.length + last.length),
+        'X-Upload-Offset': String(uploadId ? pos : 0),
+        ...(text ? { 'X-Chat-Text': '1' } : { 'X-File-Name': 'file.bin' }),
+        ...(uploadId ? { 'X-Upload-Id': uploadId } : {}),
+      },
+      body: new Uint8Array(data),
+    });
+  assert.equal((await transfer(Buffer.from('too short'))).status, 400);
+  assert.equal((await transfer(Buffer.alloc(part + 1), undefined, member.headers, 0, false)).status, 400);
+  const started = await transfer(first);
+  assert.equal(started.status, 202);
+  const start = await started.json() as any;
+  assert.equal(start.received, first.length);
+  assert.equal((await get(history + '?after=' + image.id, owner.headers)).body.messages.length, 0);
+  assert.equal((await transfer(last, start.uploadId, owner.headers)).status, 400);
+  assert.equal((await transfer(last, start.uploadId, member.headers, part)).status, 400);
+  const done = await transfer(last, start.uploadId);
+  assert.equal(done.status, 201);
+  const big = await done.json() as any;
+  assert.equal(big.attachment.mimeType, 'text/plain; charset=utf-8');
+  assert.equal((await transfer(last, start.uploadId)).status, 400);
+  const extra = await get(history + '?after=' + image.id, owner.headers);
+  assert.deepEqual(extra.body.messages, [big]);
+  const original = await fetch(server.baseUrl + '/api/v1/' + scope + '/files/' + big.attachment.id,
+    { headers: owner.headers });
+  assert.deepEqual(Buffer.from(await original.arrayBuffer()), Buffer.concat([first, last]));
+  const next = await transfer(first, undefined, member.headers, 0, false);
+  assert.equal(next.status, 202);
+  const unfinished = (await next.json() as any).uploadId;
   const toggle = (action: string, enabled: boolean) =>
     post(base + '/members', { action, userId: member.id, enabled }, mod.headers);
   assert.equal((await toggle('textMute', true)).status, 200);
+  assert.equal((await transfer(last, unfinished)).status, 403);
+  assert.equal((await get(history + '?after=' + big.id, owner.headers)).body.messages.length, 0);
   assert.equal((await post(history, { text: '无法发送' }, member.headers)).status, 403);
   assert.equal((await upload('图.png', png)).status, 403);
   assert.equal((await get(history, member.headers)).status, 200);

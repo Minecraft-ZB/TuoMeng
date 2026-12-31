@@ -14,6 +14,11 @@ class _Client extends Fake implements SpaceClient {
   int downloads = 0;
   bool blocked = false;
   @override
+  Stream<List<int>> downloadStream(String channel, SharedFile file) async* {
+    yield await download(channel, file);
+  }
+
+  @override
   Future<Uint8List> download(String channel, SharedFile file) async {
     expect(channel, 'default');
     expect(file.id, 'file-1');
@@ -120,7 +125,7 @@ void main() {
       client.blocked = true;
       output = 'unreachable.txt';
       await tester.tap(find.text('另存原件'));
-      await tester.pumpAndSettle();
+      await settleNative(tester);
       expect(suggestions, ['说明.md']);
       expect(client.downloads, 2);
       expect(find.text('当前无法访问此附件。'), findsOneWidget);
@@ -166,28 +171,57 @@ void main() {
     expect(client.downloads, 1);
   });
 
-  testWidgets('long text is bounded, binary data cannot be rendered as text', (
+  testWidgets(
+    'long text keeps the end, binary data cannot be rendered as text',
+    (tester) async {
+      final prefix = 'x' * 31999;
+      await mount(tester, '长文.txt', 'text/plain', utf8.encode('$prefix🌙结尾'));
+      await preview(tester);
+      expect(
+        tester.widget<SelectableText>(find.byType(SelectableText)).data,
+        '$prefix🌙结尾',
+      );
+      expect(find.text('复制全文'), findsOneWidget);
+      await tester.tap(find.byType(CloseButton));
+      await tester.pumpAndSettle();
+      await mount(
+        tester,
+        'binary.txt',
+        'text/plain',
+        Uint8List.fromList([1, 0, 2]),
+      );
+      await preview(tester);
+      expect(find.byType(SelectableText), findsNothing);
+      expect(find.text('无法按 UTF-8 文本预览此文件。'), findsOneWidget);
+    },
+  );
+
+  testWidgets('long document pages preserve emoji across byte boundaries', (
     tester,
   ) async {
-    final prefix = 'x' * 31999;
-    await mount(tester, '长文.txt', 'text/plain', utf8.encode('$prefix🌙结尾'));
-    await preview(tester);
-    expect(
-      tester.widget<SelectableText>(find.byType(SelectableText)).data,
-      prefix,
-    );
-    expect(find.text('仅显示开头部分'), findsOneWidget);
-    await tester.tap(find.byType(CloseButton));
-    await tester.pumpAndSettle();
+    final value = '${'x' * 32767}🌙${'汉字' * 18000}尾巴';
     await mount(
       tester,
-      'binary.txt',
-      'text/plain',
-      Uint8List.fromList([1, 0, 2]),
+      '长消息.txt',
+      'text/plain; charset=utf-8',
+      utf8.encode(value),
     );
-    await preview(tester);
-    expect(find.byType(SelectableText), findsNothing);
-    expect(find.text('无法按 UTF-8 文本预览此文件。'), findsOneWidget);
+    await tester.tap(find.text('展开全文'));
+    await settleNative(tester);
+    final joined = StringBuffer();
+    for (var page = 0; page < 5; page++) {
+      if (page > 0) {
+        await tester.tap(find.byTooltip('下一页'));
+        await settleNative(tester);
+      }
+      joined.write(
+        tester.widget<SelectableText>(find.byType(SelectableText)).data,
+      );
+    }
+    expect(joined.toString(), value);
+    expect(find.text('复制全文'), findsOneWidget);
+    await tester.tap(find.byType(CloseButton));
+    await tester.pumpAndSettle();
   });
 
   Uint8List gif() =>

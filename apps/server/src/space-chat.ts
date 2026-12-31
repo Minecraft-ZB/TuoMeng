@@ -1,17 +1,12 @@
-import { randomUUID } from 'node:crypto';
-import type { IncomingMessage } from 'node:http';
+import { once } from 'node:events';
+import { ChatParts, buffers, partBytes, plainMessage, reserveSpace, validText, type Transfer } from './chat-parts.js';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { Errors } from './errors.js';
 import { SlidingWindowRateLimiter } from './security.js';
 import type { Actor } from './space-service.js';
 
-const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const MAX_ACTIVE_UPLOADS = 4;
-
-function checkSize(size: number): void {
-  if (size > MAX_FILE_BYTES) throw Errors.invalidInput('每个文件最多 10 MiB');
-  if (size < 1) throw Errors.invalidInput('不能发送空文件');
-}
 
 function fileName(header: string | string[] | undefined): string {
   if (typeof header !== 'string') throw Errors.invalidInput('缺少文件名');
@@ -63,15 +58,11 @@ function message(row: Record<string, SQLOutputValue>) {
   };
 }
 
-interface Upload {
-  name: string;
-  data: Buffer;
-}
-
 export class SpaceChat {
   private activeUploads = 0;
   private readonly posts = new SlidingWindowRateLimiter(10_000, 30);
-  private readonly uploads = new SlidingWindowRateLimiter(60_000, 12);
+  private readonly uploads = new SlidingWindowRateLimiter(10_000, 60);
+  private readonly parts: ChatParts;
 
   constructor(
     private readonly db: DatabaseSync,
@@ -100,7 +91,10 @@ export class SpaceChat {
         content BLOB NOT NULL
       ) STRICT;
     `);
+    this.parts = new ChatParts(db);
   }
+
+  public expireUploads() { this.parts.sweep(); }
 
   public history(actor: Actor, spaceId: string, channelId: string, query: URLSearchParams) {
     const { textMuted } = this.authorize(actor, spaceId, channelId, false);
@@ -115,58 +109,90 @@ export class SpaceChat {
       FROM space_messages m LEFT JOIN space_files f ON f.id = m.attachment_id
       WHERE m.space_id = ? AND m.channel_id = ? AND m.id ${after ? '>' : '<'} ?
       ORDER BY m.id ${after ? 'ASC' : 'DESC'} LIMIT ?
-    `).all(spaceId, channelId, cursor, limit + 1);
-    const page = rows.slice(0, limit);
-    return { messages: (after ? page : page.reverse()).map(message), hasMore: rows.length > limit, textMuted };
+    `).iterate(spaceId, channelId, cursor, limit + 1);
+    const page = [];
+    let bytes = 0;
+    let hasMore = false;
+    for (const row of rows) {
+      bytes += Buffer.byteLength(String(row.text));
+      if (page.length >= limit || (page.length && bytes > 1024 * 1024)) {
+        hasMore = true;
+        break;
+      }
+      page.push(message(row));
+    }
+    return { messages: after ? page : page.reverse(), hasMore, textMuted };
   }
 
   public post(actor: Actor, spaceId: string, channelId: string, text: unknown) {
     this.authorize(actor, spaceId, channelId, true);
-    if (typeof text !== 'string' || !text.trim() || [...text.trim()].length > 2000 ||
-        /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/u.test(text)) {
-      throw Errors.invalidInput('消息长度需为 1～2000 个字');
-    }
+    if (typeof text !== 'string' || !text.trim()) throw Errors.invalidInput('不能发送空白消息');
+    validText(text);
+    reserveSpace(this.db, Buffer.byteLength(text));
     const rate = this.posts.checkAndConsume(actor.id);
     if (!rate.allowed) throw Errors.rateLimited(rate.retryAfterSeconds);
-    return this.save(actor, spaceId, channelId, text.trim());
+    return this.save(actor, spaceId, channelId, text);
   }
 
-  public async upload(
-    authenticate: () => Actor, spaceId: string, channelId: string, req: IncomingMessage,
+  public async upload(authenticate: () => Actor, spaceId: string, channelId: string, req: IncomingMessage) {
+    const result = await this.receive(authenticate, spaceId, channelId, req, false);
+    if ('uploadId' in result) throw Errors.invalidInput('文件不完整');
+    return result;
+  }
+
+  public async receive(
+    authenticate: () => Actor, spaceId: string, channelId: string, req: IncomingMessage, multipart = true,
   ) {
     const actor = authenticate();
-    this.authorize(actor, spaceId, channelId, true);
-    const name = fileName(req.headers['x-file-name']);
-    const size = req.headers['content-length'];
-    if (size !== undefined) checkSize(Number(size));
+    const check = () => {
+      const current = authenticate();
+      if (current.id !== actor.id) throw Errors.unauthorized();
+      this.authorize(current, spaceId, channelId, true);
+      return current;
+    };
+    check();
     if (this.activeUploads >= MAX_ACTIVE_UPLOADS) throw Errors.rateLimited(2);
-    const rate = this.uploads.checkAndConsume(actor.id);
-    if (!rate.allowed) throw Errors.rateLimited(rate.retryAfterSeconds);
+    const id = multipart && req.headers['x-upload-id'];
+    const total = multipart ? Number(req.headers['x-upload-size']) : Number(req.headers['content-length'] ?? 0);
+    const offset = multipart ? Number(req.headers['x-upload-offset']) : 0;
+    if (multipart && (!Number.isSafeInteger(total) || total < 1 ||
+        !Number.isSafeInteger(offset) || offset < 0 || offset >= total || (!!id !== !!offset))) {
+      throw Errors.invalidInput('传输进度无效');
+    }
+    let t: Transfer;
+    if (id && typeof id === 'string') {
+      t = this.parts.resume(id, actor.id, spaceId, channelId, offset, total);
+    } else {
+      const name = multipart && req.headers['x-chat-text'] === '1' ? '' : fileName(req.headers['x-file-name']);
+      const rate = (name ? this.uploads : this.posts).checkAndConsume(actor.id);
+      if (!rate.allowed) throw Errors.rateLimited(rate.retryAfterSeconds);
+      t = this.parts.start(actor.id, spaceId, channelId, name, total);
+    }
     this.activeUploads++;
     try {
-      let length = 0;
-      const buffers: Buffer[] = [];
-      for await (const chunk of req.iterator({ destroyOnReturn: false })) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-        length += buffer.length;
-        if (length > MAX_FILE_BYTES) req.resume();
-        checkSize(length);
-        buffers.push(buffer);
+      for await (const data of buffers(req, multipart)) {
+        check();
+        if (multipart && t.received + data.length < total && data.length < partBytes - 3) {
+          throw Errors.invalidInput('传输分块不完整');
+        }
+        if (!t.received && t.name) t.mime = detectMedia(data);
+        this.parts.put(t, data);
       }
-      checkSize(length);
-      // A logout, block, mute, leave or channel deletion may have occurred
-      // while this upload was streaming. Check again before committing.
-      const current = authenticate();
-      this.authorize(current, spaceId, channelId, true);
-      return this.save(current, spaceId, channelId, '', { name, data: Buffer.concat(buffers, length) });
+      if (t.received === offset) throw Errors.invalidInput('不能发送空文件');
+      const current = check();
+      if (multipart && t.received < total) return { uploadId: t.id, received: t.received };
+      return this.save(current, spaceId, channelId, t.preview, t);
+    } catch (error) {
+      this.parts.discard(t);
+      throw error;
     } finally {
       this.activeUploads--;
     }
   }
 
-  private save(actor: Actor, spaceId: string, channelId: string, text: string, file?: Upload) {
+  private save(actor: Actor, spaceId: string, channelId: string, text: string, file?: Transfer) {
     const attachment = file ? {
-      id: randomUUID(), name: file.name, sizeBytes: file.data.length, mimeType: detectMedia(file.data),
+      id: file.id, name: file.name || '长消息.txt', sizeBytes: file.received, mimeType: file.mime,
     } : undefined;
     const createdAt = new Date().toISOString();
     this.db.exec('BEGIN IMMEDIATE');
@@ -176,9 +202,10 @@ export class SpaceChat {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(spaceId, channelId, actor.id, actor.nickname, text, createdAt, attachment?.id ?? null);
       if (file && attachment) {
+        this.parts.finish(file);
         this.db.prepare(`
           INSERT INTO space_files (id, name, mime_type, size_bytes, content) VALUES (?, ?, ?, ?, ?)
-        `).run(attachment.id, attachment.name, attachment.mimeType, attachment.sizeBytes, file.data);
+        `).run(attachment.id, attachment.name, attachment.mimeType, attachment.sizeBytes, Buffer.alloc(0));
       }
       this.db.exec('COMMIT');
       return { id: Number(lastInsertRowid), userId: actor.id, nickname: actor.nickname, text, createdAt, attachment };
@@ -191,11 +218,39 @@ export class SpaceChat {
   public download(actor: Actor, spaceId: string, channelId: string, fileId: string) {
     this.authorize(actor, spaceId, channelId, false);
     const file = this.db.prepare(`
-      SELECT f.name, f.mime_type, f.content
+      SELECT f.name, f.mime_type, f.content, f.size_bytes
       FROM space_messages m JOIN space_files f ON f.id = m.attachment_id
       WHERE m.space_id = ? AND m.channel_id = ? AND f.id = ?
     `).get(spaceId, channelId, fileId);
     if (!file || !(file.content instanceof Uint8Array)) throw Errors.roomNotFound('找不到此文件');
-    return { name: String(file.name), mimeType: String(file.mime_type), data: file.content };
+    return { name: String(file.name), mimeType: String(file.mime_type), data: file.content, size: Number(file.size_bytes) };
+  }
+
+  public async sendFile(res: ServerResponse, authenticate: () => Actor, spaceId: string, channelId: string, fileId: string) {
+    const file = this.download(authenticate(), spaceId, channelId, fileId);
+    const name = encodeURIComponent(file.name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16));
+    res.writeHead(200, {
+      'Content-Type': file.mimeType === plainMessage ? 'application/octet-stream' : file.mimeType,
+      'Content-Length': String(file.size),
+      'Content-Disposition': "attachment; filename*=UTF-8''" + name,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Cache-Control': 'private, no-store',
+    });
+    if (file.data.length) { res.end(file.data); return; } // older inline files
+    for (let offset = 0; offset < file.size;) {
+      if (res.destroyed) return;
+      this.authorize(authenticate(), spaceId, channelId, false);
+      const chunk = this.parts.get(fileId, offset);
+      offset += chunk.length;
+      if (!res.write(chunk)) {
+        const abort = new AbortController();
+        const close = () => abort.abort();
+        res.once('close', close);
+        try { await once(res, 'drain', { signal: abort.signal }); }
+        finally { res.off('close', close); }
+      }
+    }
+    res.end();
   }
 }

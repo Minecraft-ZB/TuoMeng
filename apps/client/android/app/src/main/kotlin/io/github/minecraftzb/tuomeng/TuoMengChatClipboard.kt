@@ -13,7 +13,9 @@ import android.webkit.MimeTypeMap
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
-import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.util.concurrent.ConcurrentHashMap
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicReference
 
@@ -23,6 +25,8 @@ internal class TuoMengChatClipboard(context: Context, messenger: BinaryMessenger
     private val resolver = app.contentResolver
     private val clipboard = app.getSystemService(ClipboardManager::class.java)
     private val cancel = CancellationSignal()
+    private val drafts = ConcurrentHashMap<String, File>()
+    private val folder = File(app.cacheDir, "chat-drafts")
     private val reading = AtomicReference<InputStream?>()
     private val channel = MethodChannel(
         messenger, "tuomeng/chat_clipboard", StandardMethodCodec.INSTANCE,
@@ -33,13 +37,31 @@ internal class TuoMengChatClipboard(context: Context, messenger: BinaryMessenger
         // The engine's serial background queue handles both provider I/O and
         // binary encoding. No Activity reference or private executor survives detach.
         channel.setMethodCallHandler { call, result ->
-            if (call.method != "read") {
-                result.notImplemented()
-                return@setMethodCallHandler
-            }
             val files = try {
                 cancel.throwIfCanceled()
-                read(call.arguments)
+                when (call.method) {
+                    "read" -> read(call.arguments)
+                    "readPart" -> {
+                        val item = drafts[call.argument<String>("id") ?: ""]
+                            ?: throw ClipboardFailure("unavailable")
+                        val pos = call.argument<Number>("offset")?.toLong() ?: -1L
+                        RandomAccessFile(item, "r").use { src ->
+                            if (pos < 0 || pos >= src.length()) throw ClipboardFailure("unavailable")
+                            src.seek(pos)
+                            val bytes = ByteArray(minOf(262144L, src.length() - pos).toInt())
+                            src.readFully(bytes)
+                            bytes
+                        }
+                    }
+                    "release" -> {
+                        drafts.remove(call.arguments as? String ?: "")?.delete()
+                        null
+                    }
+                    else -> {
+                        result.notImplemented()
+                        return@setMethodCallHandler
+                    }
+                }
             } catch (error: ClipboardFailure) {
                 result.error(error.code, null, null)
                 return@setMethodCallHandler
@@ -61,7 +83,6 @@ internal class TuoMengChatClipboard(context: Context, messenger: BinaryMessenger
                 val uri = clip.getItemAt(index).uri ?: continue
                 // Never turn text, links, intents, or file paths into attachments.
                 if (uri.scheme != ContentResolver.SCHEME_CONTENT) continue
-                if (items.size >= ClipboardBatch.MAX_COUNT) throw ClipboardFailure("too_many")
                 items.add(uri)
             }
         } else {
@@ -80,29 +101,60 @@ internal class TuoMengChatClipboard(context: Context, messenger: BinaryMessenger
             ) throw ClipboardFailure("unavailable")
         }
         if (items.isEmpty()) return null
-        val batch = ClipboardBatch()
-        return items.mapIndexed { index, uri ->
-            cancel.throwIfCanceled()
-            val (name, declared) = metadata(uri)
-            val safeName = clipboardName(name, index + 1) {
-                val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
-                MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
-            }
-            batch.checkSize(declared)
-            val fd = resolver.openAssetFileDescriptor(uri, "r", cancel)
-                ?: throw ClipboardFailure("unavailable")
-            val bytes = fd.use {
-                batch.checkSize(fd.length)
-                fd.createInputStream().use { input ->
-                    reading.set(input)
-                    try {
-                        batch.read(input) { cancel.throwIfCanceled() }
-                    } finally {
-                        reading.compareAndSet(input, null)
+        folder.mkdirs()
+        // Providers may supply a pipe with no length and only a transient grant.
+        // Snapshot in app-private cache, stream it, remove on send/drop/detach.
+        val staged = mutableListOf<File>()
+        if (drafts.isEmpty()) folder.listFiles()?.filter {
+            it.name.startsWith("paste-") && it.lastModified() < System.currentTimeMillis() - 86400000
+        }?.forEach { it.delete() }
+        try {
+            return items.mapIndexed { index, uri ->
+                cancel.throwIfCanceled()
+                val (name, declared) = metadata(uri)
+                val safeName = clipboardName(name, index + 1) {
+                    val mimeType = runCatching { resolver.getType(uri) }.getOrNull()
+                    MimeTypeMap.getSingleton().getExtensionFromMimeType(mimeType)
+                }
+                val file = File.createTempFile("paste-", ".part", folder)
+                staged.add(file)
+                val fd = resolver.openAssetFileDescriptor(uri, "r", cancel)
+                    ?: throw ClipboardFailure("unavailable")
+                fd.use {
+                    val expected = if (fd.length >= 0) fd.length else declared ?: -1
+                    if (expected > folder.usableSpace - 67108864L) throw ClipboardFailure("storage")
+                    fd.createInputStream().use { input ->
+                        reading.set(input)
+                        try {
+                            file.outputStream().use { out ->
+                                val buffer = ByteArray(65536)
+                                var checkAt = 0L
+                                while (true) {
+                                    cancel.throwIfCanceled()
+                                    val count = input.read(buffer)
+                                    if (count == -1) break
+                                    if (count == 0) throw ClipboardFailure("unavailable")
+                                    if (checkAt <= 0) {
+                                        if (folder.usableSpace < 67108864L) throw ClipboardFailure("storage")
+                                        checkAt = 4194304L
+                                    }
+                                    out.write(buffer, 0, count)
+                                    checkAt -= count
+                                }
+                            }
+                        } finally {
+                            reading.compareAndSet(input, null)
+                        }
                     }
                 }
+                if (file.length() == 0L) throw ClipboardFailure("unsupported")
+                drafts[file.name] = file
+                cancel.throwIfCanceled()
+                mapOf("name" to safeName, "native" to file.name, "size" to file.length())
             }
-            mapOf("name" to safeName, "bytes" to bytes)
+        } catch (failure: Exception) {
+            staged.forEach { drafts.remove(it.name); it.delete() }
+            throw failure
         }
     }
 
@@ -128,44 +180,13 @@ internal class TuoMengChatClipboard(context: Context, messenger: BinaryMessenger
     fun close() {
         channel.setMethodCallHandler(null)
         cancel.cancel()
+        drafts.values.forEach { it.delete() }
+        drafts.clear()
         runCatching { reading.getAndSet(null)?.close() }
     }
 }
 
 internal class ClipboardFailure(val code: String) : Exception()
-
-internal class ClipboardBatch {
-    companion object {
-        const val MAX_COUNT = 5
-        private const val MAX_FILE = 10 * 1024 * 1024
-        private const val MAX_TOTAL = 20 * 1024 * 1024
-    }
-
-    private var used = 0
-    private val buffer = ByteArray(64 * 1024)
-
-    fun checkSize(size: Long?) {
-        if (size != null && size > minOf(MAX_FILE, MAX_TOTAL - used)) {
-            throw ClipboardFailure("too_large")
-        }
-    }
-
-    fun read(input: InputStream, checkCancelled: () -> Unit): ByteArray {
-        val limit = minOf(MAX_FILE, MAX_TOTAL - used)
-        val output = ByteArrayOutputStream()
-        while (true) {
-            checkCancelled()
-            val count = input.read(buffer, 0, minOf(buffer.size, limit - output.size() + 1))
-            if (count < 0) break
-            if (count == 0) throw ClipboardFailure("unavailable")
-            if (output.size() + count > limit) throw ClipboardFailure("too_large")
-            output.write(buffer, 0, count)
-        }
-        if (output.size() == 0) throw ClipboardFailure("unsupported")
-        used += output.size()
-        return output.toByteArray()
-    }
-}
 
 private val unsafeCharacters = Regex("[<>:\"/\\\\|?*\\x00-\\x1f\\x7f\\u202a-\\u202e\\u2066-\\u2069]")
 private val reserved = Regex("^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\\.|$)", RegexOption.IGNORE_CASE)
