@@ -63,6 +63,23 @@ class _MobileBridge extends _ControllableBridge {
   bool get supportsGlobalPtt => false;
 }
 
+class _RouteBridge extends _MobileBridge {
+  _RouteBridge() : super('android');
+  AudioOutputRoute current = AudioOutputRoute.earpiece;
+  bool accept = true;
+  int switches = 0;
+  Completer<bool>? delayed;
+
+  @override
+  Future<bool> setAudioOutputRoute(AudioOutputRoute route) async {
+    switches++;
+    return delayed == null ? accept : await delayed!.future;
+  }
+
+  @override
+  Future<AudioOutputRoute> getCurrentAudioOutputRoute() async => current;
+}
+
 class _WindowsBridge extends _ControllableBridge
     implements WindowsAudioControls {
   @override
@@ -412,6 +429,42 @@ void main() {
       expect(ok, isTrue);
       return (controller: controller, bridge: bridge, liveKit: liveKit);
     }
+
+    test('phone output needs confirmation, preserves mute and drops late replies', () async {
+      final bridge = _RouteBridge();
+      final env = await createJoinedController(platform: bridge);
+      final room = env.controller;
+      addTearDown(() async {
+        room.dispose();
+        await bridge.dispose();
+      });
+      await room.setManualMuted(true);
+      env.liveKit.micEnabledHistory.clear();
+      bridge.accept = false;
+      await room.selectAudioOutputRoute(AudioOutputRoute.speaker);
+      expect(room.currentOutputRoute, AudioOutputRoute.earpiece);
+      expect(room.settings.preferredOutputRoute, AudioOutputRoute.unknown);
+      bridge.accept = true;
+      final switching = room.selectAudioOutputRoute(AudioOutputRoute.speaker);
+      await Future<void>.delayed(const Duration(milliseconds: 20));
+      expect(room.currentOutputRoute, AudioOutputRoute.earpiece);
+      expect(room.switchingOutput, isTrue);
+      await room.selectAudioOutputRoute(AudioOutputRoute.earpiece);
+      expect(bridge.switches, 2);
+      bridge.current = AudioOutputRoute.speaker;
+      await switching;
+      expect(room.currentOutputRoute, AudioOutputRoute.speaker);
+      expect(room.isManualMuted, isTrue);
+      expect(env.liveKit.micEnabledHistory.contains(true), isFalse);
+      bridge.delayed = Completer<bool>();
+      final late = room.selectAudioOutputRoute(AudioOutputRoute.earpiece);
+      await room.leaveRoom();
+      bridge.current = AudioOutputRoute.earpiece;
+      bridge.delayed!.complete(true);
+      await late;
+      expect(room.switchingOutput, isFalse);
+      expect(room.settings.preferredOutputRoute, AudioOutputRoute.speaker);
+    });
 
     Future<({
       VoiceRoomController controller,
@@ -925,6 +978,42 @@ void main() {
       expect(room.voiceReplaced, isTrue);
       expect(room.statusMessage, '另一台设备已加入语音');
       expect(renewals, 0);
+    });
+
+    testWidgets('exhausted renewals release the old room and allow a muted same-channel retry', (tester) async {
+      var attempts = 0;
+      final env = await createJoinedController(
+        platform: _MobileBridge('android'),
+        onRenew: () async {
+          attempts++;
+          throw StateError('offline');
+        },
+      );
+      final room = env.controller;
+      addTearDown(() async {
+        room.dispose();
+        await env.bridge.dispose();
+      });
+      await room.leaveRoom();
+      await room.enterSpaceVoice(() async => nextRoom());
+      await room.setManualMuted(true);
+      env.liveKit.micEnabledHistory.clear();
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      await tester.pump();
+      for (final delay in [1, 3, 6]) {
+        await tester.pump(Duration(seconds: delay));
+      }
+      expect(attempts, 3);
+      expect(room.isInRoom, isFalse);
+      expect(room.isBusy, isFalse);
+      expect(room.statusMessage, contains('重新加入'));
+      await room.enterSpaceVoice(() async => nextRoom());
+      expect(room.isSpaceCall, isTrue);
+      expect(room.connectionPhase, RoomConnectionPhase.connected);
+      expect(room.isManualMuted, isTrue);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await room.leaveRoom();
+      await tester.pump();
     });
 
     test('quick rejoin waits for the previous HTTP leave to finish', () async {

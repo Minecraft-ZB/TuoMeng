@@ -13,7 +13,10 @@ import {
   type RoomRole,
 } from './security.js';
 
+type VoiceDevice = 'mobile' | 'desktop';
+
 export interface RoomMember {
+  deviceKind?: VoiceDevice;
   participantId: string;
   clientId: string;
   nickname: string;
@@ -35,6 +38,7 @@ interface SpaceVoiceOptions {
 }
 
 interface SpaceVoicePresence {
+  deviceKind?: VoiceDevice;
   channelId: string;
   participantId: string;
   pendingChannelId?: string;
@@ -57,9 +61,15 @@ interface RoomRecord {
 }
 
 export interface RequestEndpointContext {
+  deviceKind?: VoiceDevice;
   baseUrl: string;
   livekitUrl: string;
   clientIp: string;
+}
+
+// Display hint only. A missing/older client never inherits a previous device.
+export function voiceContext(ctx: RequestEndpointContext, kind: unknown): RequestEndpointContext {
+  return { ...ctx, deviceKind: kind === 'mobile' || kind === 'desktop' ? kind : undefined };
 }
 
 export interface CreateRoomInput {
@@ -107,6 +117,7 @@ export interface RenewSessionResult {
 }
 
 export interface RoomStateMemberView {
+  deviceKind?: VoiceDevice;
   participantId: string;
   nickname: string;
   role: RoomRole;
@@ -373,6 +384,7 @@ export class RoomService {
       for (const member of room.members.values()) {
         result.set(member.clientId, {
           channelId: room.channelId,
+          ...(member.deviceKind ? { deviceKind: member.deviceKind } : {}),
           participantId: member.participantId,
           ...(member.pendingChannelId ? { pendingChannelId: member.pendingChannelId } : {}),
         });
@@ -455,6 +467,7 @@ export class RoomService {
     await this.livekit.ensureRoom(roomId, this.config.maxMembersPerRoom);
 
     const firstMember: RoomMember = {
+      deviceKind: ctx.deviceKind,
       participantId,
       clientId,
       nickname,
@@ -604,6 +617,7 @@ export class RoomService {
       if (!options) room.members.set(participantId, member);
     }
 
+    member.deviceKind = ctx.deviceKind;
     const session = signSessionToken(
       { sub: member.participantId, roomId: room.roomId, clientId: member.clientId, role: member.role },
       this.config.sessionSigningSecret,
@@ -758,6 +772,7 @@ export class RoomService {
       .map((m) => ({
         participantId: m.participantId,
         nickname: m.nickname,
+        ...(m.deviceKind ? { deviceKind: m.deviceKind } : {}),
         role: m.role,
         isHostMuted: m.isHostMuted,
         joinedAt: m.joinedAt,

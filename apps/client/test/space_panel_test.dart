@@ -9,6 +9,7 @@ import 'package:tuomeng/features/room/space_panel.dart';
 class _SpaceApi extends TuoMengApiClient {
   String role = 'owner';
   bool unlocked = false, denied = false;
+  bool teamIsText = false;
   final history = <String>[];
   final actions = <Map<String, Object?>>[];
   String? deleted;
@@ -66,6 +67,7 @@ class _SpaceApi extends TuoMengApiClient {
         {
           'id': 'team',
           'name': '战术室',
+          if (teamIsText) 'kind': 'text',
           'locked': true,
           'unlocked': unlocked,
           'allowed': !denied,
@@ -89,6 +91,9 @@ class _SpaceApi extends TuoMengApiClient {
 }
 
 class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
+  @override
+  RoomConnectionPhase get connectionPhase => RoomConnectionPhase.connected;
+
   @override
   int get callGeneration => 1;
   @override
@@ -177,7 +182,9 @@ void main() {
       await tap(tester, deaf);
       expect(call.isDeafened, isFalse);
       expect(tester.widget<IconButton>(mute).onPressed, isNull);
-      expect(find.text('chat 的消息'), findsOneWidget);
+      expect(find.text('正在同步成员'), findsOneWidget);
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
+      expect(api.history, isEmpty);
       expect(api.actions, isEmpty);
     },
   );
@@ -194,15 +201,18 @@ void main() {
       await tap(tester, find.text('已离开 · 1'));
       expect(find.text('离开的人'), findsOneWidget);
       await tap(tester, find.byKey(const Key('space_channel_default')));
-      expect(find.text('default 的消息'), findsOneWidget);
+      expect(find.text('还没有人加入'), findsOneWidget);
+      expect(api.history, isNot(contains('default')));
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
       expect(find.byKey(const Key('space_voice_join')), findsOneWidget);
       expect(api.actions, isEmpty);
     },
   );
   testWidgets(
-    'locked and forbidden channels cannot load any history before authorization or after revocation',
+    'locked text cannot load history before authorization or after revocation',
     (tester) async {
       api.role = 'member';
+      api.teamIsText = true;
       await mount(tester);
       expect(find.text('TS-EXAMPLE'), findsNothing);
       expect(find.byTooltip('成员与来访记录'), findsNothing);
@@ -227,12 +237,18 @@ void main() {
     },
   );
   testWidgets(
-    'phone drawers navigate to old channel chat without joining a call',
+    'phone drawers preview a voice channel with no message history or input',
     (tester) async {
       await mount(tester, width: 320, height: 568);
       await tap(tester, find.byTooltip('频道列表'));
       await tap(tester, find.byKey(const Key('space_channel_default')));
-      expect(find.text('default 的消息'), findsOneWidget);
+      expect(find.text('还没有人加入'), findsOneWidget);
+      expect(api.history, isNot(contains('default')));
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
+      expect(
+        tester.getSize(find.byKey(const Key('space_voice_join'))).height,
+        greaterThanOrEqualTo(48),
+      );
       await tap(tester, find.byTooltip('成员与权限'));
       expect(find.text('累计 4 人来过'), findsOneWidget);
       expect(api.actions, isEmpty);
@@ -357,7 +373,7 @@ void main() {
   );
   for (final mobile in [false, true]) {
     testWidgets(
-      'single tap previews chat, double tap joins once, protected channels still require access (mobile=$mobile)',
+      'single tap previews voice, double tap joins once, protected channels still require access (mobile=$mobile)',
       (t) async {
         final requests = <String>[];
         t.view.physicalSize = mobile
@@ -393,7 +409,9 @@ void main() {
 
         await choose('default', twice: false);
         expect(requests, isEmpty);
-        expect(find.text('default 的消息'), findsOneWidget);
+        expect(find.text('还没有人加入'), findsOneWidget);
+        expect(api.history, isNot(contains('default')));
+        expect(find.byKey(const Key('chat_input_field')), findsNothing);
         await choose('default');
         expect(requests, ['default']);
         await choose('staff');
@@ -408,6 +426,7 @@ void main() {
         await t.enterText(find.byKey(const Key('space_password')), '测试口令');
         await tap(t, submit);
         expect(requests, ['default', 'team']);
+        expect(api.history, isNot(contains('team')));
         await choose('chat', twice: false);
         expect(requests, ['default', 'team']);
         expect(find.text('chat 的消息'), findsOneWidget);

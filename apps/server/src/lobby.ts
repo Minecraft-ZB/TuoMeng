@@ -7,7 +7,7 @@ import type { ServerConfig } from './config.js';
 import { Errors } from './errors.js';
 import { extractBearerToken, readJsonBody, sendJson } from './http-utils.js';
 import { IdentityService } from './identity-service.js';
-import type { RequestEndpointContext, RoomService } from './room-service.js';
+import { voiceContext, type RequestEndpointContext, type RoomService } from './room-service.js';
 import { SlidingWindowRateLimiter, timingSafeStringEqual } from './security.js';
 import { SpaceService } from './space-service.js';
 
@@ -205,7 +205,7 @@ export class Lobby {
       if (action[2] === 'settings') return sendJson(res, 200, await this.spaces.settings(current, id, body));
       if (action[2] === 'delete') return sendJson(res, 200, await this.spaces.deleteSpace(current, id, body.confirmName));
       if (action[2] === 'voice') {
-        return sendJson(res, 200, await this.spaces.voice(current, id, ctx, body.channelId,
+        return sendJson(res, 200, await this.spaces.voice(current, id, voiceContext(ctx, body.deviceKind), body.channelId,
           { expectedParticipantId: body.expectedParticipantId, moved: body.moved }));
       }
       if (action[2] === 'channels') return sendJson(res, 200, await this.spaces.changeChannel(current, id, body));

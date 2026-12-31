@@ -55,6 +55,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onResume() {
         super.onResume()
+        network?.resumed()
         TuoMengEventBridge.emitLifecycleEvent(
             type = "appResumed",
             reason = "activity_resumed",

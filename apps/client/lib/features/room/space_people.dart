@@ -227,15 +227,16 @@ class _SpacePeopleState extends State<_SpacePeople> {
               color: speaking ? voiceGreen : Colors.transparent,
             ),
           ),
-          child: DreamAvatar(
+          child: VoiceAvatar(
             person.name,
+            device: online ? live?.deviceKind ?? person.deviceKind : null,
             size: 30,
             photo: widget.client.portrait(person),
           ),
         ),
         if (online)
           Positioned(
-            right: 0,
+            left: 0,
             bottom: 0,
             child: Tooltip(
               message: state,
@@ -381,8 +382,8 @@ class _SpacePeopleState extends State<_SpacePeople> {
                 ),
                 if (manages)
                   SizedBox(
-                    width: 28,
-                    height: 36,
+                    width: MediaQuery.sizeOf(context).width < 740 ? 48 : 28,
+                    height: MediaQuery.sizeOf(context).width < 740 ? 48 : 36,
                     child: PopupMenuButton<String>(
                       tooltip: '管理 ${m.name}',
                       enabled: !widget.busy,
@@ -392,9 +393,9 @@ class _SpacePeopleState extends State<_SpacePeople> {
                       ),
                       onSelected: (v) => _select(m, v),
                       padding: EdgeInsets.zero,
-                      icon: const Icon(
+                      icon: Icon(
                         Icons.more_horiz_rounded,
-                        size: 17,
+                        size: MediaQuery.sizeOf(context).width < 740 ? 24 : 17,
                         color: workspaceSubtle,
                       ),
                       itemBuilder: (_) => _menuItems(m, volume),

@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
+import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 final directNetwork = DirectNetwork(
@@ -15,6 +17,38 @@ typedef VoiceRoute = ({
   int index,
   InternetAddress gateway,
 });
+
+enum AndroidRouteStatus { checking, system, physical, fallback }
+
+/// Replace only the old connection pool. Uploads already writing to it may
+/// finish; a room admission POST is never replayed automatically.
+class AndroidServiceClient extends http.BaseClient {
+  AndroidServiceClient(this.network);
+
+  final DirectNetwork network;
+  HttpClient? _pool;
+  late IOClient _client;
+  int _revision = -1;
+  bool _closed = false;
+
+  @override
+  Future<http.StreamedResponse> send(http.BaseRequest request) async {
+    await network.prepareRequest(request.method, request.url);
+    if (_closed) throw http.ClientException('Client closed', request.url);
+    if (_revision != network._revision) {
+      _pool?.close(force: false);
+      _client = IOClient(_pool = HttpClient());
+      _revision = network._revision;
+    }
+    return _client.send(request);
+  }
+
+  @override
+  void close() {
+    _closed = true;
+    _pool?.close(force: true);
+  }
+}
 
 /// The optional compatibility endpoint speaks only to this service's SFU.
 /// One authenticated stream per peer, with normal hostname verification.
@@ -124,6 +158,12 @@ class DirectNetwork extends HttpOverrides {
   final Uri? endpoint;
   final InternetAddress? gateway;
   final enabled = ValueNotifier(true);
+  final androidStatus = ValueNotifier(AndroidRouteStatus.checking);
+  int _revision = 0, _selection = 0;
+  VoiceRoute? _androidRoute;
+  bool get canPreferVoice =>
+      (Platform.isWindows && gateway != null) ||
+      (Platform.isAndroid && _androidRoute != null);
   static const _platform = MethodChannel('tuomeng/network');
   static const _key = 'preferDirectV1';
   bool get supported =>
@@ -160,6 +200,11 @@ class DirectNetwork extends HttpOverrides {
       /* A preference read must not prevent login. */
     }
     HttpOverrides.global = this;
+    if (Platform.isAndroid) {
+      _platform.setMethodCallHandler((call) async {
+        if (call.method == 'routeChanged') applyAndroidReport(call.arguments);
+      });
+    }
     await _configureAndroid();
   }
 
@@ -176,18 +221,74 @@ class DirectNetwork extends HttpOverrides {
     }
   }
 
+  bool isVoiceAdmission(String method, Uri uri) {
+    final service = endpoint;
+    if (method != 'POST' ||
+        service == null ||
+        uri.scheme != 'https' ||
+        service.host != uri.host ||
+        uri.port != 443 ||
+        uri.userInfo.isNotEmpty) {
+      return false;
+    }
+    final root = service.path.replaceFirst(RegExp(r'/+$'), '');
+    if (!uri.path.startsWith('$root/api/v1/')) return false;
+    final path = uri.path.substring(root.length);
+    return path == '/api/v1/rooms' ||
+        path == '/api/v1/rooms/join' ||
+        RegExp(r'^/api/v1/spaces/[^/]+/voice$').hasMatch(path);
+  }
+
+  Future<void> prepareRequest(String method, Uri uri) async {
+    if (!isVoiceAdmission(method, uri)) return;
+    // Even with the preference off, do not reuse pre-handover sockets.
+    _revision++;
+    if (enabled.value) await _configureAndroid();
+  }
+
+  // Neither mode nor local addresses are sent to teammates or persisted.
+  void applyAndroidReport(Object? value) {
+    _revision++;
+    _androidRoute = null;
+    final report = value is Map ? value : const {};
+    final mode = enabled.value ? report['mode'] : 'system';
+    if (mode == 'physical') {
+      final local = InternetAddress.tryParse('${report['local']}');
+      final target = publicGateway('${report['gateway']}');
+      if (local != null &&
+          local.type == InternetAddressType.IPv4 &&
+          !local.isLoopback &&
+          !local.isLinkLocal &&
+          !local.isMulticast &&
+          local.rawAddress.first != 0 &&
+          target != null &&
+          target != local) {
+        _androidRoute = (local: local, index: 0, gateway: target);
+      }
+    }
+    androidStatus.value = switch (mode) {
+      'system' => AndroidRouteStatus.system,
+      'physical' => AndroidRouteStatus.physical,
+      'checking' => AndroidRouteStatus.checking,
+      _ => AndroidRouteStatus.fallback,
+    };
+  }
+
   Future<void> _configureAndroid() async {
     if (!Platform.isAndroid || !supported) return;
+    final id = ++_selection;
+    applyAndroidReport(const {'mode': 'checking'});
     try {
-      await _platform
-          .invokeMethod<String>('configureDirect', {
+      final report = await _platform
+          .invokeMethod<Object>('configureDirect', {
             'enabled': enabled.value,
             'host': endpoint!.host,
             'basePath': endpoint!.path,
           })
           .timeout(const Duration(seconds: 3));
+      if (id == _selection) applyAndroidReport(report);
     } catch (_) {
-      /* OS routing remains available. */
+      if (id == _selection) applyAndroidReport(null);
     }
   }
 
@@ -222,6 +323,7 @@ class DirectNetwork extends HttpOverrides {
   Future<VoiceRoute?> forVoice(String url) async {
     final uri = Uri.tryParse(url);
     if (uri == null || !matches(uri)) return null;
+    if (_androidRoute != null) return _androidRoute;
     final routes = await _routes();
     return enabled.value ? routes.firstOrNull : null;
   }

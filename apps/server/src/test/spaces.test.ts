@@ -11,7 +11,7 @@ import { TokenVerifier } from 'livekit-server-sdk';
 import { loadConfig } from '../config.js';
 import { IdentityService } from '../identity-service.js';
 import { LiveKitServiceGateway, type LiveKitGateway } from '../livekit.js';
-import { RoomService } from '../room-service.js';
+import { RoomService, voiceContext } from '../room-service.js';
 import { SpaceService } from '../space-service.js';
 
 const owner = { id: 'u_owner', nickname: '队长' };
@@ -67,8 +67,8 @@ test('live policy changes revoke voice, queued moves, reads and writes across re
   await policy({ writeAccess: 'admin' });
   assert.deepEqual(permissions, [[true, true]]);
   assert.equal((await rooms.renewSession(call.sessionToken, ctx)).isHostMuted, true);
-  assert.equal(spaces.chat.history(member, id, 'default', new URLSearchParams()).textMuted, true);
-  assert.throws(() => spaces.chat.post(member, id, 'default', '禁止'), { code: 'FORBIDDEN_HOST_ONLY' });
+  assert.throws(() => spaces.chat.history(member, id, 'default', new URLSearchParams()), { code: 'INVALID_INPUT' });
+  assert.throws(() => spaces.chat.post(member, id, 'default', '禁止'), { code: 'INVALID_INPUT' });
   await spaces.changeMember(owner, id, { action: 'voiceMute', userId: member.id, enabled: false });
   assert.equal((await rooms.renewSession(call.sessionToken, ctx)).isHostMuted, true);
   await spaces.changeMember(owner, id, { action: 'admin', userId: member.id, enabled: true });
@@ -188,7 +188,8 @@ test('visitor history deduplicates accounts and space deletion is isolated and c
   t.after(() => db.close());
   const { spaces, rooms } = setup(db);
   const kept = spaces.create(owner, '同名');
-  spaces.chat.post(owner, kept.id, 'default', '保留');
+  const keptText = spaces.details(owner, kept.id).channels.find(c => c.kind === 'text')!.id;
+  spaces.chat.post(owner, kept.id, keptText, '保留');
   const { id, inviteCode } = spaces.create(owner, '同名');
   spaces.join(member, inviteCode);
   spaces.join(guest, inviteCode);
@@ -197,7 +198,7 @@ test('visitor history deduplicates accounts and space deletion is isolated and c
   await spaces.changeMember(owner, id, { action: 'roles', userId: guest.id, roles: ['访客'] });
   const req = Readable.from([Buffer.from('test')]) as IncomingMessage;
   req.headers = { 'x-file-name': 'message.txt' };
-  await spaces.chat.upload(() => guest, id, 'default', req);
+  await spaces.chat.upload(() => guest, id, spaces.details(guest, id).channels.find(c => c.kind === 'text')!.id, req);
   spaces.leave(guest, id);
   assert.equal(spaces.details(member, id).memberCount, 2);
   assert.equal(spaces.details(member, id).totalMembers, 3);
@@ -215,7 +216,7 @@ test('visitor history deduplicates accounts and space deletion is isolated and c
   await rooms.leaveRoom(call.sessionToken, call.roomId);
   await spaces.deleteSpace(owner, id, '同名');
   assert.equal(spaces.list(member).length, 0);
-  assert.equal(spaces.chat.history(owner, kept.id, 'default', new URLSearchParams()).messages[0]?.text, '保留');
+  assert.equal(spaces.chat.history(owner, kept.id, keptText, new URLSearchParams()).messages[0]?.text, '保留');
   assert.equal(db.prepare('SELECT count(*) n FROM space_files').get()?.n, 0);
   assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(), []);
   for (const table of ['space_settings', 'space_members', 'space_visitors', 'space_permissions', 'space_roles',
@@ -274,6 +275,28 @@ test('a failed device transfer keeps the original voice seat and a suspended ren
   assert.equal(rooms.getRoomState(last.sessionToken, last.roomId).members.length, 1);
 });
 
+test('device hints follow one current call, including re-entry without leave and replacement by older clients', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const { spaces, rooms } = setup(db);
+  const { id, inviteCode } = spaces.create(owner, '语音重进');
+  spaces.join(member, inviteCode);
+  const host = await spaces.voice(owner, id, voiceContext(ctx, 'desktop'));
+  const phones = () => rooms.getRoomState(host.sessionToken, host.roomId).members.map(m => m.deviceKind);
+  for (const kind of ['mobile', 'desktop', undefined, 'unknown', 'mobile']) {
+    const call = await spaces.voice(member, id, voiceContext(ctx, kind));
+    const expected = kind === 'mobile' || kind === 'desktop' ? kind : undefined;
+    const person = spaces.details(owner, id).members.find(m => m.id === member.id)!;
+    assert.equal(person.participantId, call.participantId);
+    assert.equal(person.deviceKind, expected);
+    assert.deepEqual(phones(), ['desktop', expected]);
+  }
+  const last = await spaces.voice(member, id, voiceContext(ctx, 'mobile'));
+  await rooms.leaveRoom(last.sessionToken, last.roomId);
+  assert.deepEqual(phones(), ['desktop']);
+  assert.equal(spaces.details(owner, id).members.find(m => m.id === member.id)?.deviceKind, undefined);
+});
+
 test('legacy migration preserves a voice channel named 闲聊, old history and proven former members only', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -284,7 +307,8 @@ test('legacy migration preserves a voice channel named 闲聊, old history and p
   await spaces.changeChannel(owner, id, { action: 'rename', channelId: 'default', name: '闲聊' });
   spaces.join(member, inviteCode);
   spaces.join(guest, inviteCode);
-  spaces.chat.post(member, id, 'default', '不能丢');
+  db.prepare("INSERT INTO space_messages(space_id,channel_id,user_id,nickname,text,created_at) VALUES (?,'default',?,?,?,?)")
+    .run(id, member.id, member.nickname, '不能丢', new Date().toISOString());
   spaces.leave(member, id);
   spaces.leave(guest, id);
   // Strip only the new metadata from this synthetic in-memory fixture.
@@ -296,7 +320,9 @@ test('legacy migration preserves a voice channel named 闲聊, old history and p
   assert.deepEqual(detail.formerMembers, [member]);
   assert.equal(detail.totalMembers, 2);
   assert.deepEqual(detail.channels.map(c => [c.name, c.kind]), [['闲聊', 'voice'], ['闲聊 2', 'text']]);
-  assert.equal(restored.chat.history(owner, id, 'default', new URLSearchParams()).messages[0]?.text, '不能丢');
+  assert.throws(() => restored.chat.history(owner, id, 'default', new URLSearchParams()), { code: 'INVALID_INPUT' });
+  assert.equal(db.prepare("SELECT text FROM space_messages WHERE space_id=? AND channel_id='default'").get(id)?.text, '不能丢');
+  assert.deepEqual(restored.chat.history(owner, id, detail.channels[1]!.id, new URLSearchParams()).messages, []);
   await restored.changeChannel(owner, id, { action: 'delete', channelId: detail.channels[1]!.id });
   assert.equal(setup(db).spaces.details(owner, id).channels.length, 1);
 });
@@ -548,10 +574,11 @@ test('legacy SQLite gets exactly one default channel, retains owner, roles and m
   await restarted.changeMember(member, 'a1', { action: 'block', userId: guest.id, enabled: false });
   restarted.leave(guest, 'a1');
   restarted.join(guest, 'TS-AAAA-BBBB');
-  assert.throws(() => restarted.chat.post(guest, 'a1', 'default', '测试'), { code: 'FORBIDDEN_HOST_ONLY' });
-  const poll = () => restarted.chat.history(guest, 'a1', 'default', new URLSearchParams('after=1'));
+  const text = restarted.details(member, 'a1').channels.find(c => c.kind === 'text')!.id;
+  assert.throws(() => restarted.chat.post(guest, 'a1', text, '测试'), { code: 'FORBIDDEN_HOST_ONLY' });
+  const poll = () => restarted.chat.history(guest, 'a1', text, new URLSearchParams('after=1'));
   assert.equal(poll().textMuted, true);
-  assert.equal(restarted.chat.history(member, 'a1', 'default', new URLSearchParams()).textMuted, false);
+  assert.equal(restarted.chat.history(member, 'a1', text, new URLSearchParams()).textMuted, false);
   await restarted.changeMember(member, 'a1', { action: 'textMute', userId: guest.id, enabled: false });
   assert.equal(poll().textMuted, false);
   restarted.leave(member, 'a1');
@@ -658,7 +685,8 @@ test('uploads enforce streaming byte limits, re-check membership, and cascade fi
   t.after(() => db.close());
   const { spaces } = setup(db);
   const { id, inviteCode } = spaces.create(owner, '文件');
-  const channelId = (await spaces.changeChannel(owner, id, { action: 'create', name: '共享' })).channels[1]!.id;
+  const channelId = (await spaces.changeChannel(owner, id, { action: 'create', name: '共享', kind: 'text' }))
+    .channels.find(c => c.name === '共享')!.id;
   const { chat } = spaces;
   spaces.join(member, inviteCode);
   const upload = (chunks: Iterable<Buffer> | AsyncIterable<Buffer>) => {

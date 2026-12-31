@@ -86,6 +86,7 @@ export class SpaceService {
     this.chat = new SpaceChat(db, (actor, spaceId, channelId, write) => {
       const member = this.requireMember(spaceId, actor.id);
       const channel = this.authorizeChannel(spaceId, channelId, actor.id, member.role as SpaceRole);
+      if (channel.kind !== 'text') throw Errors.invalidInput('语音频道只用于通话，请到文字频道收发消息和文件');
       const textMuted = Boolean(member.text_muted) || !channel.canWrite;
       if (write && textMuted) throw Errors.forbiddenHostOnly('你没有权限在该频道发送消息或附件');
       return { textMuted };

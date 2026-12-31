@@ -7,6 +7,7 @@ import '../../core/update_service.dart';
 import '../../platform/platform_bridge.dart';
 import '../dream_ui.dart';
 import 'latency.dart';
+import 'voice_avatar.dart';
 import '../settings/settings_page.dart';
 
 /// 托梦实时语音房间主界面（成员列表、说话高亮、单人音量、网络指标、房主管控、临时聊天与底部语控栏）。
@@ -525,8 +526,9 @@ class _MemberCard extends StatelessWidget {
     final avatar = InkWell(
       onTap: onVolume,
       customBorder: const CircleBorder(),
-      child: DreamAvatar(
+      child: VoiceAvatar(
         member.nickname,
+        device: member.deviceKind,
         size: grid ? 62 : 44,
         speaking: speaking,
       ),

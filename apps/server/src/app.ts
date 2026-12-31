@@ -9,7 +9,7 @@ import {
   sendJson,
 } from './http-utils.js';
 import { LiveKitServiceGateway, type LiveKitGateway } from './livekit.js';
-import { RoomService } from './room-service.js';
+import { RoomService, voiceContext } from './room-service.js';
 import { handleUpdatesDownload, handleUpdatesManifest } from './updates.js';
 
 export interface TuoMengAppOptions {
@@ -181,7 +181,7 @@ async function handleRequest(
         roomName: body.roomName,
         createSecret,
       },
-      ctx,
+      voiceContext(ctx, body.deviceKind),
     );
     sendJson(res, 201, result);
     return;
@@ -196,7 +196,7 @@ async function handleRequest(
         nickname: body.nickname,
         clientId: body.clientId,
       },
-      ctx,
+      voiceContext(ctx, body.deviceKind),
     );
     sendJson(res, 200, result);
     return;

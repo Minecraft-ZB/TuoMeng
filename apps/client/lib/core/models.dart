@@ -1,4 +1,15 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
+
+/// Share only the device category for this voice admission.
+String? get localVoiceDevice => switch (Platform.operatingSystem) {
+  'android' || 'ios' => 'mobile',
+  'windows' || 'macos' || 'linux' => 'desktop',
+  _ => null,
+};
+
+String? voiceDeviceKind(Object? value) =>
+    value == 'mobile' || value == 'desktop' ? value as String : null;
 
 /// 语音输入模式：自由麦（VAD）或按键说话（PTT）。
 enum VoiceInputMode {
@@ -478,6 +489,7 @@ class ServerRoomMember {
     required this.role,
     required this.isHostMuted,
     this.joinedAt,
+    this.deviceKind,
   });
 
   final String participantId;
@@ -485,6 +497,7 @@ class ServerRoomMember {
   final String role;
   final bool isHostMuted;
   final DateTime? joinedAt;
+  final String? deviceKind;
 
   bool get isHost => role == 'host';
 
@@ -496,6 +509,7 @@ class ServerRoomMember {
       role: (json['role'] ?? 'member').toString(),
       isHostMuted: json['isHostMuted'] == true,
       joinedAt: joinedRaw != null ? DateTime.tryParse(joinedRaw) : null,
+      deviceKind: voiceDeviceKind(json['deviceKind']),
     );
   }
 }
@@ -556,6 +570,7 @@ class RoomMemberView {
     required this.inputMode,
     required this.volume,
     this.isLiveKitConnected = true,
+    this.deviceKind,
     this.rttMs,
   });
 
@@ -572,6 +587,7 @@ class RoomMemberView {
   /// 本机收听该成员的倍率，0 静音，1 原音量，最高 2 倍。
   final double volume;
   final bool isLiveKitConnected;
+  final String? deviceKind;
 
   /// 该成员到语音服务器的网络往返时间。未测到或已过期时为空。
   final double? rttMs;
@@ -601,6 +617,7 @@ class RoomMemberView {
       inputMode: inputMode ?? this.inputMode,
       volume: listeningVolume(volume ?? this.volume),
       isLiveKitConnected: isLiveKitConnected ?? this.isLiveKitConnected,
+      deviceKind: deviceKind,
       rttMs: rttMs,
     );
   }

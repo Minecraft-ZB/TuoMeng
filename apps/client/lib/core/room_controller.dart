@@ -123,6 +123,8 @@ class VoiceRoomController extends ChangeNotifier {
   MicPermissionState _micPermission = MicPermissionState.denied;
   List<PlatformAudioDevice> _audioDevices = const <PlatformAudioDevice>[];
   AudioOutputRoute _currentOutputRoute = AudioOutputRoute.unknown;
+  int? _routeRequest;
+  bool get switchingOutput => _routeRequest == _audioSession;
   String? _activeInput;
   String? _activeOutput;
   String? _audioDeviceWarning;
@@ -316,6 +318,7 @@ class VoiceRoomController extends ChangeNotifier {
             : (peerState?.inputMode ?? VoiceInputMode.vad),
         volume: _memberVolumes[m.participantId] ?? 1.0,
         isLiveKitConnected: isLocal || lkRemote != null,
+        deviceKind: isLocal ? localVoiceDevice : m.deviceKind,
         rttMs: _memberLatency.read(m.participantId),
       );
     }
@@ -335,6 +338,7 @@ class VoiceRoomController extends ChangeNotifier {
         inputMode: _policy.inputMode,
         volume: 1.0,
         isLiveKitConnected: true,
+        deviceKind: localVoiceDevice,
         rttMs: _memberLatency.read(currentSession.participantId),
       ),
     );
@@ -503,6 +507,10 @@ class VoiceRoomController extends ChangeNotifier {
         final wasReconnecting =
             _connectionPhase == RoomConnectionPhase.reconnecting;
         _connectionPhase = phase;
+        if (phase == RoomConnectionPhase.connected &&
+            _bridge.supportsAudioOutputRouteSwitch) {
+          unawaited(refreshAudioDevices());
+        }
         if (phase != RoomConnectionPhase.connected) {
           _stopMicFeedback();
           _networkMetrics = const NetworkMetricsSnapshot();
@@ -1327,16 +1335,41 @@ class VoiceRoomController extends ChangeNotifier {
 
   /// 切换移动端输出路由（蓝牙 / 扬声器 / 听筒；严禁破坏手动静音状态）。
   Future<void> selectAudioOutputRoute(AudioOutputRoute route) async {
-    final ok = await _bridge.setAudioOutputRoute(route);
-    if (ok) {
-      _currentOutputRoute = route;
-      _settings = _settings.copyWith(preferredOutputRoute: route);
-      await _profileStore.save(_settings);
-      _policy.onAudioRouteChanged();
-      if (isInRoom) {
-        await _applyMicPolicyToLiveKit();
+    final generation = _audioSession;
+    if (!_readyForAudioFeedback || switchingOutput ||
+        !_bridge.supportsAudioOutputRouteSwitch || _policy.interruptedBySystem) {
+      return;
+    }
+    _routeRequest = generation;
+    _safeNotify();
+    try {
+      final accepted = await _bridge.setAudioOutputRoute(route);
+      // Android accepts a routing request before the device actually changes.
+      // Don't store a preference or light up the button on acknowledgement.
+      for (var i = 0; i < (accepted ? 9 : 1); i++) {
+        if (i > 0) await Future<void>.delayed(const Duration(milliseconds: 150));
+        if (!_currentCall(generation) || !_readyForAudioFeedback ||
+            _policy.interruptedBySystem) {
+          return;
+        }
+        final actual = await _bridge.getCurrentAudioOutputRoute();
+        if (!_currentCall(generation) || !_readyForAudioFeedback ||
+            _policy.interruptedBySystem) {
+          return;
+        }
+        _currentOutputRoute = actual;
+        if (actual != route || !accepted) continue;
+        _settings = _settings.copyWith(preferredOutputRoute: actual);
+        await _profileStore.save(_settings);
+        return;
       }
-      _safeNotify();
+    } catch (_) {
+      if (_currentCall(generation)) await refreshAudioDevices();
+    } finally {
+      if (_routeRequest == generation) {
+        _routeRequest = null;
+        _safeNotify();
+      }
     }
   }
 
@@ -1876,10 +1909,9 @@ class VoiceRoomController extends ChangeNotifier {
       }
 
       if (!_currentCall(generation)) return;
-      _connectionPhase = RoomConnectionPhase.disconnected;
-      _errorMessage = '重连语音服务失败，请点击离开或检查网络后重新加入';
-      await _syncBackgroundAndTray();
-      _safeNotify();
+      // Leaving clears the admission that otherwise blocks a manual rejoin.
+      // Keep the saved mute state and never reclaim a call on another device.
+      await leaveRoom(notice: '语音已断开，网络恢复后请重新加入频道。');
     } finally {
       if (_currentCall(generation)) {
         _reconnectingSession = false;

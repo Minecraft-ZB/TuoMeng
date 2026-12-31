@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
+import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart' as ph;
@@ -315,6 +316,13 @@ class AndroidPlatformBridge extends PlatformBridge {
         'setAudioOutputRoute',
         <String, Object?>{'route': route.name},
       );
+      if (ok == true && Platform.isAndroid) {
+        // Keep LiveKit's own AudioSwitch preference in sync when it rebuilds
+        // the call. Never force the speaker over newly attached headphones.
+        await lk.AudioManager.instance.setSpeakerOutputPreferred(
+          route == AudioOutputRoute.speaker,
+        );
+      }
       return ok ?? false;
     } on MissingPluginException {
       return false;

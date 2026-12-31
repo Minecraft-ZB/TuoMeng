@@ -9,9 +9,11 @@ import '../../core/space_client.dart';
 import '../dream_ui.dart';
 import 'channel_chat.dart';
 import 'latency.dart';
+import 'voice_avatar.dart';
 
 part 'space_forms.dart';
 part 'space_people.dart';
+part 'space_voice.dart';
 
 const _caption = TextStyle(fontSize: 12, color: starlight);
 const _accent = Color(0xff213c3c);
@@ -117,10 +119,10 @@ class _SpacePanelState extends State<SpacePanelView> {
   void _apply(SpaceDetail data, {String? preferred}) {
     final current =
         _channel(data, preferred ?? _selected) ??
+        _channel(data, widget.current) ??
         data.channels
             .where((c) => c.isText && c.allowed && c.unlocked)
             .firstOrNull ??
-        _channel(data, widget.current) ??
         data.channels.where((c) => c.allowed && c.unlocked).firstOrNull ??
         data.channels.firstOrNull;
     setState(() {
@@ -292,7 +294,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     }
   }
 
-  Widget _joinId(String id) {
+  Widget _joinId(String id, {bool mobile = false}) {
     return Tooltip(
       message: '复制服务器加入 ID',
       child: Material(
@@ -302,7 +304,8 @@ class _SpacePanelState extends State<SpacePanelView> {
           key: const Key('space_join_id'),
           onTap: () => _copyId(id),
           borderRadius: BorderRadius.circular(10),
-          child: Padding(
+          child: Container(
+            constraints: BoxConstraints(minHeight: mobile ? 44 : 0),
             padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
             child: Row(
               mainAxisSize: MainAxisSize.min,
@@ -540,7 +543,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     );
   }
 
-  Widget _channels(SpaceDetail data) {
+  Widget _channels(SpaceDetail data, {required bool narrow}) {
     Widget section(bool text) {
       final channels = data.channels.where(
         (item) =>
@@ -553,7 +556,7 @@ class _SpacePanelState extends State<SpacePanelView> {
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
           SizedBox(
-            height: 35,
+            height: narrow ? 48 : 35,
             child: Row(
               children: [
                 Expanded(
@@ -605,10 +608,12 @@ class _SpacePanelState extends State<SpacePanelView> {
                     onPressed: _busy
                         ? null
                         : () => _edit(kind: text ? 'text' : 'voice'),
-                    visualDensity: VisualDensity.compact,
-                    icon: const Icon(
+                    visualDensity: narrow
+                        ? VisualDensity.standard
+                        : VisualDensity.compact,
+                    icon: Icon(
                       Icons.add_rounded,
-                      size: 18,
+                      size: narrow ? 23 : 18,
                       color: workspaceSubtle,
                     ),
                   ),
@@ -621,7 +626,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                 padding: EdgeInsets.fromLTRB(22, 6, 0, 6),
                 child: Text('还没有频道', style: _caption),
               ),
-            for (final c in channels) _channelRow(data, c),
+            for (final c in channels) _channelRow(data, c, narrow: narrow),
           ],
         ],
       );
@@ -701,7 +706,9 @@ class _SpacePanelState extends State<SpacePanelView> {
               ),
             ),
           Expanded(
-            child: data == null ? const SizedBox.shrink() : _channels(data),
+            child: data == null
+                ? const SizedBox.shrink()
+                : _channels(data, narrow: narrow),
           ),
           if (widget.dock != null && !compact)
             widget.dock!(false)
@@ -714,7 +721,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     );
   }
 
-  Widget _channelRow(SpaceDetail data, VoiceChannel c) {
+  Widget _channelRow(SpaceDetail data, VoiceChannel c, {required bool narrow}) {
     final current = widget.current == c.id;
     final selected = _selected == c.id;
     final usable = c.allowed && c.unlocked;
@@ -760,7 +767,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                   : null,
               onLongPress: canEdit && !_busy ? () => _edit(channel: c) : null,
               child: SizedBox(
-                height: 38,
+                height: narrow ? 50 : 38,
                 child: Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 9),
                   child: Row(
@@ -777,7 +784,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                                 ? FontWeight.w700
                                 : FontWeight.w500,
                             color: color,
-                            fontSize: 14,
+                            fontSize: narrow ? 16 : 14,
                           ),
                         ),
                       ),
@@ -822,14 +829,20 @@ class _SpacePanelState extends State<SpacePanelView> {
           ),
           if (!c.isText && usable) ...[
             if (peers.isNotEmpty)
-              for (final member in peers) _voiceRow(room!, member)
+              for (final member in peers)
+                _voiceRow(room!, member, narrow: narrow)
             else
               for (final m in present)
                 Padding(
                   padding: const EdgeInsets.fromLTRB(28, 5, 8, 5),
                   child: Row(
                     children: [
-                      DreamAvatar(m.name, size: 21, photo: client.portrait(m)),
+                      VoiceAvatar(
+                        m.name,
+                        size: narrow ? 30 : 23,
+                        device: m.deviceKind,
+                        photo: client.portrait(m),
+                      ),
                       const SizedBox(width: 8),
                       Expanded(
                         child: Text(
@@ -860,7 +873,7 @@ class _SpacePanelState extends State<SpacePanelView> {
   Widget _voiceRow(
     VoiceRoomController room,
     RoomMemberView m, {
-    bool small = false,
+    required bool narrow,
   }) {
     final speaking = m.isSpeaking;
     final profile = _data?.members
@@ -886,7 +899,12 @@ class _SpacePanelState extends State<SpacePanelView> {
       onTap: openVolume,
       onSecondaryTap: openVolume,
       child: Padding(
-        padding: EdgeInsets.fromLTRB(small ? 4 : 22, 5, 6, 5),
+        padding: EdgeInsets.fromLTRB(
+          narrow ? 10 : 22,
+          narrow ? 9 : 5,
+          6,
+          narrow ? 9 : 5,
+        ),
         child: Row(
           children: [
             Tooltip(
@@ -897,9 +915,10 @@ class _SpacePanelState extends State<SpacePanelView> {
                   : m.isLocal
                   ? '我的麦克风'
                   : '调整收听音量',
-              child: DreamAvatar(
+              child: VoiceAvatar(
                 name,
-                size: 23,
+                device: m.deviceKind ?? profile?.deviceKind,
+                size: narrow ? 30 : 23,
                 speaking: speaking,
                 photo: client.portrait(profile),
               ),
@@ -947,13 +966,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     final canEdit =
         c != null && (data.owner || (data.manages && canOpen && c.canWrite));
     final here = c != null && c.id == widget.current;
-    final joinLabel = here
-        ? '当前语音'
-        : widget.current != null
-        ? '切换语音'
-        : '加入语音';
     final title = c?.name ?? '选择频道';
-    final join = canOpen && !c.isText;
 
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -995,11 +1008,9 @@ class _SpacePanelState extends State<SpacePanelView> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
-                        if (!short && canOpen && (!c.isText || !c.canWrite))
+                        if (!short && canOpen && !c.canWrite)
                           Text(
-                            !c.canWrite
-                                ? '${c.isText ? '只读' : '仅收听'} · 当前身份不能发言'
-                                : '${c.people} 人在语音',
+                            c.isText ? '只读 · 当前身份不能发言' : '仅收听 · 当前身份不能发言',
                             style: _caption,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
@@ -1007,49 +1018,10 @@ class _SpacePanelState extends State<SpacePanelView> {
                       ],
                     ),
                   ),
-                  if (join)
-                    narrow || short
-                        ? Tooltip(
-                            message: joinLabel,
-                            child: FilledButton.tonal(
-                              key: const Key('space_voice_join'),
-                              style: FilledButton.styleFrom(
-                                minimumSize: const Size(54, 36),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 9,
-                                ),
-                                foregroundColor: dreamMint,
-                                backgroundColor: _accent,
-                              ),
-                              onPressed: here || _busy ? null : () => _join(c),
-                              child: Text(
-                                here
-                                    ? '通话中'
-                                    : widget.current == null
-                                    ? '加入'
-                                    : '切换',
-                              ),
-                            ),
-                          )
-                        : FilledButton.tonalIcon(
-                            key: const Key('space_voice_join'),
-                            style: FilledButton.styleFrom(
-                              padding: const EdgeInsets.symmetric(
-                                horizontal: 14,
-                              ),
-                              minimumSize: const Size(64, 36),
-                            ),
-                            onPressed: here || _busy ? null : () => _join(c),
-                            icon: const Icon(
-                              Icons.headphones_rounded,
-                              size: 17,
-                            ),
-                            label: Text(joinLabel),
-                          ),
                   if (canEdit)
                     PopupMenuButton<String>(
                       tooltip: '调整频道',
-                      icon: const Icon(Icons.tune_rounded, size: 21),
+                      icon: Icon(Icons.tune_rounded, size: narrow ? 24 : 21),
                       enabled: !_busy,
                       onSelected: (option) => option == 'edit'
                           ? _edit(channel: c)
@@ -1084,8 +1056,8 @@ class _SpacePanelState extends State<SpacePanelView> {
                       !rosterDrawer && !_hideRoster
                           ? Icons.people_alt_rounded
                           : Icons.people_alt_outlined,
-                      size: 21,
-                      color: !rosterDrawer && !_hideRoster
+                      size: narrow ? 26 : 21,
+                      color: narrow || (!rosterDrawer && !_hideRoster)
                           ? moonlight
                           : workspaceSubtle,
                     ),
@@ -1096,8 +1068,20 @@ class _SpacePanelState extends State<SpacePanelView> {
           ),
         if (!tiny) const Divider(height: 1, color: workspaceLine),
         Expanded(
-          child: canOpen
-              ? ChannelChat(
+          child: !canOpen
+              ? _gate(c)
+              : !c.isText
+              ? _VoiceStage(
+                  key: ValueKey((client.id, c.id)),
+                  client: client,
+                  data: data,
+                  channel: c,
+                  room: here ? widget.call : null,
+                  current: here,
+                  switching: widget.current != null,
+                  join: _busy ? null : () => _join(c),
+                )
+              : ChannelChat(
                   key: ValueKey((client.id, c.id)),
                   client: client,
                   channel: c.id,
@@ -1108,8 +1092,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                   },
                   channelName: c.name,
                   title: '',
-                )
-              : _gate(c),
+                ),
         ),
       ],
     );
@@ -1155,12 +1138,14 @@ class _SpacePanelState extends State<SpacePanelView> {
 
   Widget _layout(BuildContext context, BoxConstraints box) {
     final data = _data;
-    final narrow = box.maxWidth < 740;
+    final landscapePhone =
+        box.maxHeight < 420 && box.maxWidth >= 540 && box.maxWidth < 960;
+    final narrow = box.maxWidth < 740 || landscapePhone;
     final hasRail = widget.rail != null;
     final drawerRoster = box.maxWidth < 980;
     final showRoster = !drawerRoster && !_hideRoster;
     final compact = narrow || box.maxHeight < 374;
-    final short = box.maxHeight < 265;
+    final short = box.maxHeight < 265 || landscapePhone;
     final tiny = box.maxHeight < 190;
     final left = (box.maxWidth * .207).clamp(219.0, 252.0);
     final right = (box.maxWidth * .202).clamp(219.0, 255.0);
@@ -1173,8 +1158,8 @@ class _SpacePanelState extends State<SpacePanelView> {
             onAction: _action,
             call: widget.call,
           );
+    final active = data == null ? null : _channel(data, widget.current);
     final sidebar = _channelPane(data, narrow: narrow, compact: compact);
-    final members = widget.call?.members ?? const <RoomMemberView>[];
     final content = Column(
       children: [
         if (_problem != null && !tiny)
@@ -1222,32 +1207,6 @@ class _SpacePanelState extends State<SpacePanelView> {
                           const Spacer(),
                           _callControls(widget.call!),
                         ],
-                      ),
-                    if (narrow && !short && members.isNotEmpty)
-                      Material(
-                        color: channelBase,
-                        child: SizedBox(
-                          height: 39,
-                          child: ListView.separated(
-                            padding: const EdgeInsets.symmetric(horizontal: 8),
-                            scrollDirection: Axis.horizontal,
-                            itemCount: members.length,
-                            separatorBuilder: (_, _) => const VerticalDivider(
-                              width: 13,
-                              indent: 8,
-                              endIndent: 8,
-                              color: workspaceLine,
-                            ),
-                            itemBuilder: (context, i) => SizedBox(
-                              width: 161,
-                              child: _voiceRow(
-                                widget.call!,
-                                members[i],
-                                small: true,
-                              ),
-                            ),
-                          ),
-                        ),
                       ),
                     Expanded(
                       child: data == null
@@ -1306,7 +1265,39 @@ class _SpacePanelState extends State<SpacePanelView> {
               )
             : null,
         endDrawer: drawerRoster && roster != null
-            ? Drawer(child: SafeArea(child: roster))
+            ? Drawer(
+                child: SafeArea(
+                  child: Column(
+                    children: [
+                      Expanded(child: roster),
+                      if (active != null &&
+                          box.maxHeight >= 265 &&
+                          !active.isText)
+                        Padding(
+                          padding: const EdgeInsets.all(12),
+                          child: FilledButton.tonalIcon(
+                            key: const Key('space_roster_return'),
+                            style: FilledButton.styleFrom(
+                              minimumSize: const Size.fromHeight(50),
+                              foregroundColor: dreamMint,
+                              backgroundColor: _accent,
+                            ),
+                            onPressed: () {
+                              _frame.currentState?.closeEndDrawer();
+                              _select(active);
+                            },
+                            icon: const Icon(Icons.headphones_rounded),
+                            label: Text(
+                              '回到语音「${active.name}」',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              )
             : null,
         body: SafeArea(child: content),
       ),
@@ -1317,24 +1308,27 @@ class _SpacePanelState extends State<SpacePanelView> {
     return Material(
       color: channelBase,
       child: SizedBox(
-        height: 42,
+        height: 52,
         child: Row(
           children: [
             IconButton(
               tooltip: '频道列表',
               onPressed: () => _frame.currentState?.openDrawer(),
-              icon: const Icon(Icons.menu_rounded, size: 21),
+              icon: const Icon(Icons.menu_rounded, size: 26),
             ),
             Expanded(
               child: InkWell(
                 onTap: () => _frame.currentState?.openDrawer(),
-                child: Text(
-                  data.name.isEmpty ? client.name : data.name,
-                  overflow: TextOverflow.ellipsis,
-                  maxLines: 1,
-                  style: const TextStyle(
-                    fontSize: 15,
-                    fontWeight: FontWeight.w700,
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: Text(
+                    data.name.isEmpty ? client.name : data.name,
+                    overflow: TextOverflow.ellipsis,
+                    maxLines: 1,
+                    style: const TextStyle(
+                      fontSize: 16,
+                      fontWeight: FontWeight.w700,
+                    ),
                   ),
                 ),
               ),
@@ -1344,7 +1338,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                 flex: 2,
                 child: Padding(
                   padding: const EdgeInsets.only(right: 10),
-                  child: _joinId(data.inviteCode!),
+                  child: _joinId(data.inviteCode!, mobile: true),
                 ),
               ),
           ],

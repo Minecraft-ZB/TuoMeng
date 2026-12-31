@@ -297,9 +297,27 @@ class SettingsPage extends StatelessWidget {
                               builder: (context, enabled, _) => SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 title: const Text('优先直连广州'),
-                                subtitle: const Text(
-                                  '仅影响托梦。优先用本机网络，直连受限时沿用系统线路。切换后请重新加入语音。',
-                                ),
+                                subtitle: windows
+                                    ? const Text(
+                                        '仅影响托梦。优先用本机网络，直连受限时沿用系统线路。切换后请重新加入语音。',
+                                      )
+                                    : ValueListenableBuilder<AndroidRouteStatus>(
+                                        valueListenable: directNetwork.androidStatus,
+                                        builder: (_, status, _) => Text(
+                                          !enabled
+                                              ? '已关闭，跟随系统网络。'
+                                              : switch (status) {
+                                                  AndroidRouteStatus.physical =>
+                                                    '本机网络可达广州，进语音时优先尝试直连。',
+                                                  AndroidRouteStatus.checking =>
+                                                    '正在检查本机网络…',
+                                                  AndroidRouteStatus.system =>
+                                                    '正在使用系统默认网络。进语音前会重新检查。',
+                                                  AndroidRouteStatus.fallback =>
+                                                    '暂时无法确认直连，跟随系统网络，可能经过 VPN。',
+                                                },
+                                        ),
+                                      ),
                                 value: enabled,
                                 onChanged: directNetwork.change,
                               ),
@@ -470,20 +488,28 @@ class SettingsPage extends StatelessWidget {
                               if (bridge
                                   .supportsAudioOutputRouteSwitch) ...<Widget>[
                                 Text(
-                                  '当前输出路由：${_routeLabel(controller.currentOutputRoute)}',
+                                  controller.isInRoom
+                                      ? '当前声音从${_routeLabel(controller.currentOutputRoute)}播放'
+                                      : '加入语音后可在底部切换免提和听筒。',
                                   style: const TextStyle(
                                     fontWeight: FontWeight.w600,
                                   ),
                                 ),
                                 const SizedBox(height: 8),
-                                Wrap(
+                                if (controller.isInRoom) Wrap(
                                   spacing: 8,
                                   runSpacing: 8,
                                   children:
                                       <AudioOutputRoute>[
-                                        AudioOutputRoute.bluetooth,
                                         AudioOutputRoute.speaker,
                                         AudioOutputRoute.earpiece,
+                                        for (final route in [
+                                          AudioOutputRoute.bluetooth,
+                                          AudioOutputRoute.wiredHeadset,
+                                        ])
+                                          if (controller.outputDevices.any(
+                                            (d) => d.route == route,
+                                          )) route,
                                       ].map((route) {
                                         final selected =
                                             controller.currentOutputRoute ==
@@ -491,8 +517,20 @@ class SettingsPage extends StatelessWidget {
                                         return ChoiceChip(
                                           label: Text(_routeLabel(route)),
                                           selected: selected,
-                                          onSelected: (_) => controller
-                                              .selectAudioOutputRoute(route),
+                                          onSelected: controller.switchingOutput ||
+                                                  controller.isInterruptedBySystem
+                                              ? null
+                                              : (_) async {
+                                                  final call = controller.callGeneration;
+                                                  await controller.selectAudioOutputRoute(route);
+                                                  if (context.mounted &&
+                                                      call == controller.callGeneration &&
+                                                      controller.currentOutputRoute != route) {
+                                                    ScaffoldMessenger.of(context).showSnackBar(
+                                                      const SnackBar(content: Text('手机没有切换到所选设备，请检查通话输出。')),
+                                                    );
+                                                  }
+                                                },
                                         );
                                       }).toList(),
                                 ),

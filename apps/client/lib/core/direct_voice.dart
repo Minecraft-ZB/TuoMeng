@@ -4,7 +4,7 @@ import 'dart:typed_data';
 
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 // Native peer construction mirrors flutter_webrtc 1.8.0. Keep this boundary
-// isolated until it exposes an interface preference on Windows.
+// isolated until it exposes a per-peer interface preference.
 // ignore: implementation_imports
 import 'package:flutter_webrtc/src/native/rtc_peerconnection_impl.dart';
 import 'package:livekit_client/livekit_client.dart' as lk;
@@ -19,8 +19,7 @@ Future<lk.Room> createVoiceRoom(
   lk.RoomOptions options,
 ) async {
   final service = Uri.tryParse(url);
-  if (!Platform.isWindows ||
-      directNetwork.gateway == null ||
+  if (!directNetwork.canPreferVoice ||
       service == null ||
       !directNetwork.matches(service)) {
     return lk.Room(roomOptions: options);

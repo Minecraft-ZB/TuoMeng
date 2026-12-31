@@ -647,6 +647,7 @@ void main() {
                 'isDefault': true,
                 'voiceCount': 1,
               },
+              {'id': 'chat', 'name': '队伍聊天', 'kind': 'text'},
             ],
             'members': [
               {
@@ -659,7 +660,7 @@ void main() {
           }, 200);
         }
         if (request.url.path ==
-            '/api/v1/spaces/space-a/channels/default/messages') {
+            '/api/v1/spaces/space-a/channels/chat/messages') {
           expect(request.headers['authorization'], 'Bearer demo');
           if (request.method == 'GET') {
             return jsonResp({'messages': [], 'hasMore': false}, 200);
@@ -673,6 +674,7 @@ void main() {
           }, 201);
         }
         if (request.url.path == '/api/v1/spaces/space-a/voice') {
+          expect(jsonDecode(request.body)['deviceKind'], 'desktop');
           return jsonResp(<String, Object?>{
             'roomId': 'rm_ui',
             'roomName': '周五开黑车队',
@@ -706,6 +708,7 @@ void main() {
               <String, Object?>{
                 'participantId': 'p_bob',
                 'nickname': '鲍勃',
+                'deviceKind': 'mobile',
                 'role': 'member',
                 'isHostMuted': false,
               },
@@ -768,6 +771,11 @@ void main() {
       expect(roomController.isInRoom, isFalse);
       expect(bridge.deviceQueries, 0);
       expect(find.text('TS-TEST-0001'), findsOneWidget);
+      expect(find.byKey(const Key('chat_input_field')), findsOneWidget);
+      await tester.tap(find.byKey(const Key('space_channel_default')));
+      await tester.pump(const Duration(milliseconds: 350));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
       await tester.tap(find.text('加入语音'));
       await tester.pumpAndSettle();
       if (guest) {
@@ -803,7 +811,12 @@ void main() {
       await tester.tap(find.text('关闭'));
       await tester.pumpAndSettle();
       expect(find.textContaining('艾丽丝'), findsWidgets);
-      expect(find.text('鲍勃'), findsOneWidget);
+      for (final key in ['voice_card_p_bob', 'voice_peer_p_bob']) {
+        final member = find.byKey(ValueKey(key));
+        expect(member, findsOneWidget);
+        expect(find.descendant(of: member, matching: find.text('鲍勃')), findsOneWidget);
+        expect(find.descendant(of: member, matching: find.byTooltip('手机端')), findsOneWidget);
+      }
 
       // 触发说话指示灯与实时网络统计
       liveKit.speakers.add(<String>{'p_bob'});
@@ -823,7 +836,12 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('已手动静音'), findsOneWidget);
 
-      // 常驻频道使用经过账号认证的历史消息接口。
+      // 通话中只能在文字频道收发消息，切频道后不改变闭麦。
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
+      await tester.tap(find.byKey(const Key('space_channel_chat')));
+      await tester.pumpAndSettle();
+      expect(roomController.isInRoom, isTrue);
+      expect(roomController.isManualMuted, isTrue);
       expect(find.textContaining('长期保存'), findsOneWidget);
       await tester.enterText(find.byKey(const Key('chat_input_field')), '中路集合');
       await tester.tap(find.byKey(const Key('chat_send_button')));
@@ -859,14 +877,14 @@ void main() {
       tester.view.resetViewInsets();
       await tester.pumpAndSettle();
 
-      // 点击离房，回到首页并释放房间定时器
+      // 横屏挂断仍停在文字频道，展开频道抽屉可以返回服务器首页。
       await tester.tap(find.byKey(const Key('leave_room_button')));
       await tester.pumpAndSettle();
       expect(roomController.isInRoom, isFalse);
-      expect(find.text('周五开黑车队'), findsOneWidget);
       expect(find.byKey(const Key('chat_input_field')),findsOneWidget);
       await tester.tap(find.byTooltip('频道列表'));
       await tester.pumpAndSettle();
+      expect(find.text('周五开黑车队'), findsWidgets);
       await tester.tap(find.byKey(const Key('server_home')));
       await tester.pumpAndSettle();
       expect(find.text('我的服务器'), findsOneWidget);

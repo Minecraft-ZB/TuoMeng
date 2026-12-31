@@ -9,6 +9,8 @@ import '../../core/room_controller.dart';
 import '../../platform/platform_bridge.dart';
 import '../dream_ui.dart';
 
+part 'mobile_voice_controls.dart';
+
 const _background = Color(0xFF191A20);
 const _secondary = Color(0xFFA5A8B2);
 const _connected = Color(0xFF43D694);
@@ -59,6 +61,15 @@ class WorkspaceVoiceDock extends StatelessWidget {
                 media.size.height <= 360 ||
                 media.size.height - media.viewInsets.bottom < 240);
         final width = box.maxWidth;
+        if (room.bridge.supportsAudioOutputRouteSwitch && !_windows) {
+          final landscape =
+              media.size.height < 440 && media.size.width > media.size.height;
+          return _phoneDock(
+            context,
+            width,
+            short || landscape || box.maxHeight < 116,
+          );
+        }
         return Material(
           color: _background,
           child: Padding(
@@ -197,7 +208,11 @@ class WorkspaceVoiceDock extends StatelessWidget {
         onTap: openNetwork,
         borderRadius: _radius,
         child: SizedBox(
-          height: compact ? 36 : 25,
+          height: room.bridge.supportsAudioOutputRouteSwitch
+              ? 48
+              : compact
+              ? 36
+              : 25,
           width: iconOnly
               ? 30
               : compact
@@ -245,7 +260,11 @@ class WorkspaceVoiceDock extends StatelessWidget {
       borderRadius: _radius,
       onTap: room.isBusy ? null : openVoice,
       child: SizedBox(
-        height: compact ? 36 : 23,
+        height: room.bridge.supportsAudioOutputRouteSwitch
+            ? 48
+            : compact
+            ? 36
+            : 23,
         child: Row(
           mainAxisAlignment: iconOnly
               ? MainAxisAlignment.center
@@ -458,7 +477,6 @@ class WorkspaceVoiceDock extends StatelessWidget {
     final deaf = room.isDeafened;
     final ptt = _ptt;
     final enabled = _ready;
-    final route = room.currentOutputRoute;
     return [
       _button(
         size,
@@ -502,33 +520,6 @@ class WorkspaceVoiceDock extends StatelessWidget {
         enabled ? room.toggleDeafen : null,
         danger: deaf,
       ),
-      if (room.bridge.supportsAudioOutputRouteSwitch)
-        PopupMenuButton<AudioOutputRoute>(
-          tooltip: '切换音频输出路由',
-          enabled: enabled,
-          initialValue: route,
-          onSelected: room.selectAudioOutputRoute,
-          itemBuilder: (_) => const [
-            PopupMenuItem(
-              value: AudioOutputRoute.bluetooth,
-              child: Text('蓝牙耳机'),
-            ),
-            PopupMenuItem(value: AudioOutputRoute.speaker, child: Text('扬声器')),
-            PopupMenuItem(value: AudioOutputRoute.earpiece, child: Text('听筒')),
-          ],
-          child: SizedBox.square(
-            dimension: size,
-            child: Icon(
-              switch (route) {
-                AudioOutputRoute.bluetooth => Icons.bluetooth_audio_rounded,
-                AudioOutputRoute.earpiece => Icons.phone_in_talk_rounded,
-                _ => Icons.speaker_phone_rounded,
-              },
-              color: _secondary,
-              size: 19,
-            ),
-          ),
-        ),
       _button(
         size,
         'workspace_voice_settings',

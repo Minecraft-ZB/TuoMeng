@@ -45,13 +45,14 @@ class SpaceMember {
       voiceMuted = d['voiceMuted'] == true,
       textMuted = d['textMuted'] == true,
       channel = d['channelId'] as String?,
+      deviceKind = voiceDeviceKind(d['deviceKind']),
       pending = d['pendingChannelId'] as String?,
       participant = d['participantId'] as String?;
   final String id, name, role;
   final String? avatarVersion;
   final List<String> roles;
   final bool blocked, voiceMuted, textMuted;
-  final String? channel, pending, participant;
+  final String? channel, pending, participant, deviceKind;
   String get badge => switch (role) {
     'owner' => '房主',
     'admin' => '管理员',
@@ -283,6 +284,7 @@ class SpaceClient {
     String? expectedParticipantId,
   }) async => RoomSessionData.fromJson(
     await _call('$_path/voice', {
+      'deviceKind': ?localVoiceDevice,
       if (channel != 'default') 'channelId': channel,
       if (expectedParticipantId != null) ...{
         'moved': true,

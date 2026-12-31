@@ -3,6 +3,7 @@ import 'dart:collection';
 import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import '../../core/api_client.dart';
@@ -11,6 +12,7 @@ import '../../core/space_client.dart';
 import '../dream_ui.dart';
 import 'attachment_view.dart';
 import 'chat_paste.dart';
+import 'message_text.dart';
 
 const _composerColor = Color(0xff33343e);
 const _highlight = Color(0xffb6b9ff);
@@ -38,6 +40,8 @@ class _ChannelChatState extends State<ChannelChat> {
   final _text = TextEditingController();
   final _focus = FocusNode();
   final _scroll = ScrollController();
+  List<SpaceMessage>? _dragRows;
+  int? _dragPointer;
   Timer? _timer;
   bool _more = false,
       _polling = false,
@@ -72,6 +76,8 @@ class _ChannelChatState extends State<ChannelChat> {
       return false;
     }
     _messages.clear();
+    _dragRows = null;
+    _dragPointer = null;
     _draftGeneration++;
     _pending.clear();
     _text.clear();
@@ -504,7 +510,7 @@ class _ChannelChatState extends State<ChannelChat> {
                       const SizedBox(height: 3),
                     ],
                     if (m.text.isNotEmpty)
-                      SelectableText(
+                      MessageText(
                         m.text,
                         style: TextStyle(
                           fontSize: compact ? 14 : 15,
@@ -571,7 +577,16 @@ class _ChannelChatState extends State<ChannelChat> {
     );
   }
 
-  Widget _history(List<SpaceMessage> messages, bool compact) {
+  void _endDrag(PointerEvent event) {
+    if (event.pointer != _dragPointer) return;
+    setState(() {
+      _dragPointer = null;
+      _dragRows = null;
+    });
+  }
+
+  Widget _history(List<SpaceMessage> current, bool compact) {
+    final messages = _dragRows ?? current;
     if (messages.isEmpty) {
       if (!_done) {
         return const Center(
@@ -601,30 +616,43 @@ class _ChannelChatState extends State<ChannelChat> {
       for (var i = 0; i < messages.length; i++)
         messages[i].id: messages.length - 1 - i,
     };
-    return ListView.builder(
-      key: const Key('channel_history'),
-      reverse: true,
-      controller: _scroll,
-      findChildIndexCallback: (key) =>
-          key is ValueKey<int> ? positions[key.value] : null,
-      padding: const EdgeInsets.only(bottom: 10),
-      itemCount:
-          messages.length + (_more || widget.channelName != null ? 1 : 0),
-      itemBuilder: (_, i) {
-        if (i < messages.length) {
-          return _message(messages, messages.length - i - 1, compact);
+    // In a bottom-anchored list each incoming row moves older text. Keep
+    // polling (including access revocations) but hold layout until mouse up.
+    return Listener(
+      onPointerDown: (event) {
+        if (event.kind == PointerDeviceKind.mouse &&
+            event.buttons == kPrimaryMouseButton) {
+          _dragRows = messages;
+          _dragPointer = event.pointer;
         }
-        if (!_more) {
-          return _welcome(compact: compact, empty: false);
-        }
-        return TextButton(
-          onPressed: _older ? null : () => _refresh(older: true),
-          child: Text(
-            _older ? '加载中…' : '加载更早的消息',
-            style: const TextStyle(color: _highlight),
-          ),
-        );
       },
+      onPointerUp: _endDrag,
+      onPointerCancel: _endDrag,
+      child: ListView.builder(
+        key: const Key('channel_history'),
+        reverse: true,
+        controller: _scroll,
+        findChildIndexCallback: (key) =>
+            key is ValueKey<int> ? positions[key.value] : null,
+        padding: const EdgeInsets.only(bottom: 10),
+        itemCount:
+            messages.length + (_more || widget.channelName != null ? 1 : 0),
+        itemBuilder: (_, i) {
+          if (i < messages.length) {
+            return _message(messages, messages.length - i - 1, compact);
+          }
+          if (!_more) {
+            return _welcome(compact: compact, empty: false);
+          }
+          return TextButton(
+            onPressed: _older ? null : () => _refresh(older: true),
+            child: Text(
+              _older ? '加载中…' : '加载更早的消息',
+              style: const TextStyle(color: _highlight),
+            ),
+          );
+        },
+      ),
     );
   }
 
@@ -633,10 +661,10 @@ class _ChannelChatState extends State<ChannelChat> {
     final compact = box.maxWidth < 430;
     final hint = widget.channelName;
     final maySend = !_sending && !_reading && _done;
-    final buttonSize = tiny
-        ? 34.0
+    final buttonSize = box.maxWidth < 260 || box.maxHeight < 80
+        ? 36.0
         : compact
-        ? 38.0
+        ? 48.0
         : 40.0;
     final iconBounds = BoxConstraints.tightFor(
       width: buttonSize,
@@ -665,10 +693,10 @@ class _ChannelChatState extends State<ChannelChat> {
                   tooltip: '添加附件',
                   enabled: maySend,
                   padding: EdgeInsets.zero,
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.add_circle_rounded,
                     color: Color(0xffc8cad4),
-                    size: 22,
+                    size: compact ? 26 : 22,
                   ),
                   color: channelBase,
                   shape: RoundedRectangleBorder(
@@ -773,10 +801,10 @@ class _ChannelChatState extends State<ChannelChat> {
                   onPressed: maySend ? () => _pick(true) : null,
                   padding: EdgeInsets.zero,
                   constraints: iconBounds,
-                  icon: const Icon(
+                  icon: Icon(
                     Icons.image_outlined,
                     color: Color(0xffc8cad4),
-                    size: 21,
+                    size: compact ? 25 : 21,
                   ),
                 ),
               if (!compact)
@@ -797,10 +825,10 @@ class _ChannelChatState extends State<ChannelChat> {
                 padding: EdgeInsets.zero,
                 constraints: iconBounds,
                 onPressed: maySend ? () => _send() : null,
-                icon: const Icon(
+                icon: Icon(
                   Icons.send_rounded,
                   color: _highlight,
-                  size: 20,
+                  size: compact ? 24 : 20,
                 ),
               ),
             ],

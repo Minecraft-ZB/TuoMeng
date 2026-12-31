@@ -63,6 +63,7 @@ class _Call extends VoiceRoomController {
   bool isPttTransmitting = false;
   @override
   AudioOutputRoute currentOutputRoute = AudioOutputRoute.unknown;
+  bool ignoreRequest = false;
 
   final actions = <String>[];
   void refresh() => notifyListeners();
@@ -105,6 +106,7 @@ class _Call extends VoiceRoomController {
 
   @override
   Future<void> selectAudioOutputRoute(AudioOutputRoute route) async {
+    if (ignoreRequest) return;
     currentOutputRoute = route;
     refresh();
   }
@@ -160,6 +162,62 @@ Future<void> _render(
 Finder _key(String value) => find.byKey(Key(value));
 
 void main() {
+  testWidgets('mobile speaker toggles the real route and preserves mute', (
+    tester,
+  ) async {
+    final room = _fixture(tester, 'android')
+      ..isManualMuted = true
+      ..currentOutputRoute = AudioOutputRoute.earpiece;
+    await _render(tester, room, 320, compact: true);
+    final speaker = _key('speaker_toggle_button');
+    expect(find.text('免提关'), findsOneWidget);
+    await tester.tap(speaker);
+    await tester.pumpAndSettle();
+    expect(room.currentOutputRoute, AudioOutputRoute.speaker);
+    expect(find.text('免提开'), findsOneWidget);
+    await tester.tap(speaker);
+    await tester.pumpAndSettle();
+    expect(room.currentOutputRoute, AudioOutputRoute.earpiece);
+    room.ignoreRequest = true;
+    await tester.tap(speaker);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('手机没有切换'), findsOneWidget);
+    expect(find.text('免提关'), findsOneWidget);
+    expect(room.isManualMuted, isTrue);
+  });
+
+  testWidgets('mobile headphones require an explicit output selection', (
+    tester,
+  ) async {
+    final room = _fixture(tester, 'android')
+      ..currentOutputRoute = AudioOutputRoute.bluetooth;
+    await _render(tester, room, 375, compact: true);
+    await tester.tap(_key('speaker_toggle_button'));
+    await tester.pumpAndSettle();
+    expect(room.currentOutputRoute, AudioOutputRoute.bluetooth);
+    await tester.tap(find.text('免提外放'));
+    await tester.pumpAndSettle();
+    expect(room.currentOutputRoute, AudioOutputRoute.speaker);
+  });
+
+  testWidgets('mobile reconnect always exposes exit and cannot open mic', (
+    tester,
+  ) async {
+    final room = _fixture(tester, 'android')
+      ..connectionPhase = RoomConnectionPhase.reconnecting
+      ..isBusy = true
+      ..isManualMuted = true;
+    for (final short in [true, false]) {
+      await _render(tester, room, 320, compact: true, short: short);
+      expect(find.text('正在重连'), findsOneWidget);
+      await tester.tap(_key('mute_toggle_button'));
+      expect(room.isManualMuted, isTrue);
+      await tester.tap(_key('leave_room_button'));
+      expect(tester.takeException(), isNull);
+    }
+    expect(room.actions, ['leave', 'leave']);
+  });
+
   testWidgets(
     'persistent dock keeps controls and gain accessible in a 210px rail',
     (tester) async {
@@ -277,7 +335,9 @@ void main() {
             await _render(tester, room, width, compact: true, short: short);
             expect(
               tester.getSize(find.byType(WorkspaceVoiceDock)).height,
-              lessThanOrEqualTo(short ? 44 : 84),
+              lessThanOrEqualTo(
+                platform == 'windows' ? (short ? 44 : 84) : (short ? 52 : 116),
+              ),
             );
             for (final key in [
               'mute_toggle_button',
@@ -294,6 +354,18 @@ void main() {
               );
             }
             if (platform != 'windows') {
+              for (final key in [
+                'mute_toggle_button',
+                'deafen_toggle_button',
+                'speaker_toggle_button',
+                'leave_room_button',
+              ]) {
+                final size = tester.getSize(_key(key));
+                expect(size.height, greaterThanOrEqualTo(48));
+                if (!short || width >= 320) {
+                  expect(size.width, greaterThanOrEqualTo(48));
+                }
+              }
               expect(find.byTooltip('切换音频输出路由'), findsOneWidget);
               expect(find.byTooltip('切换说话模式'), findsNothing);
               expect(find.byType(Slider), findsNothing);

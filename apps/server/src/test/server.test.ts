@@ -232,9 +232,9 @@ test('HTTP renames synchronize across devices and live calls without changing sp
   assert.equal(updated.joinId, settings.joinId);
   assert.deepEqual(updated.roles, ['新手']);
   assert.equal((await get('spaces', other.token)).body.spaces[0].name, updated.name);
-  const messages = space + '/channels/default/messages';
+  const messages = space + '/channels/' + updated.channels.find((c: {kind: string}) => c.kind === 'text').id + '/messages';
   await post(messages, owner.token, { text: '原消息' });
-  const call = (await post(space + '/voice', owner.token)).body;
+  const call = (await post(space + '/voice', owner.token, { deviceKind: 'mobile' })).body;
   const renamed = (await post('auth/profile', phone, { nickname: '  新名字  ' })).body.user;
   assert.equal(renamed.id, owner.user.id);
   assert.equal((await get('spaces', owner.token)).body.user.nickname, '新名字');
@@ -242,6 +242,8 @@ test('HTTP renames synchronize across devices and live calls without changing sp
   const state = (await get('rooms/' + call.roomId + '/state', call.sessionToken)).body;
   assert.equal(state.members[0].participantId, call.participantId);
   assert.equal(state.members[0].nickname, '新名字');
+  assert.equal(state.members[0].deviceKind, 'mobile');
+  assert.equal((await get(space, other.token)).body.members[0].deviceKind, 'mobile');
   assert.equal((await post(messages, owner.token, { text: '新消息' })).body.nickname, '新名字');
   const history = (await get(messages, other.token)).body.messages;
   assert.deepEqual(history.map((m: { nickname: string }) => m.nickname), ['原名', '新名字']);
@@ -551,9 +553,9 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   assert.equal((await get(base, outside.headers)).status, 404);
   const promote = await post(base + '/members', { action: 'admin', userId: mod.id, enabled: true }, owner.headers);
   assert.equal(promote.status, 200);
-  const creation = await post(base + '/channels', { action: 'create', name: '夜读' }, mod.headers);
+  const creation = await post(base + '/channels', { action: 'create', name: '夜读', kind: 'text' }, mod.headers);
   assert.equal(creation.body.role, 'admin');
-  const channelId = creation.body.channels[1].id;
+  const channelId = creation.body.channels.find((c: {name: string}) => c.name === '夜读').id;
   const scope = base + '/channels/' + channelId;
   const history = scope + '/messages';
   const lobby = base + '/channels/default/messages';
@@ -566,7 +568,15 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   }
   assert.equal((await post(history, { text: '空'.repeat(2001) }, member.headers)).status, 400);
   assert.equal((await post(history, { text: '  ' }, member.headers)).status, 400);
-  assert.deepEqual((await get(lobby, member.headers)).body.messages, []);
+  assert.equal((await get(lobby, member.headers)).status, 400);
+  assert.equal((await post(lobby, { text: '误发' }, owner.headers)).status, 400);
+  const voice = await post(base + '/channels', { action: 'create', name: '语音 2', kind: 'voice' }, mod.headers);
+  const voiceId = voice.body.channels.find((c: {name: string}) => c.name === '语音 2').id;
+  assert.equal((await get(base + '/channels/' + voiceId + '/messages', owner.headers)).status, 400);
+  const wrong = await fetch(server.baseUrl + '/api/v1/' + base + '/channels/' + voiceId + '/files', {
+    method: 'POST', headers: { ...owner.headers, 'X-File-Name': 'forbidden.txt' }, body: 'old client',
+  });
+  assert.equal(wrong.status, 400);
   assert.equal((await get(history, outside.headers)).status, 404);
   const page = async (params: string) => {
     const { body } = await get(history + '?' + params, owner.headers);
@@ -603,7 +613,9 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   const file = scope + '/files/' + image.attachment.id;
   assert.equal((await get(file, {})).status, 401);
   assert.equal((await get(file, outside.headers)).status, 404);
-  assert.equal((await get(base + '/channels/default/files/' + image.attachment.id, owner.headers)).status, 404);
+  assert.equal((await get(base + '/channels/default/files/' + image.attachment.id, owner.headers)).status, 400);
+  const otherText = initial.body.channels[1].id;
+  assert.equal((await get(base + '/channels/' + otherText + '/files/' + image.attachment.id, owner.headers)).status, 404);
 
   await server.close();
   server = await startTestServer({ identityDb });

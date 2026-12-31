@@ -514,7 +514,7 @@ Future<SpaceDetail?> _editChannel(
       if (access == 'roles') _identityChips(data.roles, roles, change),
       const SizedBox(height: 18),
       _rule(
-        text ? '谁可以发消息' : '谁可以开麦和发消息',
+        text ? '谁可以发消息' : '谁可以开麦',
         write,
         (v) => change(() => write = v),
         allowOwner: data.owner,

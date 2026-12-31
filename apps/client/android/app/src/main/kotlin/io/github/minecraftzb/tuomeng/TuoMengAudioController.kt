@@ -408,16 +408,14 @@ class TuoMengAudioController(private val appContext: Context) {
     }
 
     fun setAudioOutputRoute(route: String): Boolean {
-        if (route !in VALID_OUTPUT_ROUTES) {
+        if (!isCallSessionActive || route !in VALID_OUTPUT_ROUTES ||
+            audioManager.mode == AudioManager.MODE_IN_CALL || audioManager.mode == AudioManager.MODE_RINGTONE) {
             return false
         }
 
-        preferredRoute = route
-        if (isCallSessionActive) {
-            try {
-                audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
-            } catch (_: RuntimeException) {
-            }
+        try {
+            audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
+        } catch (_: RuntimeException) {
         }
 
         val switched = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -427,7 +425,8 @@ class TuoMengAudioController(private val appContext: Context) {
         }
 
         if (switched) {
-            notifyRouteChanged("user_selected_$route", explicitRoute = route, force = true)
+            preferredRoute = route
+            notifyRouteChanged("route_requested", force = true)
         }
         return switched
     }
@@ -451,7 +450,7 @@ class TuoMengAudioController(private val appContext: Context) {
             if (ok) {
                 val route = mapDeviceTypeToRoute(target.type)
                 preferredRoute = route
-                notifyRouteChanged("device_selected", explicitRoute = route, force = true)
+                notifyRouteChanged("device_selected", force = true)
             }
             return ok
         }
@@ -647,9 +646,7 @@ class TuoMengAudioController(private val appContext: Context) {
                     audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
                 } catch (_: RuntimeException) {
                 }
-                preferredRoute?.let { route ->
-                    setAudioOutputRoute(route)
-                }
+                restoreRouteAfterInterruption()
                 val activeRoute = getCurrentAudioOutputRoute()
                 if (interruptedByPhoneCall) {
                     interruptedByPhoneCall = false
@@ -695,9 +692,7 @@ class TuoMengAudioController(private val appContext: Context) {
                 audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             } catch (_: RuntimeException) {
             }
-            preferredRoute?.let { route ->
-                setAudioOutputRoute(route)
-            }
+            restoreRouteAfterInterruption()
             TuoMengEventBridge.emitLifecycleEvent(
                 type = "phoneCallEnded",
                 reason = "audio_mode_restored",
@@ -705,6 +700,18 @@ class TuoMengAudioController(private val appContext: Context) {
                 activeRoute = getCurrentAudioOutputRoute(),
             )
         }
+    }
+
+    private fun restoreRouteAfterInterruption() {
+        val route = preferredRoute ?: return
+        // A headset may have been connected while focus belonged to a call.
+        if (route == ROUTE_SPEAKER &&
+            getCurrentAudioOutputRoute() != ROUTE_SPEAKER
+        ) {
+            preferredRoute = null
+            return
+        }
+        setAudioOutputRoute(route)
     }
 
     private fun notifyRouteChanged(

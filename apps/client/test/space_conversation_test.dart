@@ -76,12 +76,16 @@ class _Chat extends Fake implements SpaceClient {
           'role': 'member',
           'channelId': 'default',
           'participantId': 'p-$id',
+          if (id == 'a') 'deviceKind': 'mobile',
         },
     ],
   });
 }
 
 class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
+  @override
+  RoomConnectionPhase connectionPhase = RoomConnectionPhase.connected;
+
   @override
   int get callGeneration => 1;
   @override
@@ -116,6 +120,7 @@ class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
           isDeafened: false,
           inputMode: VoiceInputMode.vad,
           volume: 1,
+          deviceKind: id == 'b' ? 'desktop' : null,
           rttMs: waiting ? null : (id == 'b' ? 42.6 : 0.8),
         ),
     ];
@@ -247,6 +252,148 @@ void main() {
     );
     expect(t.takeException(), isNull);
   });
+
+  testWidgets(
+    'phone voice grid shows devices, opens volume, and never scrolls sideways',
+    (t) async {
+      t.view.physicalSize = const Size(320, 568);
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      final call = _Call()..roster();
+      await t.pumpWidget(
+        MaterialApp(
+          home: SpacePanelView(
+            client: _Chat(),
+            call: call,
+            current: 'default',
+            dock: (_) => const SizedBox(height: 116),
+          ),
+        ),
+      );
+      await t.pumpAndSettle();
+      final grid = find.byKey(const Key('voice_members'));
+      expect(
+        t.widget<SingleChildScrollView>(grid).scrollDirection,
+        Axis.vertical,
+      );
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
+      final first = find.byKey(const ValueKey('voice_card_p-a'));
+      final second = find.byKey(const ValueKey('voice_card_p-b'));
+      expect(t.getRect(first).top, t.getRect(second).top);
+      expect(first.hitTestable(), findsOneWidget);
+      expect(second.hitTestable(), findsOneWidget);
+      expect(
+        find.descendant(of: first, matching: find.byTooltip('手机端')),
+        findsOneWidget,
+      );
+      expect(
+        find.descendant(of: second, matching: find.byTooltip('电脑端')),
+        findsOneWidget,
+      );
+      await t.tap(second);
+      await t.pumpAndSettle();
+      expect(find.byKey(const ValueKey('room_volume_p-b')), findsOneWidget);
+      await t.tap(find.text('完成'));
+      await t.pumpAndSettle();
+      call.connectionPhase = RoomConnectionPhase.reconnecting;
+      call.roster();
+      await t.pumpAndSettle();
+      expect(find.text('正在重连'), findsOneWidget);
+      call.connectionPhase = RoomConnectionPhase.connected;
+      call.roster(rejoined: true);
+      await t.pumpAndSettle();
+      expect(find.byTooltip('手机端'), findsNothing);
+      expect(first, findsNothing);
+      await t.tap(find.byTooltip('频道列表'));
+      await t.pumpAndSettle();
+      final channel = find.byKey(const ValueKey('space_channel_chat'));
+      expect(t.getSize(channel).height, greaterThanOrEqualTo(48));
+      await t.tap(channel);
+      await t.pumpAndSettle();
+      for (final key in ['chat_send_button', 'chat_attach_button']) {
+        final action = find.byKey(Key(key));
+        expect(t.getSize(action).width, greaterThanOrEqualTo(48));
+        expect(t.getSize(action).height, greaterThanOrEqualTo(48));
+      }
+      await t.tap(find.byTooltip('成员与权限'));
+      await t.pumpAndSettle();
+      expect(
+        t.getSize(find.byTooltip('管理 同一个昵称').first).height,
+        greaterThanOrEqualTo(48),
+      );
+      await t.tap(find.byKey(const Key('space_roster_return')));
+      await t.pumpAndSettle();
+      expect(second.hitTestable(), findsOneWidget);
+      expect(find.byKey(const Key('chat_input_field')), findsNothing);
+      expect(t.takeException(), isNull);
+    },
+  );
+
+  testWidgets(
+    'six and ten callers fit the phone grid without horizontal scrolling',
+    (t) async {
+      t.view.devicePixelRatio = 1;
+      addTearDown(t.view.resetPhysicalSize);
+      addTearDown(t.view.resetDevicePixelRatio);
+      for (final (size, count) in [
+        (const Size(320, 568), 6),
+        (const Size(320, 568), 10),
+        (const Size(360, 760), 10),
+        (const Size(760, 360), 10),
+      ]) {
+        t.view.physicalSize = size;
+        final call = _Call()..roster();
+        call.members = [
+          for (var i = 0; i < count; i++)
+            RoomMemberView(
+              participantId: 'extra-$i',
+              nickname: '很长的用户名称不会挤掉设备类型 $i',
+              role: 'member',
+              isLocal: false,
+              isSpeaking: i == 1,
+              isMuted: i == 2,
+              isHostMuted: false,
+              isDeafened: false,
+              inputMode: VoiceInputMode.vad,
+              volume: 1,
+              deviceKind: i.isEven ? 'mobile' : 'desktop',
+              rttMs: 215,
+            ),
+        ];
+        await t.pumpWidget(
+          MaterialApp(
+            home: SpacePanelView(
+              client: _Chat(),
+              call: call,
+              current: 'default',
+              dock: (_) => SizedBox(height: size.height < 400 ? 52 : 116),
+            ),
+          ),
+        );
+        await t.pumpAndSettle();
+        final viewport = t.getRect(find.byKey(const Key('voice_members')));
+        for (var i = 0; i < count; i++) {
+          final card = find.byKey(ValueKey('voice_card_extra-$i'));
+          expect(card.hitTestable(), findsOneWidget);
+          final rect = t.getRect(card);
+          expect(rect.height, greaterThanOrEqualTo(48));
+          expect(viewport.contains(rect.bottomRight), isTrue);
+        }
+        if (size.width > size.height) {
+          await t.tap(find.byTooltip('成员与权限'));
+          await t.pumpAndSettle();
+          await t.tap(find.byKey(const Key('space_roster_return')));
+          await t.pumpAndSettle();
+          expect(
+            find.byKey(const Key('voice_members')).hitTestable(),
+            findsOneWidget,
+          );
+        }
+        expect(t.takeException(), isNull);
+      }
+    },
+  );
 
   testWidgets(
     'voice roster sorts by presence and matches ping and controls by live participant ID',

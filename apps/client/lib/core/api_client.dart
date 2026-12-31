@@ -5,6 +5,7 @@ import 'dart:typed_data';
 
 import 'package:http/http.dart' as http;
 
+import 'direct_network.dart';
 import 'models.dart';
 
 /// 托梦房间、邀请、短期凭证与房主管控 HTTP API 客户端（严格对齐 `docs/protocol-v1.md` 第 3 节）。
@@ -12,7 +13,9 @@ class TuoMengApiClient {
   TuoMengApiClient({
     http.Client? httpClient,
     Duration timeout = const Duration(seconds: 12),
-  })  : _http = httpClient ?? http.Client(),
+  })  : _http = httpClient ?? (Platform.isAndroid && directNetwork.supported
+            ? AndroidServiceClient(directNetwork)
+            : http.Client()),
         _ownsClient = httpClient == null,
         _timeout = timeout;
 
@@ -231,6 +234,7 @@ class TuoMengApiClient {
     final body = <String, Object?>{
       'nickname': nickname.trim(),
       'clientId': clientId,
+      'deviceKind': ?localVoiceDevice,
       if (roomName != null && roomName.trim().isNotEmpty)
         'roomName': roomName.trim(),
     };
@@ -257,6 +261,7 @@ class TuoMengApiClient {
         'inviteCode': inviteCode.trim(),
         'nickname': nickname.trim(),
         'clientId': clientId,
+        'deviceKind': ?localVoiceDevice,
       },
     );
     return RoomSessionData.fromJson(data, fallbackNickname: nickname.trim());
