@@ -1,0 +1,111 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { day, readEvents } from '../diagnostic-events.js';
+import { mediaEvents } from '../monitor.js';
+import { monitorData } from '../monitor-query.js';
+import { MonitorStore, type Sample } from '../monitor-store.js';
+
+const now = Date.now();
+const current: Sample = {
+  at: now,
+  apiOk: true,
+  mediaOk: true,
+  mediaSeats: 1,
+  rooms: 1,
+  seats: 1,
+  lagMs: 5,
+  cpuPct: 4,
+  ramPct: 44,
+  memoryMB: 60,
+  diskFreeGB: 15,
+  inKbps: 200,
+  outKbps: 125,
+  rssPct: 20,
+  apiRequests: 15,
+  apiErrors: 1,
+  slowMs: 86,
+};
+function batch(at: number, offset: number, n: number) {
+  return readEvents(
+    {
+      device: 'abcdefff01234567',
+      platform: 'android',
+      version: '0.3.9+22',
+      events: Array.from({ length: n }, (_, i) => ({
+        at,
+        id: 'batch_one_' + (i + offset),
+        kind: 'voice.quality',
+        level: 'info',
+        data: {
+          rttMs: 32 + i,
+          phase: 'connected',
+          trace: 'a'.repeat(16),
+          file: 'private',
+          route: 'system',
+          token: 'secret',
+        },
+      })),
+    },
+    'u_x',
+    now,
+  );
+}
+test('overlapping media samples, 210 simultaneous client events, cursor, focus and chart peaks', (t) => {
+  const store = new MonitorStore(':memory:');
+  t.after(() => store.close());
+  const { db } = store;
+  assert.throws(() => batch(now, 0, 81));
+  for (let i = 0; i < 3; i++) assert.equal(store.put(batch(now, i * 70, 70)), 70);
+  store.sample(current);
+  const first = monitorData(db, '', current, now);
+  assert.equal(first.series[0]?.rttMs, 101);
+  assert.equal(first.current.online, 1);
+  assert.equal(first.events.length, 200);
+  assert.equal(first.events[0]?.data.file, undefined);
+  const id = Number(first.events.at(-1)?.id);
+  const second = monitorData(db, 'before=' + first.nextBefore + '&beforeId=' + id, current, now);
+  assert.equal(second.events.length, 10);
+  assert.equal(
+    monitorData(db, 'focus=4', current, now).events.some((e) => e.id === 4),
+    true,
+  );
+  assert.equal(monitorData(db, 'device=77777777', current, now).events.length, 0);
+  const media = mediaEvents(
+    [
+      {
+        at: now,
+        key: 'a'.repeat(32),
+        kind: 'media.gap',
+        level: 'warn',
+        data: { room: 'raw identity', durationMs: 9312, participant: 'f'.repeat(10), untrusted: 'message' },
+      },
+    ],
+    now,
+  );
+  assert.equal(store.put(media), 1);
+  assert.equal(store.put(media), 0);
+  const data = monitorData(db, '', current, now);
+  assert.deepEqual(data.incidents[0]?.data, { participant: 'f'.repeat(10), durationMs: 9312 });
+  store.trim(now + 8 * day);
+  assert.equal(monitorData(db, '', current, now).events.length, 200);
+  store.trim(now + 31 * day);
+  assert.equal(monitorData(db, '', current, now).events.length, 0);
+});
+test('maintenance removes routine data and expired grants, an operator change revokes existing sessions', (t) => {
+  const store = new MonitorStore(':memory:');
+  t.after(() => store.close());
+  const { db, access } = store;
+  store.put(batch(now, 0, 2));
+  access.configure('operator1');
+  const { token } = access.exchange(access.issue('operator1'));
+  const outstanding = access.issue('operator1');
+  access.configure('operator2');
+  assert.throws(() => access.verify(token));
+  assert.throws(() => access.exchange(outstanding));
+  const code = access.issue();
+  store.trim(now + 8 * day);
+  assert.throws(() => access.exchange(code));
+  const summary = monitorData(db, '', current, now);
+  assert.equal(summary.devices.length, 0);
+  assert.equal(summary.events.length, 0);
+});

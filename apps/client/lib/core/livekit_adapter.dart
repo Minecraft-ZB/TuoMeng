@@ -5,6 +5,7 @@ import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart' as lk;
 
 import 'android_call_audio.dart';
+import 'diagnostics.dart';
 import 'direct_voice.dart';
 import 'livekit_microphone.dart';
 import 'local_voice_activity.dart';
@@ -206,9 +207,20 @@ class RealLiveKitAdapter
         if (failed == false) _reported = false;
       } else if (++_misses >= 2 && !_reported && !_recovery.isClosed) {
         _reported = true;
+        Diagnostics.event('audio.issue', {
+          'reason': 'microphone',
+          'phase': 'stalled',
+          'missing': _misses,
+        }, level: 'warn');
         _recovery.add(null);
       }
-    } catch (_) {
+    } catch (e) {
+      if (generation == _monitorGeneration) {
+        Diagnostics.event('audio.issue', {
+          'reason': 'probe',
+          'code': Diagnostics.code(e),
+        }, level: 'warn');
+      }
       // A native read failure alone is not evidence that a track has stopped.
       if (generation == _monitorGeneration) _misses = 0;
     } finally {
@@ -334,9 +346,15 @@ class RealLiveKitAdapter
     _roomListener = listener;
     _bindRoomEvents(listener, room);
 
+    final clock = Stopwatch()..start();
+    Diagnostics.event('voice.transport', {'phase': 'connecting'});
     try {
       await room.connect(url, token);
       if (!_current(room)) return;
+      Diagnostics.event('voice.transport', {
+        'phase': 'connected',
+        'durationMs': clock.elapsedMilliseconds,
+      });
       _connectionPhaseController.add(RoomConnectionPhase.connected);
 
       await setMicrophoneEnabled(
@@ -349,6 +367,11 @@ class RealLiveKitAdapter
       _emitRemoteParticipantsSnapshot(room);
       await _applyRemoteTrackVolumes(room);
     } catch (e) {
+      Diagnostics.event('voice.transport', {
+        'phase': 'failed',
+        'durationMs': clock.elapsedMilliseconds,
+        'code': Diagnostics.code(e),
+      }, level: 'error');
       if (_current(room)) await disconnect();
       rethrow;
     }
@@ -357,6 +380,9 @@ class RealLiveKitAdapter
   void _bindRoomEvents(lk.EventsListener<lk.RoomEvent> listener, lk.Room room) {
     void reconnecting() {
       if (!_current(room)) return;
+      Diagnostics.event('voice.transport', {
+        'phase': 'reconnecting',
+      }, level: 'warn');
       _stopMonitoring();
       _networkMetricsController.add(const NetworkMetricsSnapshot());
       if (!_connectionPhaseController.isClosed) {
@@ -449,6 +475,7 @@ class RealLiveKitAdapter
       ..on<lk.RoomReconnectingEvent>((_) => reconnecting())
       ..on<lk.RoomReconnectedEvent>((_) {
         if (!identical(room, _room) || _intentionalDisconnect) return;
+        Diagnostics.event('voice.transport', {'phase': 'restored'});
         _startMonitoring(room);
         if (!_connectionPhaseController.isClosed) {
           _connectionPhaseController.add(RoomConnectionPhase.connected);
@@ -458,6 +485,10 @@ class RealLiveKitAdapter
       })
       ..on<lk.RoomDisconnectedEvent>((event) {
         if (!identical(room, _room) || _intentionalDisconnect) return;
+        Diagnostics.event('voice.transport', {
+          'phase': 'disconnected',
+          'reason': event.reason?.name ?? 'unknown',
+        }, level: 'warn');
         _stopMonitoring();
         _networkMetricsController.add(const NetworkMetricsSnapshot());
         if (!_connectionPhaseController.isClosed) {
@@ -586,11 +617,21 @@ class RealLiveKitAdapter
         canEnable: () => _canPublish(room, local),
       );
     }
-    await _microphone!.apply(
-      enabled,
-      _buildCaptureOptions(audioProcessing, inputDeviceId),
-      forceRestart: forceRestartTrack,
-    );
+    try {
+      await _microphone!.apply(
+        enabled,
+        _buildCaptureOptions(audioProcessing, inputDeviceId),
+        forceRestart: forceRestartTrack,
+      );
+    } catch (e) {
+      Diagnostics.event('audio.issue', {
+        'phase': 'failed',
+        'reason': 'microphone',
+        'muted': !enabled,
+        'code': Diagnostics.code(e),
+      }, level: 'error');
+      rethrow;
+    }
   }
 
   @override
@@ -641,7 +682,13 @@ class RealLiveKitAdapter
     if (room != null) {
       try {
         await room.disconnect();
-      } catch (_) {}
+      } catch (e) {
+        Diagnostics.event('voice.transport', {
+          'phase': 'failed',
+          'reason': 'leave',
+          'code': Diagnostics.code(e),
+        }, level: 'warn');
+      }
       try {
         await room.dispose();
       } catch (_) {}

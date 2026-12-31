@@ -1,3 +1,4 @@
+import { alias } from './monitor-access.js';
 import http from 'node:http';
 import { Lobby } from './lobby.js';
 import type { ServerConfig } from './config.js';
@@ -61,15 +62,15 @@ export function createTuoMengApp(
   const roomService = new RoomService(config, livekit, {
     nowProvider: options.nowProvider,
   });
-  const lobby = new Lobby(config, roomService, options.nowProvider);
+  const lobby = new Lobby(config, roomService, livekit, options.nowProvider);
 
   const server = http.createServer((req, res) => {
     const startedAt = Date.now();
-    const method = req.method ?? 'GET';
-    const rawUrl = req.url ?? '/';
+    res.once('close', () => lobby.monitor.record(req, res, startedAt));
 
     void handleRequest(req, res, config, roomService, livekit, lobby)
       .catch((err: unknown) => {
+        lobby.monitor.tag(req,{code:isAppError(err)?err.code:'INTERNAL_ERROR'});
         if (res.headersSent) {
           res.destroy();
           return;
@@ -80,16 +81,6 @@ export function createTuoMengApp(
         }
         const internal = Errors.internalError();
         sendJson(res, internal.statusCode, internal.toEnvelope());
-      })
-      .finally(() => {
-        if (config.logRequests) {
-          // Privacy-safe access log: path only (no query strings, tokens, invite codes, or bodies).
-          const safePath = rawUrl.split('?')[0] ?? '/';
-          const durationMs = Date.now() - startedAt;
-          console.log(
-            `[tuomeng-server] ${method} ${safePath} -> ${res.statusCode} (${durationMs}ms)`,
-          );
-        }
       });
   });
 
@@ -157,7 +148,8 @@ async function handleRequest(
   }
 
   const ctx = resolveRequestEndpoints(req, config);
-  if (pathname.startsWith('/api/v1/auth/') || pathname === '/api/v1/spaces' ||
+  if (pathname === '/api/v1/diagnostics' || pathname === '/api/v1/monitor' ||
+      pathname.startsWith('/api/v1/monitor/') || pathname.startsWith('/api/v1/auth/') || pathname === '/api/v1/spaces' ||
       pathname.startsWith('/api/v1/spaces/')) {
     return lobby.handle(req, res, parsedUrl, ctx);
   }
@@ -206,6 +198,7 @@ async function handleRequest(
   if (method === 'POST' && pathname === '/api/v1/sessions/renew') {
     const token = extractBearerToken(req);
     const result = await roomService.renewSession(token, ctx);
+    lobby.monitor.tag(req, {room:alias(result.roomId),participant:alias(result.participantId),hostMuted:result.isHostMuted});
     sendJson(res, 200, result);
     return;
   }
@@ -214,12 +207,14 @@ async function handleRequest(
   const roomAction = parseRoomActionPath(pathname);
   if (roomAction) {
     const { roomId, action } = roomAction;
+    lobby.monitor.tag(req,{room:alias(roomId)});
 
     if (method === 'GET' && action === 'state') {
       const token = extractBearerToken(req);
       const state = parsedUrl.searchParams.get('checkVoice') === '1'
         ? await roomService.getRoomStateWithVoice(token, roomId)
         : roomService.getRoomState(token, roomId);
+      if (state.voiceConnected===false) lobby.monitor.tag(req,{missing:true});
       sendJson(res, 200, state);
       return;
     }

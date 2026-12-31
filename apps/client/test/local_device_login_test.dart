@@ -6,7 +6,9 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tuomeng/core/api_client.dart';
+import 'package:tuomeng/core/diagnostics.dart';
 import 'package:tuomeng/core/livekit_adapter.dart';
 import 'package:tuomeng/core/lobby_controller.dart';
 import 'package:tuomeng/core/profile_store.dart';
@@ -121,6 +123,8 @@ void main() {
           });
         case '/api/v1/auth/logout':
           return json({'ok': true});
+        case '/api/v1/diagnostics':
+          return json({'ok': true, 'monitor': true});
         case '/api/v1/spaces':
           if (expired && request.headers['authorization'] != 'Bearer renewed') {
             return http.Response('{}', 401);
@@ -169,6 +173,40 @@ void main() {
     await lobby.start();
     return lobby;
   }
+
+  test('diagnostics bind only to a verified login and follow token rotation', () async {
+    SharedPreferences.setMockInitialValues({});
+    final dir = await Directory.systemTemp.createTemp('tm-login-diag');
+    final log = Diagnostics.instance = await Diagnostics.forTesting(dir);
+    addTearDown(() async {
+      log.dispose();
+      await log.settle();
+      await dir.delete(recursive: true);
+    });
+    final lobby = await open();
+    await log.settle();
+    await log.flush();
+    final uploads = requests.where((r) => r.url.path.endsWith('/diagnostics'));
+    expect(uploads, isEmpty);
+    await lobby.tryLocal('原房主');
+    await log.settle();
+    await log.flush();
+    expect(lobby.signedIn, isTrue);
+    expect(uploads.single.headers['authorization'], 'Bearer access');
+    expect(uploads.single.body, isNot(contains('原房主')));
+    expect(uploads.single.body, isNot(contains('test-device')));
+    expect(log.monitor, isTrue);
+    expired = true;
+    await lobby.refresh();
+    await log.flush();
+    expect(uploads, hasLength(2));
+    expect(uploads.last.headers['authorization'], 'Bearer renewed');
+    expect(uploads.last.body, isNot(contains('Bearer renewed')));
+    await lobby.logout();
+    await log.flush();
+    expect(uploads, hasLength(2));
+    expect(log.monitor, isFalse);
+  });
 
   test('another device can update both pictures and names without changing identity or channel', () async {
     vault.saved = jsonEncode({'nickname': '原房主', 'token': 'existing'});

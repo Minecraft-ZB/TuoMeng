@@ -1,3 +1,4 @@
+import { bindVoicePersistence } from '../voice-persistence.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmdirSync, unlinkSync } from 'node:fs';
@@ -803,4 +804,31 @@ test('crashed clients release voice and pending moves after renewal grace, healt
   assert.equal(updated.channels[0]?.voiceCount, 1);
   assert.equal(updated.members.find(m => m.id === member.id)?.channelId, undefined);
   assert.equal(rooms.getRoomState(renewed.sessionToken, live.roomId).members.length, 1);
+});
+
+test('restored voice keeps moderation, discards replaced devices, explicit leaves and expired seats',async t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  let clock=Date.now();
+  function restart(){
+    const result=setup(db,{},()=>clock);
+    bindVoicePersistence(db,result.rooms,result.spaces);
+    return result;
+  }
+  const {spaces}=restart();
+  const {id,inviteCode}=spaces.create(owner,'保留语音');
+  spaces.join(member,inviteCode);
+  const host=await spaces.voice(owner,id,ctx);
+  const first=await spaces.voice(member,id,ctx);
+  const next=await spaces.voice(member,id,ctx);
+  await spaces.changeMember(owner,id,{action:'voiceMute',userId:member.id,enabled:true});
+  assert.ok(!String(db.prepare('SELECT entries FROM current_voice').get()?.entries).includes(next.sessionToken));
+  const {rooms}=restart();
+  assert.equal(rooms.getMetricsSnapshot().concurrentOnlineMembers,2);
+  assert.throws(()=>rooms.getRoomState(first.sessionToken,first.roomId));
+  assert.equal((await rooms.renewSession(next.sessionToken,ctx)).isHostMuted,true);
+  await rooms.leaveRoom(host.sessionToken,host.roomId);
+  assert.equal(restart().rooms.getMetricsSnapshot().concurrentOnlineMembers,1);
+  clock+=86400000*30;
+  assert.equal(restart().rooms.getMetricsSnapshot().concurrentOnlineMembers,0);
 });

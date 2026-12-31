@@ -3,6 +3,7 @@ import 'dart:async';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 
 import 'models.dart';
+import 'diagnostics.dart';
 
 /// Each connection owns its own report IDs. Keep the primary media path
 /// first, and read the publisher too when LiveKit uses two connections.
@@ -20,6 +21,10 @@ class RtcNetworkMonitor {
   Timer? _timer;
   bool _polling = false;
   int _micRevision = 0;
+  final _clock = Stopwatch()..start();
+  int? _lastPoll;
+  int _empty = 0;
+  String? _failure;
 
   void start() {
     if (_timer != null) return;
@@ -38,13 +43,17 @@ class RtcNetworkMonitor {
   void stop() {
     _timer?.cancel();
     _timer = null;
+    _lastPoll = null;
+    _empty = 0;
+    _sampler.resetReceiver();
     resetSender();
   }
 
   Future<List<rtc.StatsReport>> _read(rtc.RTCPeerConnection pc) async {
     try {
       return await pc.getStats().timeout(const Duration(milliseconds: 1500));
-    } catch (_) {
+    } catch (e) {
+      _failure = Diagnostics.code(e);
       // A publisher may still be connecting while the subscriber is live.
       return const [];
     }
@@ -55,22 +64,72 @@ class RtcNetworkMonitor {
     _polling = true;
     final owner = _timer;
     final revision = _micRevision;
+    _failure = null;
     try {
       final reports = await Future.wait(connections().toSet().map(_read));
       if (owner != _timer) return;
-      onSample(
-        _sampler.sample(
-          reports,
-          sending: revision == _micRevision && microphoneEnabled(),
-        ),
+      final sample = _sampler.sample(
+        reports,
+        sending: revision == _micRevision && microphoneEnabled(),
       );
-    } catch (_) {
+      onSample(sample);
+      _report(sample, reports.every((s) => s.isEmpty));
+    } catch (e) {
       // Missing data must not terminate a call or leave a frozen reading.
       resetSender();
-      if (owner == _timer) onSample(const NetworkMetricsSnapshot());
+      if (owner == _timer) {
+        _failure = Diagnostics.code(e);
+        _sampler.resetReceiver();
+        onSample(const NetworkMetricsSnapshot());
+        _report(const NetworkMetricsSnapshot(), true);
+      }
     } finally {
       _polling = false;
     }
+  }
+
+  // Missing WebRTC reports and a late timer are useful clues. A quiet room,
+  // a muted microphone or a missing RTT alone are not proof of an outage.
+  void _report(NetworkMetricsSnapshot s, bool empty) {
+    final log = Diagnostics.instance;
+    if (log == null || !log.enabled) return;
+    final time = _clock.elapsedMilliseconds;
+    final gap = _lastPoll == null ? null : time - _lastPoll!;
+    _lastPoll = time;
+    final wasMissing = _empty >= 3;
+    _empty = empty ? _empty + 1 : 0;
+    if (_empty == 3 || (gap ?? 0) > 3000 || (wasMissing && !empty)) {
+      Diagnostics.event('voice.gap', {
+        'phase': wasMissing && !empty
+            ? 'restored'
+            : empty
+            ? 'missing'
+            : 'stalled',
+        'reason': 'stats',
+        'sampleMs': ?gap,
+        'missing': _empty,
+        'code': ?_failure,
+      }, level: wasMissing && !empty ? 'info' : 'warn');
+    }
+    num? round(double? n) =>
+        n == null || !n.isFinite ? null : (n * 100).round() / 100;
+    final loss = _sampler.intervalLossPct;
+    Diagnostics.event(
+      'voice.quality',
+      {
+        'rttMs': ?round(s.rttMs),
+        'lossPct': ?round(loss),
+        'jitterMs': ?round(s.jitterMs),
+        'sendKbps': ?round(s.sendKbps),
+        'recvKbps': ?round(_sampler.recvKbps),
+        'packetLoss': ?_sampler.intervalLost,
+        'route': log.route,
+        'sampleMs': ?gap,
+        if (empty) 'missing': _empty,
+        'code': ?_failure,
+      },
+      level: (loss ?? 0) >= 10 || (s.rttMs ?? 0) >= 500 ? 'warn' : 'info',
+    );
   }
 }
 
@@ -116,6 +175,7 @@ double? _iceRtt(List<rtc.StatsReport> reports) {
 }
 
 typedef _Counter = ({double bytes, double timestampUs});
+typedef _Inbound = ({double? bytes, double? count, double? lost, double time});
 typedef _Stream = (int, String, String);
 
 /// WebRTC on Windows, Android and iOS returns microsecond timestamps in
@@ -123,6 +183,17 @@ typedef _Stream = (int, String, String);
 /// transport headers, video, and any configured encoder bitrate.
 class RtcMetricsSampler {
   Map<_Stream, _Counter> _previous = {};
+  Map<_Stream, _Inbound> _incoming = {};
+  double? recvKbps;
+  double? intervalLossPct;
+  int? intervalLost;
+
+  void resetReceiver() {
+    _incoming.clear();
+    recvKbps = null;
+    intervalLossPct = null;
+    intervalLost = null;
+  }
 
   void resetSender() => _previous.clear();
 
@@ -131,6 +202,10 @@ class RtcMetricsSampler {
     required bool sending,
   }) {
     final next = <_Stream, _Counter>{};
+    final incoming = <_Stream, _Inbound>{};
+    double? down;
+    double fresh = 0;
+    double dropped = 0;
     double? ice;
     double? rtcp;
     double? jitter;
@@ -184,6 +259,36 @@ class RtcMetricsSampler {
           case 'inbound-rtp':
             final count = _number(values['packetsReceived']);
             final missing = _number(values['packetsLost']);
+            final id = (index, report.id, '${values['ssrc']}');
+            final prev = _incoming[id];
+            final bytes = _number(values['bytesReceived']);
+            final time = report.timestamp;
+            incoming[id] = (
+              bytes: bytes,
+              count: count,
+              lost: missing,
+              time: time,
+            );
+            // Compare each source with itself. A new member, a departed
+            // source or a reset counter cannot manufacture a loss spike.
+            if (prev != null &&
+                time > prev.time &&
+                time - prev.time <= 5000000) {
+              if (bytes != null && prev.bytes != null && bytes >= prev.bytes!) {
+                down =
+                    (down ?? 0) +
+                    (bytes - prev.bytes!) * 8000 / (time - prev.time);
+              }
+              if (count != null &&
+                  missing != null &&
+                  prev.count != null &&
+                  prev.lost != null &&
+                  count >= prev.count! &&
+                  missing >= prev.lost!) {
+                fresh += count - prev.count!;
+                dropped += missing - prev.lost!;
+              }
+            }
             if (count != null && missing != null) {
               received += count;
               lost += missing;
@@ -196,6 +301,12 @@ class RtcMetricsSampler {
       }
     }
     _previous = next;
+    _incoming = incoming;
+    recvKbps = down;
+    intervalLossPct = fresh + dropped > 0
+        ? dropped / (fresh + dropped) * 100
+        : null;
+    intervalLost = fresh + dropped > 0 ? dropped.toInt() : null;
     final rtt = ice ?? rtcp;
     final jitterSec = jitter ?? remoteJitter;
     final total = received + lost;

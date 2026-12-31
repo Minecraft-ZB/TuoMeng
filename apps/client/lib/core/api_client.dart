@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:http/http.dart' as http;
 
 import 'direct_network.dart';
+import 'diagnostics.dart';
 import 'models.dart';
 
 part 'chat_transfer.dart';
@@ -52,6 +53,44 @@ class TuoMengApiClient {
   }
 
   static const avatarLimit = 10 * 1024 * 1024;
+
+  // Deliberately separate from _requestJson. Recording these requests would
+  // create an endless stream of diagnostics about the uploader itself.
+  Future<Map<String,dynamic>> _monitorPost(
+    String server, String token, String path, Map<String,Object?> body,
+  ) async {
+    final target = _buildUri(server, '/api/v1/$path');
+    if (!target.isScheme('https') || target.userInfo.isNotEmpty) {
+      throw const FormatException();
+    }
+    final request = http.Request('POST', target)
+      ..followRedirects = false
+      ..headers['Authorization'] = 'Bearer $token'
+      ..headers['Content-Type'] = 'application/json'
+      ..bodyBytes = utf8.encode(jsonEncode(body));
+    const timeout = Duration(seconds: 7);
+    final response = await _http.send(request).timeout(timeout);
+    final data = BytesBuilder(copy:false);
+    await for (final chunk in response.stream.timeout(timeout)) {
+      if (data.length + chunk.length > 4096) throw const FormatException();
+      data.add(chunk);
+    }
+    if (response.statusCode != 200) throw const HttpException('diagnostics');
+    return jsonDecode(utf8.decode(data.takeBytes())) as Map<String,dynamic>;
+  }
+
+  Future<Map<String,dynamic>> uploadDiagnostics(
+    String server, String token, Map<String,Object?> body,
+  ) => _monitorPost(server, token, 'diagnostics', body);
+
+  Future<Uri> monitorLink(String server, String token) async {
+    final reply = await _monitorPost(server, token, 'monitor/code', const {});
+    final code = reply['code'];
+    if (code is! String || !RegExp(r'^[a-zA-Z0-9_-]{32}$').hasMatch(code)) {
+      throw const FormatException();
+    }
+    return _buildUri(server, '/api/v1/monitor').replace(fragment:'code=$code');
+  }
 
   Future<Uint8List> spaceFile(String server, String path, String token, {
     String? name,
@@ -117,7 +156,21 @@ class TuoMengApiClient {
     Map<String, String>? headers,
     Map<String, Object?>? body,
   }) async {
+    final clock = Stopwatch()..start();
+    final trace = Diagnostics.trace();
+    void report({Object? error, int? status}) {
+      if (trace == null) return;
+      Diagnostics.event('api.request', {
+        'trace':trace,
+        'operation':Diagnostics.operation(uri),
+        'method':method,
+        'status':?status,
+        'durationMs':clock.elapsedMilliseconds,
+        if (error != null) 'code':Diagnostics.code(error),
+      },level:error == null ? 'info' : 'warn');
+    }
     final mergedHeaders = <String, String>{
+      'X-TM-Trace': ?trace,
       'Accept': 'application/json',
       if (body != null) 'Content-Type': 'application/json; charset=utf-8',
       ...?headers,
@@ -136,24 +189,30 @@ class TuoMengApiClient {
         default:
           throw UnsupportedError('Unsupported HTTP method: $method');
       }
-    } on TimeoutException {
+    } on TimeoutException catch (e) {
+      report(error:e);
       throw const ApiException(
         code: ApiErrorCode.networkError,
         message: '连接服务器超时，请检查网络或服务器状态',
         retryable: true,
       );
-    } on SocketException {
+    } on SocketException catch (e) {
+      report(error:e);
       throw const ApiException(
         code: ApiErrorCode.networkError,
         message: '无法连接服务器，请检查地址是否正确以及服务是否已启动',
         retryable: true,
       );
     } on http.ClientException catch (e) {
+      report(error:e);
       throw ApiException(
         code: ApiErrorCode.networkError,
         message: '网络请求失败：${e.message}',
         retryable: true,
       );
+    } catch (e) {
+      report(error:e);
+      rethrow;
     }
 
     Map<String, dynamic> decoded = const <String, dynamic>{};
@@ -169,10 +228,13 @@ class TuoMengApiClient {
     }
 
     if (response.statusCode >= 200 && response.statusCode < 300) {
+      report(status:response.statusCode);
       return decoded;
     }
 
-    throw parseErrorResponse(response.statusCode, decoded);
+    final error = parseErrorResponse(response.statusCode, decoded);
+    report(error:error, status:response.statusCode);
+    throw error;
   }
 
   /// 将服务端非 2xx JSON 响应统一映射为 [ApiException]。

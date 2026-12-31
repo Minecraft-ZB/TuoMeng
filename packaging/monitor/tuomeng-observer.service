@@ -1,0 +1,38 @@
+[Unit]
+Description=TuoMeng local LiveKit and host metrics collector
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+SupplementaryGroups=docker
+ExecStart=/usr/bin/python3 -B /opt/apps/tuomeng/collector.py
+Environment=DOCKER_HOST=unix:///run/docker.sock
+Environment=DOCKER_CONFIG=/tmp/tuomeng-observer-docker
+Restart=always
+RestartSec=5
+TimeoutStopSec=10
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/opt/apps/tuomeng/observer
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+# The collector needs host /proc/net/dev and the local Docker Unix socket.
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+MemoryMax=192M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

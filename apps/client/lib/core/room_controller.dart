@@ -8,6 +8,7 @@ import '../platform/windows_audio.dart';
 import '../platform/playback_suppression.dart';
 import 'api_client.dart';
 import 'channel_sounds.dart';
+import 'diagnostics.dart';
 import 'livekit_adapter.dart';
 import 'local_voice_activity.dart';
 import 'member_latency.dart';
@@ -192,6 +193,10 @@ class VoiceRoomController extends ChangeNotifier {
   int _resumeChecks = 0;
   bool _missingVoice = false;
   Timer? _statePollTimer;
+  Timer? _sdkRecoveryTimer;
+  Timer? _retryTimer;
+  Timer? _retryDeadline;
+  int _disconnectRevision = 0;
   bool _reconnectingSession = false;
   Future<void>? _leaving;
   int? _recoveringMic;
@@ -524,6 +529,18 @@ class VoiceRoomController extends ChangeNotifier {
     _subscriptions.add(
       _liveKit.connectionPhaseStream.listen((phase) {
         if (_disposed || !isInRoom) return;
+        // A later retry may still be waiting for the room service. Do not
+        // show an intermediate transport handshake as a restored call.
+        if (_reconnectingSession) {
+          if (phase == RoomConnectionPhase.reconnecting) ++_disconnectRevision;
+          return;
+        }
+        if (phase == RoomConnectionPhase.reconnecting && !_openingMedia) {
+          _watchSdkRecovery();
+        } else {
+          _sdkRecoveryTimer?.cancel();
+          _sdkRecoveryTimer = null;
+        }
         final wasReconnecting =
             _connectionPhase == RoomConnectionPhase.reconnecting;
         _connectionPhase = phase;
@@ -1017,6 +1034,7 @@ class VoiceRoomController extends ChangeNotifier {
 
     await _applyRemoteVolumesToLiveKit();
     if (_disposed || audioSession != _audioSession) return;
+    final revision = _disconnectRevision;
     await _liveKit.connect(
       url: session.livekitUrl,
       token: session.livekitToken,
@@ -1033,6 +1051,9 @@ class VoiceRoomController extends ChangeNotifier {
     // Keep the microphone closed until the admission is checked again.
     if (_spaceCall) await refreshRoomState();
     if (!_currentCall(audioSession)) return;
+    if (revision != _disconnectRevision) {
+      throw const ApiException(code: ApiErrorCode.livekitUnavailable, message: '');
+    }
     _openingMedia = false;
     _connectionPhase = RoomConnectionPhase.connected;
     await _applyMicPolicyToLiveKit();
@@ -1069,6 +1090,12 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> _leaveCurrentRoom(String? notice, bool keepForMove) async {
     _stopMicFeedback();
     final current = _session;
+    if (current != null) {
+      Diagnostics.event('voice.leave', {'phase': 'start'});
+      if (_reconnectingSession && _retryDeadline != null) {
+        Diagnostics.event('voice.reconnect', {'phase': 'cancelled', 'reason': 'leave'});
+      }
+    }
     final server = _settings.serverUrl;
     final audible = _canPlayChannelSounds;
     _channelSounds.suspend();
@@ -1123,16 +1150,19 @@ class VoiceRoomController extends ChangeNotifier {
         );
       } on ApiException catch (e) {
         // LiveKit may notify us of removal before the next status poll.
+        Diagnostics.event('voice.leave', {'phase': 'failed', 'code': Diagnostics.code(e)}, level: 'warn');
         // The old participant's /leave distinguishes takeover from a kick.
         if (e.code == ApiErrorCode.voiceReplaced) {
           _voiceReplaced = true;
           notice = e.displayMessage;
         }
-      } catch (_) {
+      } catch (e) {
         // 离房通知失败不影响本地立即退出。
+        Diagnostics.event('voice.leave', {'phase': 'failed', 'code': Diagnostics.code(e)}, level: 'warn');
       }
     }
 
+    if (current != null) Diagnostics.event('voice.leave', {'phase': 'complete'});
     _statusMessage = notice;
     _safeNotify();
   }
@@ -1577,16 +1607,23 @@ class VoiceRoomController extends ChangeNotifier {
   }
 
   /// 刷新服务端房间权威状态（角色顺延、锁房、禁麦、邀请状态）。
-  Future<void> refreshRoomState() async {
+  Future<void> refreshRoomState() => _refreshRoomState();
+
+  Future<void> _refreshRoomState({
+    bool probeVoice = false,
+    bool confirmRecovery = false,
+  }) async {
     final current = _session;
-    if (current == null || _settings.serverUrl.isEmpty) {
+    if (current == null || _settings.serverUrl.isEmpty ||
+        (_reconnectingSession && !confirmRecovery)) {
       return;
     }
     final generation = _audioSession;
     final request = ++_snapshotRequest;
-    final checkVoice = _bridge.platformName == 'android' &&
-        (_background || _resumeChecks > 0 || _missingVoice) &&
-        _readyForAudioFeedback && !_openingMedia;
+    final checkVoice = _readyForAudioFeedback && !_openingMedia &&
+        !(_voiceRecheck?.isActive ?? false) &&
+        (probeVoice || _missingVoice ||
+            (_bridge.platformName == 'android' && (_background || _resumeChecks > 0)));
     bool stale() => !_currentCall(generation) || request != _snapshotRequest ||
         _session?.sessionToken != current.sessionToken;
     try {
@@ -1598,7 +1635,15 @@ class VoiceRoomController extends ChangeNotifier {
       );
       if (stale() || _session?.participantId != current.participantId ||
           _session?.roomId != current.roomId) {
+        if (confirmRecovery) throw StateError('Superseded voice check');
         return;
+      }
+      final selfInServer = snapshot.members
+          .where((m) => m.participantId == current.participantId)
+          .firstOrNull;
+      if (confirmRecovery &&
+          (snapshot.roomId != current.roomId || selfInServer == null)) {
+        throw const ApiException(code: ApiErrorCode.unauthorized, message: '');
       }
       _serverSnapshot = snapshot;
       if (checkVoice && _readyForAudioFeedback && !_openingMedia) {
@@ -1616,6 +1661,7 @@ class VoiceRoomController extends ChangeNotifier {
           return;
         }
         if (_missingVoice) {
+          Diagnostics.event('voice.reconnect', {'phase': 'missing', 'reason': 'probe'}, level: 'warn');
           _voiceRecheck = Timer(const Duration(seconds: 1), () {
             if (_currentCall(generation) && _missingVoice) {
               unawaited(refreshRoomState());
@@ -1623,9 +1669,6 @@ class VoiceRoomController extends ChangeNotifier {
           });
         }
       }
-      final selfInServer = snapshot.members
-          .where((m) => m.participantId == current.participantId)
-          .firstOrNull;
       if (selfInServer != null) {
         final nextInviteCode = snapshot.inviteActive
             ? (snapshot.inviteCode ?? current.inviteCode)
@@ -1652,10 +1695,12 @@ class VoiceRoomController extends ChangeNotifier {
       }
       _safeNotify();
     } on ApiException catch (e) {
+      if (confirmRecovery) rethrow;
       if (stale() || _session?.participantId != current.participantId ||
           _session?.roomId != current.roomId) {
         return;
       }
+      if (checkVoice) _missingVoice = false;
       // Android can defer timers while another app is playing. The state
       // endpoint has no grace period; renewal can still validate this seat.
       if (e.code == ApiErrorCode.unauthorized && !_openingMedia &&
@@ -1663,14 +1708,14 @@ class VoiceRoomController extends ChangeNotifier {
         await _performBackgroundSessionRenew();
         return;
       }
-      if (e.code == ApiErrorCode.voiceReplaced ||
-          e.code == ApiErrorCode.participantKicked ||
-          e.code == ApiErrorCode.roomNotFound ||
-          e.code == ApiErrorCode.unauthorized) {
+      if (_terminalSessionFailure(e)) {
+        Diagnostics.event('voice.disconnect', {'code': Diagnostics.code(e), 'reason': 'verify'}, level: 'warn');
         if (e.code == ApiErrorCode.voiceReplaced) _voiceReplaced = true;
         await leaveRoom(notice: e.displayMessage);
       }
     } catch (_) {
+      if (confirmRecovery) rethrow;
+      if (!stale() && checkVoice) _missingVoice = false;
       // 轮询瞬时失败不中断通话。
     }
   }
@@ -1862,155 +1907,282 @@ class VoiceRoomController extends ChangeNotifier {
 
   Future<void> _handleLiveKitReconnected() async {
     final generation = _audioSession;
-    if (!_currentCall(generation)) return;
+    final revision = _disconnectRevision;
+    bool stale() => !_currentCall(generation) || revision != _disconnectRevision ||
+        _connectionPhase != RoomConnectionPhase.connected;
+    if (stale()) return;
     // 关键铁律：LiveKit 内置重连恢复后，严禁自动取消用户的手动静音！
     _policy.onReconnected();
+    if (_spaceCall) await refreshRoomState();
+    if (stale()) return;
     await _prepareWindowsCall();
-    if (!_currentCall(generation)) return;
+    if (stale()) return;
     await _applyMicPolicyToLiveKit();
-    if (!_currentCall(generation)) return;
+    if (stale()) return;
     await _applyRemoteVolumesToLiveKit();
-    if (!_currentCall(generation)) return;
+    if (stale()) return;
     await _broadcastLocalState();
-    await _syncBackgroundAndTray();
-    if (!_currentCall(generation)) return;
-    unawaited(refreshRoomState());
+    if (stale()) return;
+    await _syncRecoveryNotification();
+    if (stale()) return;
+    if (!_spaceCall) unawaited(refreshRoomState());
+    Diagnostics.event('voice.reconnect', {'phase': 'restored', 'reason': 'sdk_recover'});
     _safeNotify();
+  }
+
+  // Let LiveKit handle brief interruptions. Some devices never send a final
+  // disconnected event, so repeated "reconnecting" events must not restart
+  // this deadline.
+  void _watchSdkRecovery() {
+    if (_sdkRecoveryTimer != null) return;
+    final generation = _audioSession;
+    Diagnostics.event('voice.reconnect', {'phase': 'start', 'reason': 'sdk_recover'});
+    _sdkRecoveryTimer = Timer(const Duration(seconds: 20), () {
+      _sdkRecoveryTimer = null;
+      if (!_currentCall(generation) || _reconnectingSession ||
+          _connectionPhase != RoomConnectionPhase.reconnecting) {
+        return;
+      }
+      Diagnostics.event('voice.reconnect', {
+        'phase': 'stalled', 'reason': 'sdk_timeout', 'durationMs': 20000,
+      }, level: 'warn');
+      unawaited(_handleUnexpectedLiveKitDisconnect(
+        const LiveKitDisconnectInfo(reasonName: 'sdkTimeout'),
+      ));
+    });
+  }
+
+  // Only the server may restore the existing voice identity. A new /voice
+  // admission here would evict a newer call on the user's other device.
+  bool _terminalSessionFailure(ApiException e) =>
+      e.statusCode == 401 || e.statusCode == 403 ||
+      switch (e.code) {
+        ApiErrorCode.unauthorized ||
+        ApiErrorCode.forbiddenHostOnly ||
+        ApiErrorCode.participantKicked ||
+        ApiErrorCode.voiceReplaced ||
+        ApiErrorCode.roomNotFound ||
+        ApiErrorCode.roomLocked ||
+        ApiErrorCode.inviteInvalidOrRevoked ||
+        ApiErrorCode.invalidInput => true,
+        _ => false,
+      };
+
+  Future<RoomSessionData> _renewSeat(RoomSessionData current) async {
+    final renewed = await _api.renewSession(
+      serverUrl: _settings.serverUrl,
+      sessionToken: current.sessionToken,
+      fallbackNickname: current.nickname,
+    );
+    if (renewed.roomId != current.roomId ||
+        renewed.participantId != current.participantId) {
+      throw const ApiException(code: ApiErrorCode.unauthorized, message: '');
+    }
+    return current.copyWith(
+      roomName: renewed.roomName,
+      role: renewed.role,
+      isLocked: renewed.isLocked,
+      isHostMuted: renewed.isHostMuted,
+      sessionToken: renewed.sessionToken,
+      sessionExpiresAt: renewed.sessionExpiresAt,
+      livekitUrl: renewed.livekitUrl,
+      livekitToken: renewed.livekitToken,
+    );
   }
 
   Future<void> _handleUnexpectedLiveKitDisconnect(
     LiveKitDisconnectInfo info,
   ) async {
-    final current = _session;
     final generation = _audioSession;
-    if (_disposed || current == null) {
-      return;
-    }
+    if (!_currentCall(generation)) return;
+    final reason = switch (info.reasonName) {
+      _ when info.isKicked => 'participant_removed',
+      _ when info.isRoomDeleted => 'room_deleted',
+      'duplicateIdentity' => 'duplicate_identity',
+      'mediaAbsent' => 'media_absent',
+      'sdkTimeout' => 'sdk_timeout',
+      'serverShutdown' || 'serverRestart' || 'migration' => 'server_restart',
+      'signal' || 'signalClose' || 'signalLoss' || 'signalDisconnected' ||
+      'stateMismatch' => 'signal',
+      'connectionTimeout' => 'timeout',
+      'mediaFailure' => 'mediaFailure',
+      _ => 'unknown',
+    };
+    Diagnostics.event('voice.disconnect', {'reason': reason}, level: 'warn');
+    ++_disconnectRevision;
     _stopMicFeedback();
-    if (_spaceCall && info.reasonName == 'duplicateIdentity') {
+    if (info.reasonName == 'duplicateIdentity') {
       _voiceReplaced = true;
       await leaveRoom(notice: ApiErrorCode.voiceReplaced.friendlyMessage);
       return;
     }
-    if (info.isKicked) {
-      await leaveRoom(notice: '你已被房主移出房间');
+    if (info.isKicked || info.isRoomDeleted) {
+      await leaveRoom(notice: info.isKicked ? '你已被房主移出房间' : '房间已关闭');
       return;
     }
-    if (info.isRoomDeleted) {
-      await leaveRoom(notice: '房间已关闭');
-      return;
-    }
-
-    if (_reconnectingSession) return;
+    // The initial join and each reconnecting handshake also check the
+    // revision before enabling the microphone.
+    if (_reconnectingSession || _openingMedia) return;
     _reconnectingSession = true;
+    ++_snapshotRequest;
     _missingVoice = false;
     _voiceRecheck?.cancel();
     _sessionRenewTimer?.cancel();
+    _statePollTimer?.cancel();
+    _sdkRecoveryTimer?.cancel();
+    _sdkRecoveryTimer = null;
     _openingMedia = true;
     _channelSounds.suspend();
     _connectionPhase = RoomConnectionPhase.reconnecting;
     _networkMetrics = const NetworkMetricsSnapshot();
     _memberLatency.clear();
-    _statusMessage = '网络波动，正在续期凭证并尝试自动重连...';
-    await _syncBackgroundAndTray();
+    _statusMessage = '网络波动，正在自动重连语音…';
+    Diagnostics.event('voice.reconnect', {'phase': 'start', 'reason': reason});
+    final elapsed = Stopwatch()..start();
+    _retryDeadline = Timer(const Duration(minutes: 5), () {
+      if (!_currentCall(generation) || !_reconnectingSession) return;
+      _retryDeadline = null;
+      Diagnostics.event('voice.reconnect', {
+        'phase': 'expired', 'reason': 'timeout', 'durationMs': elapsed.elapsedMilliseconds,
+      }, level: 'warn');
+      unawaited(leaveRoom(notice: '语音已断开，网络恢复后请重新加入频道。'));
+    });
     _safeNotify();
+    if (!_currentCall(generation)) return;
+    unawaited(_syncRecoveryNotification());
+    if (reason == 'sdk_timeout' || reason == 'media_absent') {
+      // We took over a transport that the SDK still thinks is alive. Stop
+      // that retry loop before it can publish a stale microphone track.
+      await _closeLostTransport();
+      if (!_currentCall(generation)) return;
+    }
+    _scheduleVoiceRetry(generation, elapsed, 1);
+  }
 
+  Future<void> _closeLostTransport() async {
     try {
-      const delays = <Duration>[
-        Duration(seconds: 1),
-        Duration(seconds: 3),
-        Duration(seconds: 6),
-      ];
-      for (final delay in delays) {
-        if (!_currentCall(generation)) return;
-        await Future<void>.delayed(delay);
-        final active = _session;
-        if (active == null || !_currentCall(generation)) return;
-        try {
-          final renewed = await _api.renewSession(
-            serverUrl: _settings.serverUrl,
-            sessionToken: active.sessionToken,
-            fallbackNickname: active.nickname,
-          );
-          if (!_currentCall(generation)) return;
-          _session = active.copyWith(
-            roomName: renewed.roomName,
-            role: renewed.role,
-            isLocked: renewed.isLocked,
-            isHostMuted: renewed.isHostMuted,
-            sessionToken: renewed.sessionToken,
-            sessionExpiresAt: renewed.sessionExpiresAt,
-            livekitUrl: renewed.livekitUrl,
-            livekitToken: renewed.livekitToken,
-          );
-          // 关键铁律：重连后严格保留用户手动静音状态！
-          _policy.onReconnected(serverHostMuted: renewed.isHostMuted);
+      // disconnect() invalidates the adapter generation synchronously.
+      await _liveKit.disconnect().timeout(const Duration(seconds: 4));
+    } catch (e) {
+      Diagnostics.event('voice.reconnect', {
+        'phase': 'failed', 'reason': 'sdk_disconnect', 'code': Diagnostics.code(e),
+      }, level: 'warn');
+    }
+  }
 
-          final wsChecked =
-              TransportSecurityPolicy.validateWebSocketUri(renewed.livekitUrl);
-          if (wsChecked.uri == null) {
-            throw ApiException(
-              code: ApiErrorCode.invalidInput,
-              message: wsChecked.error ??
-                  TransportSecurityPolicy.publicWsRejectedMessage,
-            );
-          }
+  Future<void> _syncRecoveryNotification() async {
+    try {
+      await _syncBackgroundAndTray();
+    } catch (e) {
+      // OS notification failures must not prevent or restart voice recovery.
+      Diagnostics.event('voice.reconnect', {
+        'phase': 'failed', 'code': Diagnostics.code(e), 'reason': 'notification',
+      }, level: 'warn');
+    }
+  }
 
-          await _prepareWindowsCall();
-          if (!_currentCall(generation)) return;
-          _openingMedia = true;
-          await _liveKit.connect(
-            url: renewed.livekitUrl,
-            token: renewed.livekitToken,
-            audioProcessing: _settings.audioProcessing,
-            initialMicEnabled: false,
-            inputDeviceId: _inputId,
-            outputDeviceId: _outputId,
-          );
-          if (!_currentCall(generation)) return;
-          if (_spaceCall) await refreshRoomState();
-          if (!_currentCall(generation)) return;
-          _openingMedia = false;
-          await _applyMicPolicyToLiveKit();
-          if (!_currentCall(generation)) return;
-          await _applyRemoteVolumesToLiveKit();
-          if (!_currentCall(generation)) return;
-          await _broadcastLocalState();
-          if (!_currentCall(generation)) return;
-          _scheduleSessionRenewal(_session!);
-          _connectionPhase = RoomConnectionPhase.connected;
-          _channelSounds.roster(_liveKitRemotes.keys, audible: false);
-          _statusMessage = '网络已恢复并重新接入语音房';
-          await _syncBackgroundAndTray();
-          if (!_currentCall(generation)) return;
-          if (!_spaceCall) unawaited(refreshRoomState());
-          _safeNotify();
-          return;
-        } on ApiException catch (e) {
-          if (!_currentCall(generation)) return;
-          if (e.code == ApiErrorCode.voiceReplaced ||
-              e.code == ApiErrorCode.participantKicked ||
-              e.code == ApiErrorCode.roomNotFound ||
-              e.code == ApiErrorCode.unauthorized) {
-            if (e.code == ApiErrorCode.voiceReplaced) _voiceReplaced = true;
-            await leaveRoom(notice: e.displayMessage);
-            return;
-          }
-        } catch (_) {
-          // 继续下一次退避重连尝试。
+  void _scheduleVoiceRetry(int generation, Stopwatch elapsed, int attempt) {
+    final delay = Duration(seconds: switch (attempt) {
+      1 => 1, 2 => 3, 3 => 6, _ => 10,
+    });
+    Diagnostics.event('voice.reconnect', {
+      'phase': 'retry', 'attempt': attempt, 'delayMs': delay.inMilliseconds,
+    });
+    _retryTimer = Timer(delay, () {
+      _retryTimer = null;
+      if (_currentCall(generation) && _reconnectingSession) {
+        unawaited(_retryVoice(generation, elapsed, attempt));
+      }
+    });
+  }
+
+  Future<void> _retryVoice(int generation, Stopwatch elapsed, int attempt) async {
+    var stage = 'renew';
+    Diagnostics.event('voice.reconnect', {'phase': 'attempt', 'attempt': attempt});
+    try {
+      final renewed = await _renewSeat(_session!);
+      if (!_currentCall(generation)) return;
+      _session = renewed;
+      Diagnostics.event('voice.reconnect', {'phase': 'renewed', 'attempt': attempt});
+      _policy.onReconnected(serverHostMuted: renewed.isHostMuted);
+      final ws = TransportSecurityPolicy.validateWebSocketUri(renewed.livekitUrl);
+      if (ws.uri == null) {
+        throw ApiException(
+          code: ApiErrorCode.invalidInput,
+          message: ws.error ?? TransportSecurityPolicy.publicWsRejectedMessage,
+        );
+      }
+
+      stage = 'connect';
+      await _prepareWindowsCall();
+      if (!_currentCall(generation)) return;
+      final revision = _disconnectRevision;
+      void checkTransport() {
+        if (revision != _disconnectRevision) {
+          throw StateError('Voice interrupted during recovery');
         }
       }
-
+      await _liveKit.connect(
+        url: renewed.livekitUrl,
+        token: renewed.livekitToken,
+        audioProcessing: _settings.audioProcessing,
+        initialMicEnabled: false,
+        inputDeviceId: _inputId,
+        outputDeviceId: _outputId,
+      ).timeout(const Duration(seconds: 25));
       if (!_currentCall(generation)) return;
-      // Leaving clears the admission that otherwise blocks a manual rejoin.
-      // Keep the saved mute state and never reclaim a call on another device.
-      await leaveRoom(notice: '语音已断开，网络恢复后请重新加入频道。');
-    } finally {
-      if (_currentCall(generation)) {
-        _reconnectingSession = false;
-        _syncMicFeedback();
+      checkTransport();
+      stage = 'verify';
+      // Do not open the mic if the owner removed us, another device joined,
+      // or the state endpoint went offline during the media handshake.
+      await _refreshRoomState(confirmRecovery: true);
+      if (!_currentCall(generation)) return;
+      checkTransport();
+      await _applyRemoteVolumesToLiveKit();
+      if (!_currentCall(generation)) return;
+      checkTransport();
+      _openingMedia = false;
+      await _applyMicPolicyToLiveKit();
+      if (!_currentCall(generation)) return;
+      checkTransport();
+    } catch (e) {
+      if (!_currentCall(generation)) return;
+      _openingMedia = true;
+      Diagnostics.event('voice.reconnect', {
+        'phase': 'failed', 'attempt': attempt, 'reason': stage,
+        'code': Diagnostics.code(e), 'durationMs': elapsed.elapsedMilliseconds,
+      }, level: 'warn');
+      if (e is ApiException && _terminalSessionFailure(e)) {
+        if (e.code == ApiErrorCode.voiceReplaced) _voiceReplaced = true;
+        await leaveRoom(notice: e.displayMessage);
+        return;
       }
+      if (stage != 'renew') {
+        // Invalidates any late SDK completion, including a timed-out connect.
+        await _closeLostTransport();
+        if (!_currentCall(generation)) return;
+      }
+      _statusMessage = '语音还没连上，正在自动重试（已尝试 $attempt 次）…';
+      _scheduleVoiceRetry(generation, elapsed, attempt + 1);
+      _safeNotify();
+      return;
     }
+    _retryDeadline?.cancel();
+    _retryDeadline = null;
+    _reconnectingSession = false;
+    _connectionPhase = RoomConnectionPhase.connected;
+    _scheduleSessionRenewal(_session!);
+    _startRoomStatePolling();
+    _syncMicFeedback();
+    _channelSounds.roster(_liveKitRemotes.keys, audible: false);
+    _statusMessage = '网络已恢复并重新接入语音房';
+    Diagnostics.event('voice.reconnect', {
+      'phase': 'restored', 'attempt': attempt, 'durationMs': elapsed.elapsedMilliseconds,
+    });
+    if (_bridge.supportsAudioOutputRouteSwitch) unawaited(refreshAudioDevices());
+    _safeNotify();
+    await _broadcastLocalState();
+    if (_currentCall(generation)) await _syncRecoveryNotification();
   }
 
   void _handleIncomingDataMessage(LiveKitDataMessage msg) {
@@ -2231,6 +2403,7 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> _performBackgroundSessionRenew() async {
     final current = _session;
     final generation = _audioSession;
+    final revision = _disconnectRevision;
     if (current == null || _disposed || _reconnectingSession ||
         _renewingCall == generation || _settings.serverUrl.isEmpty) {
       return;
@@ -2238,32 +2411,23 @@ class VoiceRoomController extends ChangeNotifier {
     _renewingCall = generation;
     _sessionRenewTimer?.cancel();
     bool stale() => !_currentCall(generation) || _reconnectingSession ||
+        revision != _disconnectRevision ||
         _session?.sessionToken != current.sessionToken;
     try {
-      final renewed = await _api.renewSession(
-        serverUrl: _settings.serverUrl,
-        sessionToken: current.sessionToken,
-        fallbackNickname: current.nickname,
-      );
+      final renewed = await _renewSeat(current);
       if (stale()) return;
-      _session = _session!.copyWith(
-        roomName: renewed.roomName,
-        role: renewed.role,
-        isLocked: renewed.isLocked,
-        isHostMuted: renewed.isHostMuted,
-        sessionToken: renewed.sessionToken,
-        sessionExpiresAt: renewed.sessionExpiresAt,
-        livekitUrl: renewed.livekitUrl,
-        livekitToken: renewed.livekitToken,
-      );
+      // An in-flight renewal can predate a new hard mute from LiveKit.
+      // Only a live permission event or a fresh state poll may lift it.
+      _session = renewed.copyWith(isHostMuted: renewed.isHostMuted || _policy.hostMuted);
       _scheduleSessionRenewal(_session!);
+      if (renewed.isHostMuted && !_policy.hostMuted) {
+        await _handleLocalHostMutedChanged(true);
+      }
       return;
     } on ApiException catch (e) {
       if (stale()) return;
-      if (e.code == ApiErrorCode.voiceReplaced ||
-          e.code == ApiErrorCode.participantKicked ||
-          e.code == ApiErrorCode.roomNotFound ||
-          e.code == ApiErrorCode.unauthorized) {
+      if (_terminalSessionFailure(e)) {
+        Diagnostics.event('voice.disconnect', {'code': Diagnostics.code(e), 'reason': 'renew'}, level: 'warn');
         if (e.code == ApiErrorCode.voiceReplaced) _voiceReplaced = true;
         await leaveRoom(notice: e.displayMessage);
         return;
@@ -2283,12 +2447,18 @@ class VoiceRoomController extends ChangeNotifier {
     _statePollTimer?.cancel();
     _statePollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
       if (!_disposed && isInRoom) {
-        unawaited(refreshRoomState());
+        unawaited(_refreshRoomState(probeVoice: true));
       }
     });
   }
 
   void _cancelTimers() {
+    _sdkRecoveryTimer?.cancel();
+    _sdkRecoveryTimer = null;
+    _retryDeadline?.cancel();
+    _retryDeadline = null;
+    _retryTimer?.cancel();
+    _retryTimer = null;
     _voiceRecheck?.cancel();
     _voiceRecheck = null;
     _resumeChecks = 0;

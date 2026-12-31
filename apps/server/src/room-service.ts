@@ -44,7 +44,7 @@ interface SpaceVoicePresence {
   pendingChannelId?: string;
 }
 
-interface RoomRecord {
+export interface RoomRecord {
   roomId: string;
   roomName: string;
   // A space call has no temporary invite. Only SpaceService can admit its members.
@@ -229,12 +229,29 @@ export class RoomService {
     return this.metrics.snapshot();
   }
 
-  private syncMetrics(): void {
+  public onVoiceChange?: (rooms: Iterable<RoomRecord>) => void;
+
+  // Only the active, unexpired seats verified by the space policy are restored.
+  // No admission or credential is issued by the restore itself.
+  public resumeSpaces(saved: RoomRecord[]): void {
+    const cutoff = Math.floor(this.nowProvider() / 1000) - this.config.sessionRenewGraceSeconds;
+    for (const room of saved) {
+      if (!room.spaceId || !room.channelId || this.rooms.has(room.roomId)) continue;
+      for (const member of room.members.values()) {
+        if ((member.sessionExp ?? 0) < cutoff) room.members.delete(member.participantId);
+      }
+      if (room.members.size) this.rooms.set(room.roomId, room);
+    }
+    this.syncMetrics();
+  }
+
+  private syncMetrics(persist = true): void {
     const counts: number[] = [];
     for (const room of this.rooms.values()) {
       counts.push(room.members.size);
     }
     this.metrics.syncRoomStats(counts);
+    if (persist) this.onVoiceChange?.(this.rooms.values());
   }
 
   private allocateUniqueInviteCode(previousCode?: string | null): string {
@@ -353,6 +370,7 @@ export class RoomService {
     if (!active) throw Errors.roomNotFound();
     delete active.pendingChannelId;
     this.leaveSpaceVoice(spaceId, clientId, result.roomId);
+    this.onVoiceChange?.(this.rooms.values());
     return { ...result, channelId };
   }
 
@@ -418,6 +436,7 @@ export class RoomService {
     const member = source.members.get(presence.participantId)!;
     if (channelId === presence.channelId) {
       delete member.pendingChannelId;
+      this.onVoiceChange?.(this.rooms.values());
       return;
     }
     const destination = this.findSpaceRoom(spaceId, channelId);
@@ -426,6 +445,7 @@ export class RoomService {
     if (destination && destination.members.size >= this.config.maxMembersPerRoom) throw Errors.roomFull();
     // A client must fetch its own ticket. Never give another user its credentials.
     member.pendingChannelId = channelId;
+    this.onVoiceChange?.(this.rooms.values());
   }
 
   public async updateSpaceMute(
@@ -514,7 +534,7 @@ export class RoomService {
     this.rooms.set(roomId, room);
     if (inviteCode) this.inviteCodeToRoomId.set(inviteCode, roomId);
     this.metrics.recordUserSeen(clientId);
-    this.syncMetrics();
+    this.syncMetrics(!options);
 
     return {
       roomId,
@@ -677,7 +697,7 @@ export class RoomService {
       room.members.set(member.participantId, member);
     }
     this.metrics.recordUserSeen(clientId);
-    this.syncMetrics();
+    this.syncMetrics(!options);
 
     const response: RoomJoinResult = {
       roomId: room.roomId,
@@ -749,7 +769,10 @@ export class RoomService {
     if (isHostMuted !== member.isHostMuted || textMuted !== member.textMuted) {
       throw Errors.livekitUnavailable('语音权限刚刚改变，请重新连接');
     }
-    if (room.spaceId) member.sessionExp = session.exp;
+    if (room.spaceId) {
+      member.sessionExp = session.exp;
+      this.onVoiceChange?.(this.rooms.values());
+    }
     return {
       roomId: room.roomId,
       roomName: room.roomName,
@@ -890,6 +913,7 @@ export class RoomService {
       throw Errors.invalidInput('locked 字段必须为布尔值');
     }
     room.isLocked = locked;
+    if (room.spaceId) this.onVoiceChange?.(this.rooms.values());
     return { ok: true, isLocked: room.isLocked };
   }
 

@@ -346,6 +346,10 @@ void main() {
       InMemoryProfileStore? profile,
       _FakeLiveKitAdapter? adapter,
       Future<void> Function()? onRenew,
+      String? renewError,
+      bool Function()? stateUnavailable,
+      bool Function()? takenOver,
+      bool Function()? hostMuted,
       bool? Function()? mediaCheck,
       bool Function()? expired,
       int lifetime = 900,
@@ -396,15 +400,19 @@ void main() {
         }
         if (request.url.path == '/api/v1/sessions/renew') {
           await onRenew?.call();
+          if (renewError != null) {
+            return jsonResp({'error': {'code': renewError, 'message': '已拒绝'}}, 409);
+          }
+          final second = request.headers['Authorization']?.startsWith('Bearer tok_next') == true;
           return jsonResp(
             <String, Object?>{
-              'roomId': 'rm_test',
+              'roomId': second ? 'rm_next' : 'rm_test',
               'roomName': '开黑测试房',
-              'participantId': 'p_self',
+              'participantId': second ? 'p_next' : 'p_self',
               'role': 'host',
               'isLocked': false,
               'isHostMuted': false,
-              'sessionToken': 'tok_2',
+              'sessionToken': second ? 'tok_next_2' : 'tok_2',
               'sessionExpiresAt': DateTime.now().toUtc().add(const Duration(minutes: 15)).toIso8601String(),
               'livekitUrl': 'ws://127.0.0.1:7880',
               'livekitToken': 'lk_2',
@@ -413,6 +421,12 @@ void main() {
           );
         }
         if (request.url.path.endsWith('/state')) {
+          if (takenOver?.call() == true) {
+            return jsonResp({'error': {'code': 'VOICE_REPLACED', 'message': '另一台设备已加入'}}, 409);
+          }
+          if (stateUnavailable?.call() == true) {
+            return jsonResp({'error': {'code': 'INTERNAL_ERROR', 'message': '稍后重试'}}, 503);
+          }
           if (expired?.call() == true) {
             return jsonResp({'error': {'code':'UNAUTHORIZED','message':'已过期'}}, 401);
           }
@@ -431,7 +445,7 @@ void main() {
                   'participantId': second ? 'p_next' : 'p_self',
                   'nickname': '张三',
                   'role': 'host',
-                  'isHostMuted': false,
+                  'isHostMuted': hostMuted?.call() ?? false,
                 },
               ],
             },
@@ -1121,6 +1135,240 @@ void main() {
       await room.leaveRoom();
     });
 
+    testWidgets('a late background renewal cannot override a newer hard mute', (tester) async {
+      final release = Completer<void>();
+      var renewing = false;
+      final env = await createJoinedController(
+        lifetime: 90,
+        onRenew: () async {
+          renewing = true;
+          await release.future;
+        },
+      );
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      await tester.pump(const Duration(seconds: 30));
+      expect(renewing, isTrue);
+      env.liveKit.micEnabledHistory.clear();
+      env.liveKit.hostMuted.add(true);
+      await tester.pump();
+      release.complete();
+      await tester.pump();
+      expect(room.session?.sessionToken, 'tok_2');
+      expect(room.session?.isHostMuted, isTrue);
+      expect(room.isMicActivelyPublishing, isFalse);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await room.leaveRoom();
+    });
+
+    testWidgets('a four-minute outage restores only the original seat, still muted', (tester) async {
+      var offline = true;
+      var attempts = 0;
+      var admissions = 0;
+      final env = await createJoinedController(
+        platform: _MobileBridge('android'),
+        onRenew: () async {
+          attempts++;
+          if (offline) throw StateError('offline');
+        },
+      );
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      await room.leaveRoom();
+      await room.enterSpaceVoice(() async {
+        admissions++;
+        return nextRoom();
+      });
+      await room.setManualMuted(true);
+      env.liveKit.micEnabledHistory.clear();
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'serverShutdown'));
+      await tester.pump();
+      await tester.pump(const Duration(minutes: 4));
+      expect(attempts, greaterThan(3));
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      offline = false;
+      await tester.pump(const Duration(seconds: 10));
+      expect(room.connectionPhase, RoomConnectionPhase.connected);
+      expect(room.session?.participantId, 'p_next');
+      expect(admissions, 1);
+      expect(env.liveKit.connectedTokens, ['lk_1', 'lk_next', 'lk_2']);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await tester.pump(const Duration(minutes: 1));
+      expect(room.isInRoom, isTrue);
+      expect(room.isManualMuted, isTrue);
+      await room.leaveRoom();
+    });
+
+    for (final code in ['ROOM_NOT_FOUND', 'UNAUTHORIZED', 'PARTICIPANT_KICKED', 'FORBIDDEN_HOST_ONLY']) {
+      testWidgets('a rejected renewal stops recovery immediately ($code)', (tester) async {
+        var attempts = 0;
+        final env = await createJoinedController(
+          renewError: code, onRenew: () async { attempts++; },
+        );
+        final room = env.controller;
+        addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+        env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 15));
+        expect(attempts, 1);
+        expect(room.isInRoom, isFalse);
+        expect(env.liveKit.connectedTokens, ['lk_1']);
+      });
+    }
+
+    for (final platform in ['windows', 'android']) {
+      testWidgets('$platform detects a lost media seat in the foreground', (tester) async {
+        var probes = 0;
+        final env = await createJoinedController(
+          platform: _MobileBridge(platform),
+          mediaCheck: () => ++probes > 2,
+        );
+        final room = env.controller;
+        addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+        await room.setManualMuted(true);
+        env.liveKit.micEnabledHistory.clear();
+        await tester.pump(const Duration(seconds: 8));
+        expect(probes, 1);
+        expect(env.liveKit.connectedTokens, ['lk_1']);
+        await tester.pump(const Duration(seconds: 2));
+        expect(probes, 2);
+        expect(env.liveKit.connectedTokens, ['lk_1', 'lk_2']);
+        expect(room.connectionPhase, RoomConnectionPhase.connected);
+        expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+        await room.leaveRoom();
+      });
+    }
+
+    for (final recovered in [true, false]) {
+      testWidgets('SDK recovery deadline survives repeated events, restored=$recovered', (tester) async {
+        final env = await createJoinedController();
+        final room = env.controller;
+        addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+        env.liveKit.phase.add(RoomConnectionPhase.reconnecting);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 15));
+        env.liveKit.phase.add(recovered ? RoomConnectionPhase.connected : RoomConnectionPhase.reconnecting);
+        await tester.pump();
+        await tester.pump(const Duration(seconds: 6));
+        expect(env.liveKit.connectedTokens, ['lk_1', if (!recovered) 'lk_2']);
+        expect(room.connectionPhase, RoomConnectionPhase.connected);
+        await room.leaveRoom();
+      });
+    }
+
+    testWidgets('a missing seat that moved to another device is never reclaimed', (tester) async {
+      var probes = 0;
+      final env = await createJoinedController(
+        platform: _MobileBridge('windows'),
+        replacedAt: 'renew',
+        mediaCheck: () { probes++; return false; },
+      );
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      await tester.pump(const Duration(seconds: 8));
+      // Extra roster refreshes must not skip the confirmation delay.
+      await room.refreshRoomState();
+      await room.refreshRoomState();
+      expect(probes, 1);
+      await tester.pump(const Duration(seconds: 10));
+      expect(probes, 2);
+      expect(room.isInRoom, isFalse);
+      expect(room.voiceReplaced, isTrue);
+      expect(env.liveKit.connectedTokens, ['lk_1']);
+    });
+
+    testWidgets('a takeover after renewal prevents the old microphone reopening', (tester) async {
+      var replaced = false;
+      var attempts = 0;
+      final env = await createJoinedController(
+        takenOver: () => replaced,
+        onRenew: () async { attempts++; },
+      );
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      await room.leaveRoom();
+      await room.enterSpaceVoice(() async => nextRoom());
+      env.liveKit.micEnabledHistory.clear();
+      env.liveKit.duringConnect = () async { replaced = true; };
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 15));
+      expect(room.isInRoom, isFalse);
+      expect(room.voiceReplaced, isTrue);
+      expect(attempts, 1);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+    });
+
+    testWidgets('a stalled media handshake times out without abandoning recovery', (tester) async {
+      final env = await createJoinedController();
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      await room.setManualMuted(true);
+      env.liveKit.micEnabledHistory.clear();
+      final stuck = Completer<void>();
+      env.liveKit.duringConnect = () => stuck.future;
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 26));
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      expect(env.liveKit.connectedTokens, ['lk_1', 'lk_2']);
+      env.liveKit.duringConnect = null;
+      stuck.complete();
+      await tester.pump();
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      await tester.pump(const Duration(seconds: 3));
+      expect(env.liveKit.connectedTokens, ['lk_1', 'lk_2', 'lk_2']);
+      expect(room.connectionPhase, RoomConnectionPhase.connected);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await room.leaveRoom();
+    });
+
+    testWidgets('a second disconnect while connecting cannot mark a dead call restored', (tester) async {
+      final env = await createJoinedController();
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      env.liveKit.micEnabledHistory.clear();
+      env.liveKit.duringConnect = () async {
+        env.liveKit.duringConnect = null;
+        env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      };
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await tester.pump(const Duration(seconds: 3));
+      expect(room.connectionPhase, RoomConnectionPhase.connected);
+      expect(env.liveKit.connectedTokens, ['lk_1', 'lk_2', 'lk_2']);
+      expect(env.liveKit.micEnabledHistory.last, isTrue);
+      await room.leaveRoom();
+    });
+
+    testWidgets('mic stays closed until recovery checks server permissions', (tester) async {
+      var unavailable = false;
+      var muted = false;
+      final env = await createJoinedController(
+        stateUnavailable: () => unavailable, hostMuted: () => muted,
+      );
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      await tester.pump();
+      unavailable = true;
+      env.liveKit.micEnabledHistory.clear();
+      env.liveKit.disconnected.add(const LiveKitDisconnectInfo(reasonName: 'signal'));
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      muted = true;
+      unavailable = false;
+      await tester.pump(const Duration(seconds: 3));
+      expect(room.connectionPhase, RoomConnectionPhase.connected);
+      expect(room.session?.isHostMuted, isTrue);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await room.leaveRoom();
+    });
+
     testWidgets('exhausted renewals release the old room and allow a muted same-channel retry', (tester) async {
       var attempts = 0;
       final env = await createJoinedController(
@@ -1145,6 +1393,8 @@ void main() {
         await tester.pump(Duration(seconds: delay));
       }
       expect(attempts, 3);
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      await tester.pump(const Duration(minutes: 5));
       expect(room.isInRoom, isFalse);
       expect(room.isBusy, isFalse);
       expect(room.statusMessage, contains('重新加入'));

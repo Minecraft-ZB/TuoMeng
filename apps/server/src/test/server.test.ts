@@ -1,3 +1,5 @@
+import { DatabaseSync } from 'node:sqlite';
+import { MonitorAccess, monitorFile } from '../monitor-access.js';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fsp from 'node:fs/promises';
@@ -256,6 +258,7 @@ test('HTTP avatars persist, require current membership, reject stale versions an
   t.after(async () => {
     await server.close();
     await fsp.unlink(identityDb);
+    await fsp.rm(identityDb + '.monitor.sqlite', {force:true});
     await fsp.rmdir(directory);
   });
   const post = (path: string, token?: string, body: object = {}) =>
@@ -591,6 +594,7 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   t.after(async () => {
     await server.close();
     await fsp.unlink(identityDb);
+    await fsp.rm(identityDb + '.monitor.sqlite', {force:true});
     await fsp.rmdir(directory);
   });
   const post = (route: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -1598,4 +1602,56 @@ test('security edge cases: cross-room token isolation, tampered JWT, explicit li
   } finally {
     await harness.close();
   }
+});
+
+test('monitor operator is independent of owners and admins, one time code and read-only worker survive a restart',async t=>{
+  const dir=await fsp.mkdtemp(path.join(os.tmpdir(),'tm-monitor-'));
+  const identityDb=path.join(dir,'test.sqlite');
+  let server=await startTestServer({identityDb});
+  t.after(async()=>{await server.close();await fsp.rm(dir,{recursive:true,force:true,maxRetries:4});});
+  const post=(route:string,token?:string,body:object={})=>
+    jsonRequest(server.baseUrl,'POST','/api/v1/'+route,{headers:token?bearer(token):{},body});
+  const get=(route:string,token:string)=>
+    jsonRequest(server.baseUrl,'GET','/api/v1/'+route,{headers:bearer(token)});
+  const page=await fetch(server.baseUrl+'/api/v1/monitor');
+  assert.equal(page.status,200);
+  const nonce=page.headers.get('content-security-policy')?.match(/script-src 'nonce-([^']+)/)?.[1];
+  assert.ok(nonce);
+  const html=await page.text();
+  assert.ok(html.includes('<script nonce="'+nonce+'">')&&html.includes('<style nonce="'+nonce+'">'));
+  const actor=(await post('auth/local',undefined,{nickname:'监控员'})).body;
+  const owner=(await post('auth/local',undefined,{nickname:'房主'})).body;
+  const space=(await post('spaces',owner.token,{name:'private-test-name'})).body;
+  const db=new DatabaseSync(monitorFile(identityDb));
+  new MonitorAccess(db).configure(actor.user.id);
+  db.close();
+  assert.equal((await get('spaces',owner.token)).body.monitor,undefined);
+  assert.equal((await get('spaces',actor.token)).body.monitor,true);
+  assert.equal((await post('monitor/code',owner.token)).status,403);
+  assert.equal((await get('monitor/data',actor.token)).status,401);
+  const input={device:'0123456789abcdef',version:'0.3.9',platform:'windows',
+    events:[{at:Date.now(),kind:'voice.gap',level:'warn',id:'01234567_a',data:{durationMs:9635,token:'secret-marker',body:'private-text'}}]};
+  assert.equal((await post('diagnostics',undefined,input)).status,401);
+  assert.equal((await post('diagnostics',owner.token,input)).body.accepted,1);
+  assert.equal((await post('diagnostics',owner.token,input)).body.accepted,0);
+  const call=(await post('spaces/'+space.id+'/voice',owner.token,{})).body;
+  assert.ok(call.sessionToken);
+  const code=(await post('monitor/code',actor.token)).body;
+  const token=(await post('monitor/session',undefined,code)).body.token;
+  assert.ok(token);
+  assert.equal((await post('monitor/session',undefined,code)).status,401);
+  const data=(await get('monitor/data',token)).body;
+  assert.equal(data.devices.length,1);
+  assert.equal(data.devices[0].device,'01234567');
+  assert.equal(data.incidents[0].data.durationMs,9635);
+  assert.equal(data.current.mediaOk,true);
+  for(const privateValue of [owner.user.id,actor.user.id,'secret-marker','private-test-name','private-text',call.roomId,call.participantId])
+    assert.ok(!JSON.stringify(data).includes(privateValue));
+  assert.equal((await post('monitor/logout',token)).status,200);
+  assert.equal((await get('monitor/data',token)).status,401);
+  await server.close();
+  server=await startTestServer({identityDb});
+  assert.equal((await get('spaces',actor.token)).body.monitor,true);
+  assert.equal((await get('rooms/'+call.roomId+'/state',call.sessionToken)).status,200);
+  assert.equal((await post('sessions/renew',call.sessionToken)).body.participantId,call.participantId);
 });

@@ -4,6 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../../core/lobby_controller.dart';
+import '../../core/diagnostics.dart';
 import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/space_client.dart';
@@ -746,6 +747,17 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       ),
       const SizedBox(height: 24),
       ..._notices(),
+      if (Diagnostics.instance case final log?)
+        ListenableBuilder(
+          listenable: log,
+          builder: (_, _) => log.enabled && log.ready
+              ? const Padding(
+                  padding: EdgeInsets.only(bottom: 12),
+                  child: Text('登录后自动同步运行日志，可在「设置 → 更新」关闭。',
+                    style: TextStyle(color: starlight, fontSize: 12)),
+                )
+              : const SizedBox.shrink(),
+        ),
       if (lobby.pendingCode != null)
         const Padding(
           padding: EdgeInsets.only(bottom: 12),

@@ -16,6 +16,52 @@ extension ChatTransfer on TuoMengApiClient {
     bool Function()? active,
     void Function(int)? progress,
   }) async {
+    final clock = Stopwatch()..start();
+    final operation = name == null ? 'text' : 'upload';
+    Diagnostics.event('chat.transfer', {
+      'operation': operation,
+      'phase': 'start',
+      'bytes': length,
+    });
+    try {
+      final result = await _sendParts(
+        server,
+        path,
+        token,
+        input,
+        length,
+        name: name,
+        active: active,
+        progress: progress,
+      );
+      Diagnostics.event('chat.transfer', {
+        'operation': operation,
+        'phase': 'success',
+        'bytes': length,
+        'durationMs': clock.elapsedMilliseconds,
+      });
+      return result;
+    } catch (e) {
+      Diagnostics.event('chat.transfer', {
+        'operation': operation,
+        'phase': 'failed',
+        'code': Diagnostics.code(e),
+        'durationMs': clock.elapsedMilliseconds,
+      }, level: 'warn');
+      rethrow;
+    }
+  }
+
+  Future<Map<String, dynamic>> _sendParts(
+    String server,
+    String path,
+    String token,
+    Stream<List<int>> input,
+    int length, {
+    String? name,
+    bool Function()? active,
+    void Function(int)? progress,
+  }) async {
     if (length <= 0) throw const FormatException('不能发送空文件。');
     final uri = _buildUri(server, '/api/v1/$path/transfers');
     String? upload;
@@ -68,6 +114,32 @@ extension ChatTransfer on TuoMengApiClient {
   }
 
   Stream<List<int>> chatBytes(
+    String server,
+    String path,
+    String token,
+    int expected,
+  ) async* {
+    final clock = Stopwatch()..start();
+    try {
+      yield* _chatContent(server, path, token, expected);
+      Diagnostics.event('chat.transfer', {
+        'operation': 'download',
+        'phase': 'success',
+        'bytes': expected,
+        'durationMs': clock.elapsedMilliseconds,
+      });
+    } catch (e) {
+      Diagnostics.event('chat.transfer', {
+        'operation': 'download',
+        'phase': 'failed',
+        'code': Diagnostics.code(e),
+        'durationMs': clock.elapsedMilliseconds,
+      }, level: 'warn');
+      rethrow;
+    }
+  }
+
+  Stream<List<int>> _chatContent(
     String server,
     String path,
     String token,

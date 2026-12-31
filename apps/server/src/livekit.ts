@@ -14,6 +14,7 @@ export interface IssueLiveKitTokenParams {
 
 export interface LiveKitGateway {
   isReady(): Promise<boolean>;
+  connectedSeats?(): Promise<number>;
   ensureRoom(roomId: string, maxParticipants: number): Promise<void>;
   deleteRoom(roomId: string): Promise<void>;
   removeParticipant(roomId: string, participantId: string): Promise<void>;
@@ -77,6 +78,11 @@ export class LiveKitServiceGateway implements LiveKitGateway {
     this.apiSecret = apiSecret;
     this.healthTimeoutMs = healthTimeoutMs;
     this.client = new RoomServiceClient(internalUrl, apiKey, apiSecret);
+  }
+
+  public async connectedSeats(): Promise<number> {
+    const rooms = await withTimeout(this.client.listRooms([]), this.healthTimeoutMs);
+    return rooms.reduce((sum, room) => sum + room.numParticipants, 0);
   }
 
   public async isReady(): Promise<boolean> {

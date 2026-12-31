@@ -8,6 +8,7 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
 
+import 'diagnostics.dart';
 import 'models.dart';
 import 'portraits.dart';
 import 'room_controller.dart';
@@ -225,6 +226,13 @@ class LobbyController extends ChangeNotifier {
   }
   String? _poll;
   bool signedIn = false;
+  void _bindDiagnostics({bool? monitor}) {
+    final d = Diagnostics.instance;
+    final account = _userId, token = _token, server = endpoint;
+    if (d == null || _disposed || !signedIn || account == null || token == null) return;
+    d.bind(server, account, (body) => room.api.uploadDiagnostics(server, token, body),
+      monitor:monitor ?? d.monitor, monitorLink:()=>room.api.monitorLink(server, token));
+  }
   bool _disposed = false;
 
   bool get waiting => _poll != null;
@@ -256,7 +264,8 @@ class LobbyController extends ChangeNotifier {
                 ? '上次选择的服务连接失败。请重试，或导入好友的完整邀请链接。'
                 : '暂时连不上托梦，请检查网络后重试。')
           : e.displayMessage;
-    } catch (_) {
+    } catch (e) {
+      Diagnostics.event('app.error', {'category':'lobby','code':Diagnostics.code(e)}, level:'error');
       error = '连接没有完成，请重试或确认服务已更新。';
     } finally {
       busy = false;
@@ -285,6 +294,8 @@ class LobbyController extends ChangeNotifier {
       fixedService || endpoint.isEmpty ? start() : _run(_loadLogin);
 
   Future<void> _loadLogin() async {
+    Diagnostics.instance?.unbind();
+    Diagnostics.event('account.session', {'phase':'start','endpoint':fixedService?'default':'custom'});
     ready = false;
     warning = null;
     inviteBaseUrl = null;
@@ -317,7 +328,8 @@ class LobbyController extends ChangeNotifier {
             .cast<Map>().map(_Login.fromJson).toList();
         _use(login);
       }
-    } catch (_) {
+    } catch (e) {
+      Diagnostics.event('account.session', {'phase':'failed','code':Diagnostics.code(e)},level:'warn');
       warning = '设备未能读取上次登录，请重新登录。';
     }
     final data = await room.api.lobby(endpoint, 'auth/options');
@@ -490,6 +502,7 @@ class LobbyController extends ChangeNotifier {
       _checkIdentity(_userId, next['user']['id'] as String);
       _view = null;
       _token = next['token'] as String;
+      _bindDiagnostics();
       _book = null;
       await _saveName(next['user']['nickname'] as String);
     } on ApiException catch (e) {
@@ -638,6 +651,7 @@ class LobbyController extends ChangeNotifier {
     if (current != null) pendingCode = null;
     spaces = list;
     signedIn = true;
+    _bindDiagnostics(monitor:data['monitor'] == true);
     warning = null;
     for (final old in replaced) {
       await _discard(old);
@@ -660,6 +674,7 @@ class LobbyController extends ChangeNotifier {
   }
 
   Future<void> _forget() async {
+    Diagnostics.instance?.unbind();
     activeSpace = null;
     activeChannel = 'default';
     pendingCode = null;
@@ -751,6 +766,7 @@ class LobbyController extends ChangeNotifier {
     }
     spaces = list;
     signedIn = true;
+    _bindDiagnostics(monitor:data['monitor'] == true);
   }
 
   Future<void> refresh() => _run(_fetch);
@@ -763,6 +779,7 @@ class LobbyController extends ChangeNotifier {
       final data=await room.api.lobby(endpoint,'spaces',token:_token);
       _checkIdentity(_userId,data['user']['id'] as String);
       spaces=_readSpaces(data);
+      _bindDiagnostics(monitor:data['monitor'] == true);
       _avatarVersion = data['user']['avatarVersion'] as String?;
     }, listOnly: true);
   }
@@ -778,6 +795,7 @@ class LobbyController extends ChangeNotifier {
       if (_disposed || _revision != revision || room.isInRoom) return;
       _checkIdentity(_userId, data['user']['id'] as String);
       spaces = _readSpaces(data);
+      _bindDiagnostics(monitor:data['monitor'] == true);
       _avatarVersion = data['user']['avatarVersion'] as String?;
       final name = data['user']['nickname'] as String?;
       if (name != null && savedName != name) await _saveName(name);
@@ -866,12 +884,28 @@ class LobbyController extends ChangeNotifier {
     _firstVoice = first ? visit : null;
     activeSpace = client;
     activeChannel = channel;
+    final clock = Stopwatch()..start();
+    final d = Diagnostics.instance;
+    if (d != null) {
+      d.call++;
+      d.route = 'unknown';
+    }
+    Diagnostics.event('voice.join', {'phase':'start','muted':first || muted,'deafened':deafened});
     try {
       await room.enterSpaceVoice(() => client.admit(channel, expectedParticipantId: expectedParticipantId),
           inviteCode: space.invite, firstVisit: first, startMuted: muted, startDeafened: deafened);
-    } on ApiException {
+      Diagnostics.event('voice.join', {
+        'phase':room.isInRoom ? 'success' : 'cancelled',
+        'durationMs':clock.elapsedMilliseconds,
+        'muted':room.isManualMuted,
+      });
+    } on ApiException catch (e) {
+      Diagnostics.event('voice.join', {'phase':'failed','code':Diagnostics.code(e),
+        'durationMs':clock.elapsedMilliseconds},level:'error');
       rethrow;
-    } catch (_) {
+    } catch (e) {
+      Diagnostics.event('voice.join', {'phase':'failed','code':Diagnostics.code(e),
+        'durationMs':clock.elapsedMilliseconds},level:'error');
       // Never pass raw SDK exceptions or room credentials into the lobby.
       error = '没能连上语音频道，请再点一次「加入语音」。小队和聊天记录会保留。';
     } finally {
@@ -915,6 +949,7 @@ class LobbyController extends ChangeNotifier {
 
   @override
   void dispose() {
+    Diagnostics.instance?.unbind();
     _disposed = true;
     _poll = null;
     super.dispose();

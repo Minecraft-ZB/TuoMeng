@@ -31,6 +31,58 @@ class _Connection implements rtc.RTCPeerConnection {
 }
 
 void main() {
+  test(
+    'diagnostics compare received counters per stream across silence, mute and participant changes',
+    () {
+      final sampler = RtcMetricsSampler();
+      rtc.StatsReport audio(
+        String id,
+        int count,
+        int lost,
+        int bytes,
+        double time,
+      ) => _report(id, 'inbound-rtp', {
+        'kind': 'audio',
+        'packetsReceived': count,
+        'packetsLost': lost,
+        'bytesReceived': bytes,
+      }, time);
+      sampler.sample([
+        [
+          audio('a', 10000, 900, 20000, 1000000),
+          audio('b', 3000, 40, 5000, 1000000),
+        ],
+      ], sending: true);
+      expect(sampler.recvKbps, isNull);
+      expect(sampler.intervalLossPct, isNull);
+      sampler.resetSender();
+      sampler.sample([
+        [
+          audio('b', 3099, 41, 9000, 2000000),
+          audio('new', 500, 200, 40000, 2000000),
+        ],
+      ], sending: false);
+      expect(sampler.recvKbps, 32);
+      expect(sampler.intervalLossPct, 1);
+      expect(sampler.intervalLost, 1);
+      sampler.sample([
+        [audio('b', 3099, 41, 9000, 3000000)],
+      ], sending: false);
+      expect(sampler.recvKbps, 0);
+      expect(sampler.intervalLost, isNull);
+      sampler.sample([
+        [audio('b', 10, 3, 800, 4000000)],
+      ], sending: false);
+      expect(sampler.recvKbps, isNull);
+      expect(sampler.intervalLossPct, isNull);
+      sampler.resetReceiver();
+      sampler.sample([
+        [audio('b', 20, 8, 1500, 5000000)],
+      ], sending: false);
+      expect(sampler.intervalLossPct, isNull);
+    },
+  );
+
   test('uninitialized zero RTT stays unknown and cannot hide valid RTCP', () {
     final sampler = RtcMetricsSampler();
     final reports = [

@@ -18,8 +18,7 @@ function main(): void {
   server.listen(config.port, config.host, () => {
     console.log(
       `[tuomeng-server] v${config.serverVersion} listening on http://${config.host}:${config.port} ` +
-        `(devMode=${config.devMode}, livekitInternal=${config.livekitInternalUrl}, ` +
-        `livekitPublic=${config.livekitPublicUrl}, maxMembersPerRoom=${config.maxMembersPerRoom})`,
+        `(devMode=${config.devMode}, maxMembersPerRoom=${config.maxMembersPerRoom})`,
     );
     if (config.devMode) {
       console.warn(

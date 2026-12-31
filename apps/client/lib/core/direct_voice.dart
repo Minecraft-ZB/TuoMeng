@@ -12,6 +12,17 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:livekit_client/src/core/engine.dart';
 
 import 'direct_network.dart';
+import 'diagnostics.dart';
+
+void _reportRoute(String route, {Object? failure}) {
+  Diagnostics.instance?.route = route;
+  Diagnostics.event('network.route', {
+    'category': 'voice',
+    'phase': failure == null ? 'changed' : 'failed',
+    'route': route,
+    if (failure != null) 'code': Diagnostics.code(failure),
+  }, level: failure == null ? 'info' : 'warn');
+}
 
 Future<lk.Room> createVoiceRoom(
   String url,
@@ -22,6 +33,7 @@ Future<lk.Room> createVoiceRoom(
   if (!directNetwork.canPreferVoice ||
       service == null ||
       !directNetwork.matches(service)) {
+    _reportRoute('system');
     return lk.Room(roomOptions: options);
   }
   // ignore: invalid_use_of_internal_member
@@ -32,8 +44,10 @@ Future<lk.Room> createVoiceRoom(
       // Re-enumerate on each peer creation, including a full reconnect.
       final route = await directNetwork.forVoice(url);
       if (route == null) {
+        _reportRoute('system');
         return rtc.createPeerConnection(config, constraints);
       }
+      _reportRoute('physical');
       final response = await rtc.WebRTC.invokeMethod('createPeerConnection', {
         'configuration': config,
         'constraints': constraints.isNotEmpty
@@ -161,6 +175,7 @@ class VoiceDatagramPath {
         return;
       }
       _stream = stream;
+      _reportRoute('websocket');
       stream.listen(
         (data) {
           if (!_closed &&
@@ -177,8 +192,11 @@ class VoiceDatagramPath {
         onError: (Object _) => close(),
         onDone: close,
       );
-    } catch (_) {
-      if (!_closed && !_udpConfirmed) onUnavailable?.call();
+    } catch (e) {
+      if (!_closed && !_udpConfirmed) {
+        _reportRoute('fallback', failure: e);
+        onUnavailable?.call();
+      }
     }
   }
 
@@ -211,6 +229,7 @@ class VoiceDatagramPath {
             data.port == _voicePort &&
             _peerPort != null &&
             _stream == null) {
+          if (!_udpConfirmed) _reportRoute('udp');
           _udpConfirmed = true;
           _compatibility?.cancel();
           _socket.send(data.data, route.local, _peerPort!);
@@ -278,7 +297,8 @@ class VoiceCandidateGate {
       }
       path.onUnavailable = disconnected;
       return _path = path;
-    } catch (_) {
+    } catch (e) {
+      _reportRoute('fallback', failure: e);
       return null;
     }
   }
@@ -301,6 +321,7 @@ class VoiceCandidateGate {
 
   void disconnected() {
     if (_ended || _released || _pending.isEmpty) return;
+    _reportRoute('fallback');
     _released = true;
     _deadline?.cancel();
     final candidates = _pending.values.toList();

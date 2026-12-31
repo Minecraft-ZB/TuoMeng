@@ -3,6 +3,8 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
+import 'core/diagnostic_observer.dart';
+import 'core/diagnostics.dart';
 import 'core/room_controller.dart';
 import 'core/lobby_controller.dart';
 import 'core/update_service.dart';
@@ -33,16 +35,21 @@ class TuoMengApp extends StatefulWidget {
 
 class _TuoMengAppState extends State<TuoMengApp> {
   late final LobbyController lobby;
+  DiagnosticObserver? _diagnostics;
 
   @override
   void initState() {
     super.initState();
     lobby = LobbyController(widget.roomController, vault: widget.vault);
+    if (Diagnostics.instance != null) {
+      _diagnostics = DiagnosticObserver(widget.roomController, widget.updateService);
+    }
     unawaited(_boot());
   }
 
   @override
   void dispose() {
+    _diagnostics?.dispose();
     lobby.dispose();
     super.dispose();
   }

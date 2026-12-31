@@ -1,3 +1,7 @@
+import { bindVoicePersistence } from './voice-persistence.js';
+import { Monitor } from './monitor.js';
+import type { LiveKitGateway } from './livekit.js';
+import { alias } from './monitor-access.js';
 import { mkdirSync } from 'node:fs';
 import type http from 'node:http';
 import { dirname } from 'node:path';
@@ -35,11 +39,15 @@ export class Lobby {
   private readonly avatars: Avatars;
   private readonly attempts: SlidingWindowRateLimiter;
 
-  constructor(private readonly config: ServerConfig, private readonly rooms: RoomService, now?: () => number) {
+  readonly monitor: Monitor;
+
+  constructor(private readonly config: ServerConfig, private readonly rooms: RoomService, livekit: LiveKitGateway, now?: () => number) {
     if (config.identityDb !== ':memory:') mkdirSync(dirname(config.identityDb), { recursive: true });
     this.db = new DatabaseSync(config.identityDb);
     this.identities = new IdentityService(this.db, config.providers, now);
     this.spaces = new SpaceService(this.db, rooms, config);
+    bindVoicePersistence(this.db,rooms,this.spaces);
+    this.monitor = new Monitor(config, rooms, livekit);
     this.avatars = new Avatars(this.db);
     this.uploadCleanup = setInterval(() => {
       try { this.spaces.chat.expireUploads(); }
@@ -48,11 +56,14 @@ export class Lobby {
     this.attempts = new SlidingWindowRateLimiter(config.joinRateLimitWindowMs, config.joinRateLimitMaxAttempts);
   }
 
-  close(): void { clearInterval(this.uploadCleanup); this.db.close(); }
+  close(): void { clearInterval(this.uploadCleanup); this.monitor.close(); this.db.close(); }
 
   async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: RequestEndpointContext): Promise<void> {
     const path = url.pathname.slice('/api/v1'.length);
     const post = req.method === 'POST';
+    if (path === '/monitor' || (path.startsWith('/monitor/') && path !== '/monitor/code')) {
+      return this.monitor.handle(req, res, url, path, ctx.clientIp);
+    }
     const callback = /^\/auth\/callback\/(qq|wechat)$/.exec(path);
     if (req.method === 'GET' && callback) {
       const provider = callback[1]!;
@@ -120,6 +131,10 @@ export class Lobby {
       return sendJson(res, 200, this.identities.rotateRecovery(token));
     }
     const actor = this.identities.authenticate(token);
+    this.monitor.tag(req,{user:alias(actor.id)});
+    if (post && (path === '/diagnostics' || path === '/monitor/code')) {
+      return this.monitor.ingest(req,res,path,actor.id,()=>this.identities.authenticate(token).id);
+    }
     if (post && path === '/auth/profile') {
       const { nickname } = await readJsonBody(req);
       const user = this.identities.rename(this.identities.authenticate(token).id, nickname);
@@ -152,7 +167,7 @@ export class Lobby {
       return;
     }
     if (req.method === 'GET' && path === '/spaces') {
-      return sendJson(res, 200, { user: actor, spaces: this.spaces.list(actor) });
+      return sendJson(res, 200, { user: actor, spaces: this.spaces.list(actor), ...(this.monitor.allowed(actor.id) ? { monitor:true } : {}) });
     }
     if (post && path === '/spaces') {
       const secret = req.headers['x-create-secret'];
@@ -203,8 +218,10 @@ export class Lobby {
       if (action[2] === 'settings') return sendJson(res, 200, await this.spaces.settings(current, id, body));
       if (action[2] === 'delete') return sendJson(res, 200, await this.spaces.deleteSpace(current, id, body.confirmName));
       if (action[2] === 'voice') {
-        return sendJson(res, 200, await this.spaces.voice(current, id, voiceContext(ctx, body.deviceKind), body.channelId,
-          { expectedParticipantId: body.expectedParticipantId, moved: body.moved }));
+        const joined = await this.spaces.voice(current, id, voiceContext(ctx, body.deviceKind), body.channelId,
+          { expectedParticipantId: body.expectedParticipantId, moved: body.moved });
+        this.monitor.tag(req,{room:alias(joined.roomId),participant:alias(joined.participantId),hostMuted:joined.isHostMuted});
+        return sendJson(res,200,joined);
       }
       if (action[2] === 'channels') return sendJson(res, 200, await this.spaces.changeChannel(current, id, body));
       if (action[2] === 'members') return sendJson(res, 200, await this.spaces.changeMember(current, id, body));

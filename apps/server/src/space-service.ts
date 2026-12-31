@@ -98,6 +98,19 @@ export class SpaceService {
     };
   }
 
+  public restoreSeat(spaceId: string, channelId: string, actorId: string) {
+    const current = this.requireMember(spaceId, actorId);
+    const channel = this.authorizeChannel(spaceId, channelId, actorId, current.role as SpaceRole, true);
+    const profile = this.db.prepare('SELECT nickname FROM identity_users WHERE id = ?').get(actorId);
+    if (!profile) throw Errors.roomNotFound();
+    return {
+      roomName: channel.name, nickname: String(profile.nickname),
+      role: current.role === 'owner' ? 'host' as const : 'member' as const,
+      isHostMuted: !!current.voice_muted || !channel.canWrite,
+      textMuted: !!current.text_muted || !channel.canWrite,
+    };
+  }
+
   public list(actor: Actor): Space[] {
     return this.lookup(actor);
   }

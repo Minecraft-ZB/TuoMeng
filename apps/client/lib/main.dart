@@ -4,6 +4,8 @@ import 'package:flutter/material.dart';
 
 import 'app.dart';
 import 'core/api_client.dart';
+import 'core/diagnostic_observer.dart';
+import 'core/diagnostics.dart';
 import 'core/direct_network.dart';
 import 'core/livekit_adapter.dart';
 import 'core/profile_store.dart';
@@ -13,10 +15,12 @@ import 'platform/platform_bridge_factory.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
-  await directNetwork.install();
 
   // 支持 `--profile=<name>` 启动多份独立身份实例（如单机双开两客户端互听实测）。
   final profileId = parseProfileArg(args);
+  Diagnostics.start(profileId);
+  captureAppErrors();
+  await directNetwork.install();
   final bridge = createPlatformBridge(profileId: profileId);
   final profileStore = FileBackedProfileStore(bridge: bridge);
   final apiClient = TuoMengApiClient();
