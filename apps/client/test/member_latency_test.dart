@@ -125,6 +125,49 @@ void main() {
     },
   );
 
+  testWidgets('one hung report cannot stall this call or replay old RTT', (
+    tester,
+  ) async {
+    final first = Completer<void>();
+    final second = Completer<void>();
+    latency = MemberLatency(
+      publish: (bytes) {
+        sent.add(bytes);
+        return switch (sent.length) {
+          1 => first.future,
+          2 => second.future,
+          _ => Future.value(),
+        };
+      },
+      onChanged: () {},
+    );
+    void sample(double ms) =>
+        latency.sample('self', NetworkMetricsSnapshot(rttMs: ms), share: true);
+    sample(50);
+    await tester.pump(MemberLatency.interval);
+    sample(48);
+    expect(sent, hasLength(1));
+    await tester.pump(MemberLatency.interval);
+    sample(31);
+    expect(sent, hasLength(2));
+    expect(jsonDecode(utf8.decode(sent.last))['rttMs'], 31);
+    await tester.pump(const Duration(seconds: 12));
+    sample(49);
+    expect(sent, hasLength(2));
+    second.complete();
+    await tester.pump();
+    sample(27);
+    expect(sent, hasLength(3));
+    final peer = MemberLatency(publish: (_) async {}, onChanged: () {});
+    peer.receive('self', sent.last);
+    await tester.pump(const Duration(milliseconds: 300));
+    first.complete();
+    peer.receive('self', sent.first);
+    expect(peer.read('self'), 27);
+    peer.clear();
+    latency.clear();
+  });
+
   testWidgets(
     'a slow or failed publish never queues data or blocks a new call',
     (tester) async {

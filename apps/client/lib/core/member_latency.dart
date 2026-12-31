@@ -19,7 +19,7 @@ class MemberLatency {
   final _recentPeers = <String>{};
   Timer? _notify;
   Timer? _cooldown;
-  Object? _sending;
+  final _pending = <Object>{};
   int _sequence = 0;
   bool _shared = false;
 
@@ -37,26 +37,33 @@ class MemberLatency {
     if (ms != null || read(id) != null) _store(id, ms, 0);
     if (!share ||
         (ms == null && !_shared) ||
-        _sending != null ||
+        _pending.length >= 2 ||
         _cooldown != null) {
       return;
     }
     _shared = ms != null;
-    _cooldown = Timer(interval, () => _cooldown = null);
+    final token = Object();
+    _pending.add(token);
+    // Give a slow send one extra interval. If it still hasn't finished,
+    // the next fresh sample can use the spare slot. Never queue old RTTs.
+    _cooldown = Timer(interval, () {
+      _cooldown = _pending.contains(token)
+          ? Timer(interval, () => _cooldown = null)
+          : null;
+    });
     final payload = utf8.encode(
       jsonEncode({'senderId': id, 'seq': ++_sequence, 'rttMs': ms}),
     );
-    unawaited(_send(payload));
+    unawaited(_send(token, payload));
   }
 
-  Future<void> _send(List<int> payload) async {
-    final token = _sending = Object();
+  Future<void> _send(Object token, List<int> payload) async {
     try {
       await publish(payload);
     } catch (_) {
       // Best effort. Voice and control messages must never wait for metrics.
     } finally {
-      if (_sending == token) _sending = null;
+      _pending.remove(token);
     }
   }
 
@@ -124,7 +131,7 @@ class MemberLatency {
     _notify?.cancel();
     _cooldown?.cancel();
     _cooldown = null;
-    _sending = null;
+    _pending.clear();
     _shared = false;
   }
 }
