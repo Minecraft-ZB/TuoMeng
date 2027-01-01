@@ -32,6 +32,8 @@ class CaptureFrame {
     for (size_t i = 0; i < samples.size(); ++i) {
       output[i] = static_cast<int16_t>(
           std::clamp(std::round(samples[i]), -32768.f, 32767.f));
+      const double normalized = static_cast<double>(output[i]) / 32768.;
+      pipeline.power.output += normalized * normalized;
     }
     return true;
   }

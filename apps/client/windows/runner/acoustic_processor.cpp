@@ -67,6 +67,7 @@ struct AcousticProcessor::Impl {
   std::unique_ptr<LegacyPlaybackPipeline> compatibility;
   uint64_t clock_ms = 0;
   int pending_audio = 0;
+  double processed_power = 0;
   rtc::scoped_refptr<webrtc::AudioProcessing> apm;
   webrtc::StreamConfig mono{48000, 1};
   std::unique_ptr<SpeechRecovery> restore;
@@ -108,6 +109,23 @@ AcousticProcessor::AcousticProcessor(int flags)
 AcousticProcessor::~AcousticProcessor() = default;
 int AcousticProcessor::Applied() const { return impl_->applied; }
 int AcousticProcessor::Delay() const { return impl_->delay; }
+unsigned AcousticProcessor::Adjustments() const {
+  return impl_->restore ? impl_->restore->Adjustments() : 0;
+}
+double AcousticProcessor::ProcessedPower() const { return impl_->processed_power; }
+bool AcousticProcessor::EnhancedNoise() { return enhanced_noise.load(); }
+bool AcousticProcessor::LegacyEcho() { return compatibility_echo.load(); }
+
+bool AcousticProcessor::Restart() {
+  // Only replace the DSP. The WASAPI stream, track, mute state, and user
+  // settings remain owned by their existing capture session.
+  const int flags = impl_->applied;
+  if (flags < 0) return false;
+  AcousticProcessor replacement(flags);
+  if (replacement.Applied() != flags) return false;
+  impl_.swap(replacement.impl_);
+  return true;
+}
 
 bool AcousticProcessor::SetEnhancedNoiseSuppression(bool enabled) {
   if (enabled && rnnoise_get_frame_size() != 480) return false;
@@ -144,6 +162,9 @@ bool AcousticProcessor::Process(const Block& render, float* capture) {
   const float* in[] = {input.data()};
   float* out[] = {output.data()};
   if (apm.ProcessStream(in, mono, mono, out)) return false;
+  impl_->processed_power = 0;
+  for (float v : output) impl_->processed_power += v * v;
+  if (!std::isfinite(impl_->processed_power)) return false;
   impl_->delay = apm.GetStatistics().delay_ms.value_or(-1);
   // Keep the primary path warm during a live switch. Compatibility runs
   // the previous residual algorithm only on already-processed samples.
@@ -163,7 +184,8 @@ bool AcousticProcessor::Process(const Block& render, float* capture) {
   }
   for (size_t i = 0; i < output.size(); ++i) {
     const float processed = legacy ? alternate[i] : output[i] * 32768.f;
-    capture[i] = std::isfinite(processed) ? processed : 0;
+    if (!std::isfinite(processed)) return false;
+    capture[i] = processed;
   }
   if (impl_->noise) {
     if (enhanced_noise.load()) {
@@ -180,6 +202,7 @@ bool AcousticProcessor::Process(const Block& render, float* capture) {
         const float ramp = static_cast<float>(i + 1) / output.size();
         capture[i] = output[i] * (impl_->noise_gain +
                                  (gain - impl_->noise_gain) * ramp);
+        if (!std::isfinite(capture[i])) return false;
       }
       impl_->noise_gain = gain;
       impl_->drain_noise = true;

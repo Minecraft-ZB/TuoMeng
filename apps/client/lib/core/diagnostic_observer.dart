@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter/widgets.dart';
 
+import 'capture_diagnostics.dart';
 import 'diagnostics.dart';
 import 'direct_network.dart';
 import 'models.dart';
@@ -29,7 +30,7 @@ void captureAppErrors() {
   };
 }
 
-/// Observe actual state transitions, not speech levels, keystrokes or renders.
+/// Observe state changes and sparse audio processing counters, never PCM.
 class DiagnosticObserver with WidgetsBindingObserver {
   DiagnosticObserver(this.room, this.updates) {
     room.addListener(_roomChanged);
@@ -44,6 +45,7 @@ class DiagnosticObserver with WidgetsBindingObserver {
   }
   final VoiceRoomController room;
   final TuoMengUpdateService updates;
+  final _capture = CaptureDiagnostics();
   RoomConnectionPhase? _phase;
   UpdateCheckPhase? _update;
   Record? _audio;
@@ -51,6 +53,7 @@ class DiagnosticObserver with WidgetsBindingObserver {
   int? _memberCount;
 
   void dispose() {
+    _capture.dispose();
     room.removeListener(_roomChanged);
     updates.removeListener(_updateChanged);
     directNetwork.enabled.removeListener(_routeChanged);
@@ -106,7 +109,25 @@ class DiagnosticObserver with WidgetsBindingObserver {
         'publishing': room.isMicActivelyPublishing,
       });
     }
+    if (Platform.isWindows) {
+      _capture.observe(
+        phase == RoomConnectionPhase.connected &&
+                room.isCapturingAudio &&
+                Diagnostics.instance?.enabled == true
+            ? room.mediaParticipantCount
+            : null,
+      );
+    }
+    final audio = room.settings.audioProcessing;
     final state = (
+      gain: room.settings.microphoneGainPercent,
+      agc: audio.autoGainControl,
+      echo: audio.echoCancellation,
+      noise: audio.noiseSuppression,
+      enhanced: room.settings.enhancedNoiseSuppression,
+      legacy: room.settings.legacyEcho,
+      suppress: room.settings.playbackSuppressionEnabled,
+      balance: room.settings.autoBalanceTeammates,
       muted: room.isManualMuted,
       deafened: room.isDeafened,
       hostMuted: room.isHostMuted,
@@ -135,6 +156,14 @@ class DiagnosticObserver with WidgetsBindingObserver {
         'voiceMode': state.voiceMode,
         'quality': state.quality,
         'deviceCount': state.deviceCount,
+        'gainPercent': state.gain,
+        'autoGain': state.agc,
+        'echoCancellation': state.echo,
+        'noiseSuppression': state.noise,
+        'enhancedNoise': state.enhanced,
+        'legacyEcho': state.legacy,
+        'suppressPlayback': state.suppress,
+        'balance': state.balance,
       });
     }
     final issues = {

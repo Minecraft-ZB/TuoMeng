@@ -23,6 +23,7 @@ class UserProfileSettings {
     this.manualMuted = false,
     this.deafened = false,
     this.listeningLevels = const {},
+    this.autoBalanceTeammates = true,
     this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
     this.pttModifiers = 0,
@@ -59,6 +60,7 @@ class UserProfileSettings {
   final bool manualMuted;
   final bool deafened;
   final Map<String, double> listeningLevels;
+  final bool autoBalanceTeammates;
   final VoiceQuality voiceQuality;
   final int pttVirtualKeyCode;
   final int pttModifiers;
@@ -97,6 +99,7 @@ class UserProfileSettings {
     bool? manualMuted,
     bool? deafened,
     Map<String, double>? listeningLevels,
+    bool? autoBalanceTeammates,
     VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
     int? pttModifiers,
@@ -132,6 +135,7 @@ class UserProfileSettings {
       manualMuted: manualMuted ?? this.manualMuted,
       deafened: deafened ?? this.deafened,
       listeningLevels: listeningLevels ?? this.listeningLevels,
+      autoBalanceTeammates: autoBalanceTeammates ?? this.autoBalanceTeammates,
       voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
       pttModifiers: pttModifiers ?? this.pttModifiers,
@@ -177,6 +181,7 @@ class UserProfileSettings {
     'manualMuted': manualMuted,
     'deafened': deafened,
     'listeningLevels': listeningLevels,
+    'autoBalanceTeammates': autoBalanceTeammates,
     'voiceQuality': voiceQuality.name,
     'pttVirtualKeyCode': pttVirtualKeyCode,
     'pttModifiers': pttModifiers,
@@ -219,6 +224,7 @@ class UserProfileSettings {
       // explicit, well-typed 'false' allows a microphone on migration.
       manualMuted: json['manualMuted'] != false,
       deafened: json['deafened'] == true,
+      autoBalanceTeammates: json['autoBalanceTeammates'] != false,
       listeningLevels: {
         if (json['listeningLevels'] is Map)
           for (final e in (json['listeningLevels'] as Map).entries)

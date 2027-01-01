@@ -312,6 +312,12 @@ const kinds = {
 const names = {
  phase:'阶段',attempt:'尝试次数',code:'诊断码',reason:'原因',durationMs:'耗时',delayMs:'等待',
  p50Ms:'常见延迟',p95Ms:'95% 采样延迟不超过',captureFrames:'麦克风帧数',referenceFrames:'播放参照帧数',
+ point:'采样时机',captureSession:'收音序号',gainPercent:'麦克风音量',autoGain:'自动增益',
+ echoCancellation:'回声消除',noiseSuppression:'背景降噪',enhancedNoise:'增强降噪',legacyEcho:'旧回声算法',
+ suppressPlayback:'外放抑制',balance:'平衡队友音量',inputDbfs:'原始收音',referenceDbfs:'外放参照',
+ apmDbfs:'基础处理后',filteredDbfs:'额外降噪后',outputDbfs:'最终发出',matchedFrames:'匹配帧数',
+ voicedFrames:'人声帧数',mutedFrames:'静音帧数',discontinuities:'采集断层次数',reopens:'重开次数',
+ recoveries:'恢复次数',recoveryReason:'上次恢复原因',sampleMs:'采样距今',
  echoDelayMs:'回声延迟',maxBitrate:'发送码率上限',red:'冗余发送',transport:'传输协议',candidate:'连接类型',
  route:'线路',rttMs:'往返延迟',lossPct:'丢包率',jitterMs:'抖动',sendKbps:'发送码率',recvKbps:'接收码率',
  operation:'操作',status:'状态码',method:'请求方法',count:'次数',bytes:'字节数',muted:'闭麦',
@@ -336,10 +342,10 @@ const labels = {
  ok:'成功',error:'错误',success:'成功',paused:'暂停',resumed:'已返回',idle:'空闲',
  signedIn:'已登录',signedOut:'已退出',inactive:'失去焦点',hidden:'转入后台',detached:'界面已分离',
  checking:'检查中',upToDate:'已是最新',available:'可更新',downloading:'下载中',verifying:'校验中',
- installing:'安装中',readyToInstall:'待安装',blockedInCall:'通话中暂缓',changed:'已切换',
+ installing:'安装中',readyToInstall:'待安装',prefetched:'预下载完成',blockedInCall:'通话中暂缓',changed:'已切换',
  interrupted:'中断',permission:'权限',physical:'物理网卡',udp:'UDP',websocket:'WebSocket',
  closed:'已关闭',resuming:'恢复中',stopped:'已停止',complete:'完成',unavailable:'暂不可用',
- silence:'静音',stats:'统计',route:'网络线路',notification:'通知',device:'音频设备',microphone:'麦克风',
+ silence:'静音',capture:'收音',stats:'统计',route:'网络线路',notification:'通知',device:'音频设备',microphone:'麦克风',
  gain:'音量增益',quality:'音质',interruption:'音频中断',server_shutdown:'服务关闭',network:'网络',
  clientInitiated:'客户端主动离开',duplicateIdentity:'重复身份',serverShutdown:'服务关闭',
  participantRemoved:'成员被移除',roomDeleted:'房间已删除',stateMismatch:'状态不一致',joinFailure:'加入失败',
@@ -369,7 +375,11 @@ const levelTag = item => badge(...severity(item.level));
 const field = (key,v) => {
   if (v == null) return '—';
   if (typeof v === 'boolean') return v ? '是' : '否';
+  if (key==='point') return lookup({before:'人数变化前',after:'人数变化后',start:'收音开始',periodic:'定期',recovery:'处理恢复'},v);
   if (typeof v === 'number') {
+    if (key==='gainPercent') return value(v,'%');
+    if (key.endsWith('Dbfs')) return v <= -120 ? '静音或无读数' : value(v,' dBFS');
+    if (key==='recoveryReason') return lookup(['无','参照重建','采集时钟中断','回声匹配失效','处理失败','采集重开','长静音后恢复'],v);
     if (key.endsWith('Ms')) return value(v,' ms');
     if (key.endsWith('Pct')) return value(v,'%',2);
     if (key.endsWith('Kbps')) return value(v,' kbps');
@@ -648,7 +658,8 @@ function entry(item, compact=false, current=false) {
   if (compact) {
     const d=item.data || {};
     const phase=d.phase || d.reason || (d.code && lookup(codes,d.code));
-    const hint=item.kind==='media.gap' && finite(d.durationMs) ? value(d.durationMs/1000,' 秒',3) :
+    const hint=d.point ? field('point',d.point)+' · '+d.count+' 人'+(d.point==='recovery' ? ' · '+field('recoveryReason',d.recoveryReason) : '') :
+      item.kind==='media.gap' && finite(d.durationMs) ? value(d.durationMs/1000,' 秒',3) :
       item.kind==='voice.quality' ? [value(d.rttMs,' ms'),value(d.lossPct,'% 丢包',2)].filter(t=>t!=='—').join(' · ') : label(phase);
     if (hint && hint!=='—') summary.firstChild.textContent+=' · '+hint;
     when.append(levelTag(item));

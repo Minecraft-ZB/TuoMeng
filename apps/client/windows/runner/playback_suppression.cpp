@@ -186,7 +186,11 @@ int64_t ClockNow(double scale) {
 // the adaptive filter. The UI sees scalars only. Counters expire when audio
 // stops, even if the WASAPI stream is technically still open.
 #ifdef TUOMENG_USE_APM
+// A driver can re-open a stream with the same endpoint ID and unchanged
+// playback settings. Reserve 0 for a transient miss, 1 for known-off.
+uint64_t next_stream = 1;  // Written only by the loopback worker.
 struct Session {
+  const uint64_t stream = ++next_stream;
   EchoMode mode;
   PlaybackTimeline timeline;
   std::atomic<uint64_t> last_mic{0}, last_sound{0}, match{0}, overlap{0};
@@ -380,18 +384,22 @@ bool ProcessPlaybackFrame(PlaybackPipeline& pipeline, float* samples,
   PlaybackTimeline::Block block{};
   unsigned generation = 0;
   const auto now = GetTickCount64();
-  if (state.load() == State::ready && TryAcquireSRWLockExclusive(&session_lock)) {
+  const auto status = state.load();
+  uint64_t stream = status == State::off || status == State::headphones ? 1 : 0;
+  if (status == State::ready && TryAcquireSRWLockExclusive(&session_lock)) {
     if (active && active->generation == reset_id.load()) {
       generation = active->generation;
+      stream = active->stream;
       pipeline.mode = active->mode;
       active->timeline.Read(tick, pipeline.margin(), block);
       if (got_reference) *got_reference = true;
     }
     ReleaseSRWLockExclusive(&session_lock);
   }
+  pipeline.ObserveClock(tick, stream);
   const bool far_only = pipeline.ProcessBlock(480, samples, block, now);
   if (generation && TryAcquireSRWLockShared(&session_lock)) {
-    if (active && active->generation == generation) {
+    if (active && active->generation == generation && active->stream == stream) {
       active->last_mic.store(now);
       active->last_sound.store(pipeline.last_sound.load());
       active->match.store(pipeline.match.load());

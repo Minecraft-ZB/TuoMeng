@@ -11,6 +11,7 @@
 #include "microphone_gain.h"
 #ifdef TUOMENG_USE_APM
 #include "acoustic_processor.h"
+#include "capture_diagnostics.h"
 #endif
 #include "windows_cue.h"
 #include "playback_suppression.h"
@@ -153,6 +154,34 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     return;
   }
 #ifdef TUOMENG_USE_APM
+  if (call.method_name() == "captureDiagnostics") {
+    const auto info = tuomeng::ReadCaptureDiagnostics();
+    result->Success(Value(flutter::EncodableMap{
+        {Value("active"), Value(info.active)},
+        {Value("muted"), Value(info.muted)},
+        {Value("flags"), Value(info.flags)},
+        {Value("gainPercent"), Value(info.gain_percent)},
+        {Value("enhancedNoise"), Value(info.enhanced_noise)},
+        {Value("legacyEcho"), Value(info.legacy_echo)},
+        {Value("session"), Value(info.session)},
+        {Value("validFrames"), Value(info.valid)},
+        {Value("mutedFrames"), Value(info.silent)},
+        {Value("voicedFrames"), Value(info.voiced)},
+        {Value("referenceFrames"), Value(info.references)},
+        {Value("matchedFrames"), Value(info.matches)},
+        {Value("discontinuities"), Value(info.discontinuities)},
+        {Value("recoveries"), Value(info.recoveries)},
+        {Value("reopens"), Value(info.reopens)},
+        {Value("recoveryReason"), Value(info.recovery_reason)},
+        {Value("ageMs"), Value(info.age_ms)},
+        {Value("delayMs"), Value(info.delay_ms)},
+        {Value("inputDbfs"), Value(info.input_dbfs)},
+        {Value("referenceDbfs"), Value(info.reference_dbfs)},
+        {Value("apmDbfs"), Value(info.apm_dbfs)},
+        {Value("filteredDbfs"), Value(info.filtered_dbfs)},
+        {Value("outputDbfs"), Value(info.output_dbfs)}}));
+    return;
+  }
   if (call.method_name() == "setLegacyEcho") {
     const auto* enable = std::get_if<bool>(call.arguments());
     result->Success(Value(enable &&

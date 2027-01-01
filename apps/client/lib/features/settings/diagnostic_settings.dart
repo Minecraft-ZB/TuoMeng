@@ -59,7 +59,7 @@ class _DiagnosticSettingsState extends State<DiagnosticSettings> {
             contentPadding: EdgeInsets.zero,
             title: const Text('自动同步运行日志'),
             subtitle: const Text(
-              '登录后向当前服务同步设备类型、网络质量、通话状态和故障记录，帮助定位掉线。不会记录聊天正文、录音或密码。关闭会清空本机诊断缓存。',
+              '登录后向当前服务同步设备类型、网络质量、通话状态、收音与回声处理的数值和故障记录，帮助定位掉线和声音异常。不会记录聊天正文、录音或密码。关闭会清空本机诊断缓存。',
             ),
             value: d.enabled && d.ready,
             onChanged: d.ready ? d.setEnabled : null,

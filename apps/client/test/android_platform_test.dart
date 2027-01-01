@@ -48,6 +48,16 @@ void main() {
     messenger.setMockStreamHandler(eventChannel, null);
   });
 
+  test('update Wi-Fi policy asks the process route and defaults to false', () async {
+    for (final answer in [true, false, null]) {
+      messenger.setMockMethodCallHandler(methodChannel, (call) async {
+        expect(call.method, 'isUpdateOnWifi');
+        return answer;
+      });
+      expect(await bridge.isUpdateOnWifi(), answer == true);
+    }
+  });
+
   group('AndroidPlatformBridge identity and storage', () {
     test('exposes frozen Android platform metadata and isolated profile dir',
         () async {

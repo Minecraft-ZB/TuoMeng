@@ -7,8 +7,9 @@ import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 /// Unmapped streams must never light up a different user's avatar.
 Map<String, double> receiverLevels(
   List<rtc.StatsReport> reports,
-  Map<String, String> tracks,
-) {
+  Map<String, String> tracks, {
+  Map<String, double>? byTrack,
+}) {
   final links = <String, String>{};
   for (final report in reports) {
     if (report.type != 'track') continue;
@@ -23,12 +24,16 @@ Map<String, double> receiverLevels(
       continue;
     }
     final track = data['trackIdentifier'] ?? links[data['trackId']];
+    if (track is! String) continue;
     final identity = tracks[track];
     if (identity == null) continue;
     final v = data['audioLevel'];
     final level = v is num ? v.toDouble() : double.tryParse('$v');
     if (level == null || !level.isFinite || level < 0 || level > 1) continue;
     if (level > (levels[identity] ?? -1)) levels[identity] = level;
+    if (byTrack != null && level > (byTrack[track] ?? -1)) {
+      byTrack[track] = level;
+    }
   }
   return levels;
 }
@@ -36,9 +41,14 @@ Map<String, double> receiverLevels(
 /// Fast visual feedback. Null means that the client exposes no usable level
 /// for this exact track, so the SDK's active-speaker list remains authoritative.
 class RemoteVoiceActivity {
-  RemoteVoiceActivity({required this.read, required this.onChanged});
+  RemoteVoiceActivity({
+    required this.read,
+    required this.onChanged,
+    this.onLevels,
+  });
   final Future<List<rtc.StatsReport>> Function() read;
   final void Function() onChanged;
+  final void Function(Map<String, double> byTrack)? onLevels;
   Map<String, String> _tracks = const {};
   Map<String, bool> _speaking = const {};
   final _hold = <String, DateTime>{};
@@ -83,7 +93,8 @@ class RemoteVoiceActivity {
       _next = Timer(Duration.zero, _sample);
       return;
     }
-    final levels = receiverLevels(reports, _tracks);
+    final byTrack = <String, double>{};
+    final levels = receiverLevels(reports, _tracks, byTrack: byTrack);
     final now = DateTime.now();
     final next = <String, bool>{};
     for (final sample in levels.entries) {
@@ -99,6 +110,7 @@ class RemoteVoiceActivity {
     }
     // Older receivers lack audioLevel. Probe infrequently until it returns.
     _next = Timer(Duration(milliseconds: _misses < 4 ? 48 : 1000), _sample);
+    onLevels?.call(byTrack);
     if (!mapEquals(next, _speaking)) {
       _speaking = next;
       onChanged();

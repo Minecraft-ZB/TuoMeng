@@ -19,6 +19,7 @@ import 'microphone_flow.dart';
 import 'local_voice_activity.dart';
 import 'models.dart';
 import 'rtc_network_metrics.dart';
+import 'teammate_balance.dart';
 
 /// LiveKit 远端成员快照（来自 SFU 实时状态）。
 class LiveKitRemoteParticipantSnapshot {
@@ -280,6 +281,16 @@ class RealLiveKitAdapter
   void invalidateRemoteLevels() => _invalidateLevels = true;
   final _volumeRevision = Expando<int>();
   final _volumeApplied = Expando<double>();
+  final _balanceClock = Stopwatch()..start();
+  var _balances = Expando<TeammateBalance>();
+  bool _autoBalanceTeammates = true;
+  set autoBalanceTeammates(bool enabled) {
+    if (_autoBalanceTeammates == enabled) return;
+    _autoBalanceTeammates = enabled;
+    _balances = Expando<TeammateBalance>();
+    invalidateRemoteLevels();
+  }
+
   final _mutedHere = Expando<bool>();
   bool _intentionalDisconnect = false;
 
@@ -477,6 +488,15 @@ class RealLiveKitAdapter
           _localAudioChanged.add(null);
           _flow.reset();
           _monitor?.resetSender();
+        } else if (event.publication.track case lk.RemoteAudioTrack track) {
+          // Do not carry a boost into the next unmute.
+          final media = track.mediaStreamTrack;
+          if (_balances[media] != null) {
+            _balances[media] = null;
+            unawaited(
+              applySingleRemoteTrackVolume(event.participant.identity, track),
+            );
+          }
         }
         _emitRemoteParticipantsSnapshot(room);
       })
@@ -529,7 +549,14 @@ class RealLiveKitAdapter
         }
         _emitRemoteParticipantsSnapshot(room);
       })
-      ..on<lk.TrackUnsubscribedEvent>((_) {
+      ..on<lk.TrackUnsubscribedEvent>((event) {
+        if (!_current(room)) return;
+        if (event.track case lk.RemoteAudioTrack track) {
+          final media = track.mediaStreamTrack;
+          _balances[media] = null;
+          _volumeRevision[media] = (_volumeRevision[media] ?? 0) + 1;
+          _volumeApplied[media] = null;
+        }
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.ParticipantPermissionsUpdatedEvent>((event) {
@@ -649,6 +676,25 @@ class RealLiveKitAdapter
         return identical(pc, room.engine.subscriber?.pc) ? stats : const [];
       },
       onChanged: () => _emitRemoteParticipantsSnapshot(room),
+      onLevels: (levels) {
+        if (!_current(room) || !_autoBalanceTeammates || _lastDeafened) return;
+        for (final participant in room.remoteParticipants.values) {
+          if (!participant.isMicrophoneEnabled()) continue;
+          final track = participant
+              .getTrackPublicationBySource(lk.TrackSource.microphone)
+              ?.track;
+          if (track is! lk.RemoteAudioTrack) continue;
+          final id = participant.identity;
+          unawaited(
+            balanceRemoteTrack(
+              id,
+              track,
+              level: levels[track.mediaStreamTrack.id],
+              speaking: _sdkSpeakers.contains(id) || participant.isSpeaking,
+            ),
+          );
+        }
+      },
     );
     _healthTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       unawaited(_checkMicrophone(room));
@@ -679,6 +725,7 @@ class RealLiveKitAdapter
   }
 
   void _stopMonitoring() {
+    _balances = Expando<TeammateBalance>();
     _receiverActivity?.stop();
     _receiverActivity = null;
     _sdkSpeakers = const {};
@@ -740,18 +787,47 @@ class RealLiveKitAdapter
   }
 
   @visibleForTesting
+  Future<void> balanceRemoteTrack(
+    String identity,
+    lk.RemoteAudioTrack track, {
+    required double? level,
+    required bool speaking,
+  }) async {
+    if (!_autoBalanceTeammates || _lastDeafened) return;
+    final media = track.mediaStreamTrack;
+    final applied = _volumeApplied[media];
+    // Null while a manual change or native retry is in flight. Do not
+    // supersede it with a level from the previous volume.
+    if (applied == null || applied <= 0 || _mutedHere[media] == true) return;
+    final balance = _balances[media] ??= TeammateBalance();
+    if (balance.observe(
+      nowMs: _balanceClock.elapsedMilliseconds,
+      level: level,
+      appliedVolume: applied,
+      speaking: speaking,
+    )) {
+      await applySingleRemoteTrackVolume(identity, track);
+    }
+  }
+
+  @visibleForTesting
   Future<void> applySingleRemoteTrackVolume(
     String participantIdentity,
     lk.RemoteAudioTrack track,
   ) async {
     // This is a remote WebRTC track gain, not a system volume fraction.
-    final targetVolume = _lastDeafened
+    final manual = _lastDeafened
         ? 0.0
         : RoomMemberView.listeningVolume(
             _lastVolumes[participantIdentity] ??
                 (waitForMemberIdentity ? 0.0 : 1.0),
           );
     final media = track.mediaStreamTrack;
+    if (manual == 0 || !_autoBalanceTeammates) _balances[media] = null;
+    final balance = _balances[media];
+    final targetVolume = RoomMemberView.listeningVolume(
+      manual * (balance?.gain ?? 1),
+    );
     final version = (_volumeRevision[media] ?? 0) + 1;
     final generation = _generation;
     _volumeRevision[media] = version;
@@ -809,6 +885,7 @@ class RealLiveKitAdapter
       if (!current()) return;
       if (ok) {
         _volumeApplied[media] = targetVolume;
+        balance?.applied(_balanceClock.elapsedMilliseconds);
         return;
       }
       if (attempt < 2) {
@@ -821,10 +898,17 @@ class RealLiveKitAdapter
     lk.Room room, {
     Map<String, double>? previous,
   }) async {
-    for (final participant in room.remoteParticipants.values) {
+    // The roster and publications can change while a native write is pending.
+    for (final participant in room.remoteParticipants.values.toList()) {
       if (!_current(room)) return;
       final id = participant.identity;
-      for (final pub in participant.audioTrackPublications) {
+      if (!identical(room.remoteParticipants[id], participant)) continue;
+      for (final pub in participant.audioTrackPublications.toList()) {
+        if (!_current(room)) return;
+        if (!identical(room.remoteParticipants[id], participant) ||
+            !participant.audioTrackPublications.contains(pub)) {
+          continue;
+        }
         final track = pub.track;
         if (track is lk.RemoteAudioTrack) {
           if (previous != null &&

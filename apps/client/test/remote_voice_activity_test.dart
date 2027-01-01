@@ -17,6 +17,7 @@ void main() {
     'audioLevel': level,
   });
   test('only receiver levels with a matching track are used', () {
+    final byTrack = <String, double>{};
     expect(
       receiverLevels(
         [
@@ -35,9 +36,11 @@ void main() {
           }),
         ],
         {'a': 'alice', 'b': 'bob'},
+        byTrack: byTrack,
       ),
       {'alice': .021, 'bob': .017},
     );
+    expect(byTrack, {'a': .021, 'b': .017});
   });
 
   testWidgets(
@@ -79,10 +82,12 @@ void main() {
     (tester) async {
       final first = Completer<List<rtc.StatsReport>>();
       int calls = 0;
+      final samples = <Map<String, double>>[];
       final activity = RemoteVoiceActivity(
         read: () =>
             ++calls == 1 ? first.future : Future.value([sample('t', 0)]),
         onChanged: () {},
+        onLevels: samples.add,
       );
       activity.watch({'t': 'alice'});
       await tester.pump(Duration.zero);
@@ -93,6 +98,8 @@ void main() {
       expect(activity.speaking('bob'), isNot(isTrue));
       await tester.pump(const Duration(milliseconds: 48));
       expect(activity.speaking('bob'), isFalse);
+      expect(samples, isNotEmpty);
+      expect(samples.every((s) => s['t'] == 0), isTrue);
       activity.stop();
       expect(activity.speaking('bob'), isNull);
     },

@@ -952,6 +952,14 @@ void main() {
       await tester.tap(find.text('自动调节音量'));
       await tester.pumpAndSettle();
       expect(roomController.settings.audioProcessing.autoGainControl, isFalse);
+      final balance = find.text('自动平衡队友音量');
+      expect(roomController.settings.autoBalanceTeammates, isTrue);
+      await tester.ensureVisible(balance);
+      await tester.pumpAndSettle();
+      await tester.tap(balance);
+      await tester.pumpAndSettle();
+      expect(roomController.settings.autoBalanceTeammates, isFalse);
+      expect(roomController.settings.audioProcessing.autoGainControl, isFalse);
       final cues = find.text('频道进出提示音');
       await tester.ensureVisible(cues);
       await tester.pumpAndSettle();

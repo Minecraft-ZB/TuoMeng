@@ -81,6 +81,59 @@ void main() {
     },
   );
 
+  test('balance isolates tracks and respects local mute', () async {
+    const channel = MethodChannel('FlutterWebRTC.Method');
+    final received = <String, double>{};
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setVolume') {
+        received[call.arguments['trackId'] as String] =
+            call.arguments['volume'] as double;
+      }
+      return null;
+    });
+    final adapter = RealLiveKitAdapter();
+    addTearDown(() async {
+      await adapter.dispose();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    final loud = _Remote('loud');
+    final silent = _Remote('silent');
+    final visitor = _Remote('visitor');
+    Future<void> apply({bool deafen = false}) async {
+      await adapter.applyRemoteVolumes(
+        participantVolumes: {'a': 1, 'b': 0, 'c': .66},
+        deafened: deafen,
+      );
+      await adapter.applySingleRemoteTrackVolume('a', loud);
+      await adapter.applySingleRemoteTrackVolume('b', silent);
+      await adapter.applySingleRemoteTrackVolume('c', visitor);
+    }
+
+    await apply();
+    await adapter.balanceRemoteTrack('a', loud, level: .8, speaking: true);
+    await adapter.balanceRemoteTrack('b', silent, level: .8, speaking: true);
+    expect(received['loud'], lessThan(.55));
+    expect(received['silent'], 0);
+    expect(silent.mediaStreamTrack.enabled, isFalse);
+    expect(received['visitor'], .66);
+    await adapter.applySingleRemoteTrackVolume('a', _Remote('rejoined'));
+    expect(received['rejoined'], 1);
+    await apply(deafen: true);
+    await adapter.balanceRemoteTrack('a', loud, level: .9, speaking: true);
+    expect(received['loud'], 0);
+    expect(loud.mediaStreamTrack.enabled, isFalse);
+    await apply();
+    expect(received['loud'], 1);
+    await adapter.balanceRemoteTrack('a', loud, level: .9, speaking: true);
+    expect(received['loud'], lessThan(.55));
+    adapter.autoBalanceTeammates = false;
+    await apply();
+    await adapter.balanceRemoteTrack('a', loud, level: .9, speaking: true);
+    expect(received['loud'], 1);
+    expect(received['silent'], 0);
+    expect(received['visitor'], .66);
+  });
+
   test('zero closes the remote track even if the first native gain fails',
       () async {
     const channel = MethodChannel('FlutterWebRTC.Method');

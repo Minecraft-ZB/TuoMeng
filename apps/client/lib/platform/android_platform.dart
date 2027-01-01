@@ -17,7 +17,8 @@ import 'update_preflight.dart';
 /// - 通信音频焦点（来电打断/恢复）、蓝牙/有线/听筒/扬声器路由枚举与切换；
 /// - 已验签 APK 的 FileProvider 系统覆盖安装拉起（遵守系统确认，不静默安装）；
 /// - `tuomeng://join` Deep Link 捕获与外链安全打开。
-class AndroidPlatformBridge extends PlatformBridge implements UpdatePreflight {
+class AndroidPlatformBridge extends PlatformBridge
+    implements UpdatePreflight, UpdateNetworkPolicy {
   AndroidPlatformBridge({
     String profileId = 'default',
     MethodChannel? methodChannel,
@@ -45,6 +46,10 @@ class AndroidPlatformBridge extends PlatformBridge implements UpdatePreflight {
 
   StreamSubscription<dynamic>? _nativeEventSub;
   bool _disposed = false;
+
+  @override
+  Future<bool> isUpdateOnWifi() async =>
+      await _methodChannel.invokeMethod<bool>('isUpdateOnWifi') ?? false;
 
   @override
   Future<int?> updateFreeBytes(String directory) =>

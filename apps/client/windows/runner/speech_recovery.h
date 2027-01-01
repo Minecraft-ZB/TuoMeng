@@ -20,6 +20,10 @@ class ReferenceModel {
   std::array<Frame, partitions> history{}, filters{};
   Frame echo{}, error{}, update{}, power{};
   int head = 0, slot = 0, lead_ms = -1, trained = 0;
+  int early = 0, gain_frames = 0, settling = 0;
+  int independent_frames = 0;
+  float gain_estimate = 1;
+  unsigned adjustments = 0;
   webrtc::Pffft fft{size, webrtc::Pffft::FftType::kReal};
   std::unique_ptr<webrtc::Pffft::FloatBuffer> buffer = fft.CreateBuffer(),
                                               spectrum = fft.CreateBuffer();
@@ -39,18 +43,30 @@ class ReferenceModel {
   int lost = 0;
   float confidence = 0, smooth_input = 0, smooth_error = 0;
   bool ready() const { return trained > 34; }
+  unsigned Adjustments() const { return adjustments; }
+  bool Recalibrating() const { return settling != 0 || early != 0; }
+  bool Independent() const { return independent_frames >= 5; }
   Block Estimate(const Block& input, const Block& render, int ms) {
+    if (settling) --settling;
     for (float v : render) {
       ring[head] = v;
       head = (head + 1) % 48000;
     }
     // Keep the 120 ms echo tail inside the ring. A changed coarse delay
     // invalidates the old filter; silence alone never invalidates it.
-    if (ms > 0 && ms < 780 && (lead_ms < 0 || std::abs(ms - lead_ms) > 22)) {
+    // A shorter delay is asymmetric: an echo arriving before the first
+    // causal tap can never be predicted. Confirm the earlier timestamp
+    // for 30 ms before moving the filter, ignoring a one-block wobble.
+    const bool timed = ms > 0 && ms < 780;
+    early = timed && lead_ms >= 0 && ms + 10 < lead_ms ? early + 1 : 0;
+    if (timed && (lead_ms < 0 || std::abs(ms - lead_ms) > 22 || early >= 3)) {
+      if (lead_ms >= 0 && ready()) ++adjustments;
       lead_ms = std::max(ms - 2, 0);
-      trained = 0;
+      trained = early = lost = gain_frames = independent_frames = 0;
       confidence = smooth_input = smooth_error = 0;
       for (auto& f : filters) f.fill(0);
+      // Keep this render stream's recent power history to normalize the
+      // first updates. A device change instead replaces the entire model.
     }
     if (lead_ms < 0) return input;
     slot = (slot + 1) % partitions;
@@ -83,6 +99,37 @@ class ReferenceModel {
       clean[j] = delta;
     }
     if (error_energy > input_energy * 1.4f) clean = input;
+    // A real speaker-volume step changes echo gain without changing its
+    // waveform. The double-talk freeze below used to keep that stale gain
+    // for ~15 seconds. Refit only after four consecutive coherent blocks
+    // with a stable regression slope. Independent speech and background
+    // noise alone cannot satisfy the correlation test.
+    const float cross = .5f * (input_energy + echo_energy - error_energy);
+    const float slope = cross / (echo_energy + 1.e-8f);
+    // Only override the freeze when the gain change alone explains its
+    // trigger. Let ordinary adaptation handle smaller gain variations.
+    const float gain_error = (slope - 1.f) * (slope - 1.f);
+    if (trained > 120 && confidence > .9f &&
+        echo_energy > .005f && input_energy > .005f &&
+        cross > .94f * std::sqrt(input_energy * echo_energy) &&
+        slope > .20f && slope < 5.f && gain_error > .20f) {
+      // Outstanding overlap and filter-bank samples predate the correction.
+      if (std::abs(slope - gain_estimate) > .12f * slope) gain_frames = 0;
+      gain_estimate += (slope - gain_estimate) / static_cast<float>(++gain_frames);
+      if (gain_frames >= 2) settling = 4;
+      if (gain_frames >= 4) {
+        for (auto& filter : filters)
+          for (float& value : filter) value *= gain_estimate;
+        for (int i = 0; i < hop; i++)
+          clean[i] = input[i] - echo[i + hop] * gain_estimate;
+        gain_frames = lost = independent_frames = 0;
+        smooth_input = smooth_error = 0;
+        ++adjustments;
+        return clean;
+      }
+    } else {
+      gain_frames = 0;
+    }
     // A predicted echo with little correlation to the mic is evidence
     // of a path change, even before AEC3 posts its next delay estimate.
     if (echo_energy > .1f && echo_energy > .24f * input_energy &&
@@ -96,7 +143,16 @@ class ReferenceModel {
       smooth_input = .50f * smooth_input + input_energy;
       smooth_error = .50f * smooth_error + error_energy;
       const float quality = 1.f - smooth_error / (smooth_input + .0001f);
-      confidence = std::max(.99993f * confidence, quality);
+      const bool independent = confidence > .99f && echo_energy > .005f &&
+          error_energy > .012f * echo_energy &&
+          std::abs(cross - echo_energy) <
+              .22f * std::sqrt(error_energy * echo_energy);
+      independent_frames = independent ? std::min(8, independent_frames + 1)
+                                       : std::max(0, independent_frames - 2);
+      // Independent, sustained speech should not make the microphone
+      // gradually disappear. A correlated residual still ages normally.
+      confidence = std::max((independent ? .999995f : .99993f) * confidence,
+                            quality);
     }
     // Do not learn the local speaker as part of the acoustic path.
     if (trained > 120 && confidence > .9f && error_energy > .2f * echo_energy)
@@ -170,6 +226,37 @@ class SpeechRecovery {
   float render_average = 0, strong_reference = 0;
   Magnitudes fallback{};
   float fallback_weight = 0;
+  std::array<float, hop / 20> previous_bands{};
+  float stationary = 0;
+  // Ambient hiss can be much louder than a quiet playback reference.
+  // In that case a novel spectrum alone isn't evidence of near speech.
+  // Test spectral spread within each 1 kHz band and change between frames.
+  // Only the extra speech restoration fades away after sustained evidence.
+  // An onset restores it immediately; the APM path is always retained.
+  float SpeechSupport(webrtc::Pffft::FloatBuffer& bins) {
+    auto x = bins.GetView();
+    float total = 0, variation = 0, spread = 0;
+    for (int band = 0; band < static_cast<int>(previous_bands.size()); ++band) {
+      float power = 0, squares = 0;
+      for (int k = std::max(2, band * 20); k < (band + 1) * 20; ++k) {
+        const float p = x[2 * k] * x[2 * k] +
+                        x[2 * k + 1] * x[2 * k + 1];
+        power += p;
+        squares += p * p;
+      }
+      spread += power * power * power / (20.f * squares + .00001f);
+      total += power;
+      variation += std::abs(power - previous_bands[band]);
+      previous_bands[band] = power;
+    }
+    if (total > .1f && spread > .30f * total && variation < .50f * total)
+      stationary = std::min(1.f, stationary + .10f);
+    else if (variation > .70f * total || spread < .18f * total)
+      stationary = 0;
+    else
+      stationary = std::max(0.f, stationary - .08f);
+    return std::min(1.f, (1.f - stationary) * 2.5f);
+  }
   std::unique_ptr<webrtc::Pffft::FloatBuffer> render_fft = fft.CreateBuffer();
   // When clock drift or packet jitter prevents a sample-level delay lock,
   // compare spectral envelopes over the last 700 ms. Only use this path
@@ -309,6 +396,7 @@ class SpeechRecovery {
   int EnvelopeDelay() const {
     return fallback_weight > 0 ? std::max(0, winner * 10 - 15) : -1;
   }
+  unsigned Adjustments() const { return model.Adjustments(); }
   SpeechRecovery() {
     for (int i = 0; i < size; i++)
       window[i] = std::sin(3.141592653589793 * (i + .5) / size);
@@ -359,10 +447,22 @@ class SpeechRecovery {
         std::max(consonant, speech) *
         std::min(1.f, .12f + 150.f * std::sqrt(apm_power / (mid_power + 1.f))) *
         std::clamp((model.confidence - .55f) * 3.f, 0.f, 1.f);
-    trust *= std::max(consonant, local_voice);
+    // A quiet participant may be well under 11% of a louder echo. Once
+    // the independently learned filter has proven that accurate, compare
+    // the residual against its measured uncertainty instead. This is
+    // available only to the high-confidence, strongly driven model.
+    const float floor =
+        std::max(.012f, 3.f * (1.f - model.confidence)) * (mid_echo + high_echo);
+    const float independent = !model.Independent() ? 0.f :
+        std::clamp((model.confidence - .99f) * 180.f, 0.f, 1.f) *
+        std::clamp((mid_power + high_power - floor - 2.f) / (floor + 3.f),
+                   0.f, 1.f);
+    trust *= std::max({consonant, local_voice, independent});
     float activity = std::clamp(
         10.f * (mid_power - .2f * mid_echo - 2.f) / (mid_echo + 3.f), 0.f, 1.f);
-    if (ms <= 0 || mid_power < .01f || mid_echo + high_echo < .06f) trust = 0;
+    if (ms <= 0 || model.Recalibrating() || mid_power < .01f ||
+        mid_echo + high_echo < .06f)
+      trust = 0;
     // On quiet reference signals, the extra full-band model can be dominated
     // by local room noise and mistake echo for near speech. Retain AEC3 only
     // until a sustained, sufficiently strong far signal has been observed.
@@ -374,6 +474,9 @@ class SpeechRecovery {
       trust = 0;
       fallback_weight = 0;
       if (ms > 0) QuietReference(ms, *residual_bins, apm_power);
+      fallback_weight *= SpeechSupport(*residual_bins);
+    } else {
+      stationary = 0;
     }
     const float retained =
         std::sqrt(apm_power / (mid_power + high_power + 1.f));
@@ -393,7 +496,7 @@ class SpeechRecovery {
                      0.f, 1.f);
       float mix = k >= 90
                       ? trust
-                      : trust * std::max(activity,
+                      : trust * std::max(std::max(independent, activity),
                                          std::min(1.f, .06f + 20.f * retained));
       float gain = std::max(std::min(1.f, ratio * 1.3f), presence);
       if (!model.ready()) gain = std::min(1.f, ratio);

@@ -9,6 +9,8 @@ import android.media.AudioAttributes
 import android.media.AudioManager
 import android.media.MediaDataSource
 import android.media.MediaPlayer
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -313,6 +315,21 @@ class MainActivity : FlutterActivity() {
             "selectAudioOutputDevice" -> {
                 val deviceId = call.argument<String>("deviceId").orEmpty()
                 result.success(audioController.selectAudioOutputDevice(deviceId))
+            }
+
+            "isUpdateOnWifi" -> {
+                // Voice routing can bind this process to a different network
+                // from the system default. Never infer Wi-Fi from a VPN alone.
+                val wifi = runCatching {
+                    val cm = getSystemService(ConnectivityManager::class.java)
+                        ?: return@runCatching false
+                    val route = cm.boundNetworkForProcess ?: cm.activeNetwork
+                        ?: return@runCatching false
+                    val caps = cm.getNetworkCapabilities(route) ?: return@runCatching false
+                    caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) &&
+                        !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+                }.getOrDefault(false)
+                result.success(wifi)
             }
 
             "updateFreeBytes" -> result.success(filesDir.usableSpace)

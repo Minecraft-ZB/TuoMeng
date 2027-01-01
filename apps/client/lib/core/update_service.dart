@@ -31,6 +31,7 @@ enum UpdateCheckPhase {
   checking,
   upToDate,
   available,
+  prefetched,
   downloading,
   verifying,
   installing,
@@ -62,6 +63,9 @@ class UpdateStateSnapshot {
   final double? downloadProgress;
   final String? verifiedInstallerPath;
   final bool requiresAppExit;
+
+  bool get isPrepared =>
+      phase == UpdateCheckPhase.prefetched && verifiedInstallerPath != null;
 
   bool get hasAvailableUpdate =>
       availableRelease != null &&
@@ -171,6 +175,15 @@ class TuoMengUpdateService extends ChangeNotifier {
   Future<void>? _versionLoad;
   Future<UpdateStateSnapshot>? _operation;
   String? _checkedServer;
+  bool _prefetching = false;
+  bool _waitingToInstall = false;
+
+  bool get busy => _operation != null;
+  bool get isPrefetching =>
+      _prefetching &&
+      !_waitingToInstall &&
+      (_state.phase == UpdateCheckPhase.downloading ||
+          _state.phase == UpdateCheckPhase.verifying);
 
   UpdateStateSnapshot get state => _state;
   bool get hasConfiguredPublicKey =>
@@ -287,6 +300,33 @@ class TuoMengUpdateService extends ChangeNotifier {
     }
   }
 
+  // Only reclaim older, strictly named packages of this platform in our own
+  // update directory. Leave unrelated files, newer releases and links alone.
+  static Future<void> _reclaimOlderPackages(Directory dir, String filename) async {
+    final package = RegExp(
+      r'^TuoMeng-(\d+)\.(\d+)\.(\d+)-(windows-x64-setup\.exe|android-universal\.apk)(?:\.[0-9a-fA-F]{64}\.part)?$',
+    );
+    final current = package.firstMatch(filename);
+    if (current == null) return;
+    try {
+      await for (final file in dir.list(followLinks: false)) {
+        if (file is! File) continue;
+        final other = package.firstMatch(p.basename(file.path));
+        if (other == null || other[4] != current[4]) continue;
+        for (var i = 1; i <= 3; ++i) {
+          final order = int.parse(other[i]!).compareTo(int.parse(current[i]!));
+          if (order < 0) await _safeDeleteFile(file);
+          if (order != 0) break;
+        }
+      }
+    } catch (error) {
+      Diagnostics.issue('fileCleanup', error);
+    }
+  }
+
+  static Future<String> _digestInstaller(String path) async =>
+      (await crypto.sha256.bind(File(path).openRead()).first).toString();
+
   static Future<void> _safeDeleteFile(File file) async {
     try {
       if (await file.exists()) {
@@ -353,6 +393,8 @@ class TuoMengUpdateService extends ChangeNotifier {
   ) async {
     await ensurePackageInfoLoaded();
     if (_disposed) return _state;
+    final previous = _state;
+    final previousServer = _checkedServer;
     _checkedServer = null;
     _state = UpdateStateSnapshot(
       phase: UpdateCheckPhase.idle,
@@ -391,6 +433,13 @@ class TuoMengUpdateService extends ChangeNotifier {
       return _state;
     }
     final normalizedServer = checkedServer.url!;
+    final reuse = previous.isPrepared && normalizedServer == previousServer;
+    UpdateStateSnapshot retainOnOutage() {
+      _checkedServer = normalizedServer;
+      _state = previous;
+      _safeNotify();
+      return _state;
+    }
 
     if (!hasConfiguredPublicKey) {
       _state = _state.copyWith(
@@ -433,6 +482,7 @@ class TuoMengUpdateService extends ChangeNotifier {
         return _state;
       }
       if (response.statusCode != 200) {
+        if (reuse && response.statusCode >= 500) return retainOnOutage();
         _state = _state.copyWith(
           phase: UpdateCheckPhase.error,
           message: '更新服务暂不可用（HTTP ${response.statusCode}），不影响正常通话',
@@ -502,10 +552,27 @@ class TuoMengUpdateService extends ChangeNotifier {
         return _state;
       }
       _checkedServer = normalizedServer;
+      // Periodic checks still validate the fresh manifest. Don't repeatedly
+      // read a large APK in a call when it describes the same verified file.
+      // Restart and explicit install always re-verify the bytes from disk.
+      final old = previous.availableRelease;
+      final sameFile =
+          reuse &&
+          old != null &&
+          old.version == target.version &&
+          old.buildNumber == target.buildNumber &&
+          old.url == target.url &&
+          old.sha256 == target.sha256 &&
+          old.sizeBytes == target.sizeBytes &&
+          old.fileSignatureEd25519 == target.fileSignatureEd25519 &&
+          (await File(previous.verifiedInstallerPath!).stat()).size == target.sizeBytes;
       _state = _state.copyWith(
-        phase: UpdateCheckPhase.available,
+        phase: sameFile ? UpdateCheckPhase.prefetched : UpdateCheckPhase.available,
+        verifiedInstallerPath: sameFile ? previous.verifiedInstallerPath : null,
         availableRelease: target,
-        message: '发现新版本 v${target.version}+${target.buildNumber}',
+        message: sameFile
+            ? '新版 ${target.version} 已下载并校验，可直接安装。'
+            : '发现新版本 v${target.version}+${target.buildNumber}',
       );
       _safeNotify();
 
@@ -521,13 +588,55 @@ class TuoMengUpdateService extends ChangeNotifier {
         );
       }
       return _state;
-    } catch (_) {
+    } catch (error) {
+      if (reuse &&
+          (error is SocketException || error is TimeoutException ||
+              error is http.ClientException || error is HttpException)) {
+        return retainOnOutage();
+      }
       _state = _state.copyWith(
         phase: UpdateCheckPhase.error,
         message: '检查更新失败（网络不可达或响应异常），不影响启动与进房',
       );
       _safeNotify();
       return _state;
+    }
+  }
+
+  /// Cache the signed release without entering the platform installer, asking
+  /// for install permissions, or touching any ongoing call.
+  Future<UpdateStateSnapshot> prefetchUpdate({
+    required String serverUrl,
+    required bool Function() canContinue,
+  }) => _runOnce(() async {
+    if (!supportsInCallDownload ||
+        !_state.hasAvailableUpdate ||
+        _state.isPrepared ||
+        !canContinue()) {
+      return _state;
+    }
+    _prefetching = true;
+    try {
+      return await _download(
+        serverUrl: serverUrl,
+        silent: false,
+        canContinue: canContinue,
+        prefetchOnly: true,
+      );
+    } finally {
+      _prefetching = false;
+    }
+  });
+
+  Future<bool> _onWifi() async {
+    final bridge = _bridge;
+    if (bridge is! UpdateNetworkPolicy) return false;
+    try {
+      return await (bridge as UpdateNetworkPolicy).isUpdateOnWifi().timeout(_timeout);
+    } catch (_) {
+      // Missing permissions, an unknown network or a failed bridge must not
+      // spend mobile data. Manual downloads remain available.
+      return false;
     }
   }
 
@@ -540,20 +649,41 @@ class TuoMengUpdateService extends ChangeNotifier {
     bool silent = false,
     bool Function()? canContinue,
     Future<void> Function()? leaveCallAfterVerification,
-  }) => _runOnce(
-    () => _download(
-      serverUrl: serverUrl,
-      silent: silent,
-      canContinue: canContinue,
-      leaveCallAfterVerification: leaveCallAfterVerification,
-    ),
-  );
+  }) async {
+    // A click during silent download joins that same transfer. Recheck the
+    // dialog, endpoint and exact call session before acting on the click.
+    if (_prefetching) {
+      final target = _state.availableRelease;
+      if (_waitingToInstall) return _operation ?? Future.value(_state);
+      _waitingToInstall = true;
+      _safeNotify();
+      try {
+        await _operation;
+      } finally {
+        _waitingToInstall = false;
+      }
+      if (!_state.isPrepared ||
+          target != _state.availableRelease ||
+          !(canContinue?.call() ?? true)) {
+        return _state;
+      }
+    }
+    return _runOnce(
+      () => _download(
+        serverUrl: serverUrl,
+        silent: silent,
+        canContinue: canContinue,
+        leaveCallAfterVerification: leaveCallAfterVerification,
+      ),
+    );
+  }
 
   Future<UpdateStateSnapshot> _download({
     required String serverUrl,
     required bool silent,
     required bool Function()? canContinue,
     Future<void> Function()? leaveCallAfterVerification,
+    bool prefetchOnly = false,
   }) async {
     final target = _state.availableRelease;
     if (target == null || _disposed || (silent && !supportsAutoInstall)) {
@@ -564,12 +694,17 @@ class TuoMengUpdateService extends ChangeNotifier {
         leaveCallAfterVerification != null &&
         _isInActiveCall();
     bool cancelled() => _disposed || !(canContinue?.call() ?? true);
-    bool busy() => cancelled() || (!canLeave && _isInActiveCall());
+    bool busy() =>
+        cancelled() || (!prefetchOnly && !canLeave && _isInActiveCall());
     UpdateStateSnapshot pause() {
       _state = _state.copyWith(
-        phase: UpdateCheckPhase.blockedInCall,
+        phase: prefetchOnly
+            ? UpdateCheckPhase.available
+            : UpdateCheckPhase.blockedInCall,
         clearProgress: true,
-        message: '更新已暂停。需要时可再次点击更新。',
+        message: prefetchOnly && !cancelled()
+            ? '连接 Wi-Fi 后会自动预下载。点「立即更新」可用当前网络下载，可能消耗流量。'
+            : '更新已暂停。需要时可再次点击更新。',
       );
       _safeNotify();
       return _state;
@@ -666,14 +801,10 @@ class TuoMengUpdateService extends ChangeNotifier {
     }
 
     File? downloadedFile;
+    final prepared = _state.isPrepared;
+    final wifiOnly =
+        prefetchOnly && _bridge.supportedUpdateKind == PlatformUpdateKind.androidApk;
     try {
-      _state = _state.copyWith(
-        phase: UpdateCheckPhase.downloading,
-        downloadProgress: 0.0,
-        message: '正在下载新版托梦…',
-      );
-      _safeNotify();
-
       final profileDir = await _bridge.getProfileStorageDirectory();
       final updatesDir = Directory(p.join(profileDir, 'updates'));
       if (!await updatesDir.exists()) {
@@ -686,9 +817,26 @@ class TuoMengUpdateService extends ChangeNotifier {
       if (!RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(expectedSha)) {
         throw const FormatException('清单缺少正确的文件校验信息');
       }
+      if (prefetchOnly && (size == null || size <= 0)) {
+        // Without a signed size, do not start an unbounded silent download.
+        return _state;
+      }
+      final haveCache = await cached.exists() &&
+          (size == null || size == await cached.length());
+      if (prepared && !haveCache) {
+        // A click on “install” must never silently start a new network transfer.
+        await _safeDeleteFile(cached);
+        _state = _state.copyWith(
+          phase: UpdateCheckPhase.error,
+          clearProgress: true,
+          message: '安装包已丢失或发生变化，请重新下载。',
+        );
+        _safeNotify();
+        return _state;
+      }
       if (preflight != null && size != null && size > 0) {
         final free = await preflight.updateFreeBytes(updatesDir.path);
-        if (free != null && free < (size * (await cached.exists() ? 1.2 : 2.2)).ceil()) {
+        if (free != null && free < (size * (haveCache ? 1.2 : 2.2)).ceil()) {
           _state = _state.copyWith(
             phase: UpdateCheckPhase.error, clearProgress: true,
             message: '存储空间不足，请先腾出安装空间。当前通话不会中断。',
@@ -697,20 +845,27 @@ class TuoMengUpdateService extends ChangeNotifier {
           return _state;
         }
       }
-      if (await cached.exists() && (size == null || size == await cached.length())) {
+      if (haveCache) {
         downloadedFile = cached;
       } else {
+        _state = _state.copyWith(
+          phase: UpdateCheckPhase.downloading,
+          downloadProgress: 0.0,
+          message: prefetchOnly ? '正在后台预下载新版托梦…' : '正在下载新版托梦…',
+        );
+        _safeNotify();
         downloadedFile = File('$finalPath.$expectedSha.part');
         final complete = await fetchInstaller(
           client: _http, uri: downloadUri, timeout: _timeout, file: downloadedFile,
           size: size, cancelled: busy,
+          networkAllowed: wifiOnly ? _onWifi : null,
           progress: (value) {
             _state = _state.copyWith(downloadProgress: value);
             _safeNotify();
           },
         );
         if (!complete) {
-          await _safeDeleteFile(downloadedFile);
+          if (!prefetchOnly) await _safeDeleteFile(downloadedFile);
           return pause();
         }
       }
@@ -741,6 +896,19 @@ class TuoMengUpdateService extends ChangeNotifier {
       if (downloadedFile.path != finalPath) {
         downloadedFile = await downloadedFile.rename(finalPath);
       }
+      if (prefetchOnly) {
+        if (cancelled()) return pause();
+        await _reclaimOlderPackages(updatesDir, filename);
+        if (cancelled()) return pause();
+        _state = _state.copyWith(
+          phase: UpdateCheckPhase.prefetched,
+          clearProgress: true,
+          verifiedInstallerPath: finalPath,
+          message: '新版 ${target.version} 已下载并校验，可直接安装。',
+        );
+        _safeNotify();
+        return _state;
+      }
       if (preflight != null && !busy()) {
         final failure = await preflight.prepareVerifiedInstaller(finalPath);
         if (failure != null) {
@@ -754,14 +922,14 @@ class TuoMengUpdateService extends ChangeNotifier {
         // Going to Android settings can take an arbitrary time. Re-read the
         // digest of the signed bytes before disconnecting the original call.
         if (_bridge.supportedUpdateKind == PlatformUpdateKind.androidApk &&
-            (await crypto.sha256.bind(downloadedFile.openRead()).first).toString() !=
+            await compute(_digestInstaller, downloadedFile.path) !=
                 expectedSha.toLowerCase()) {
           throw const FormatException('授权期间安装包已变化');
         }
       }
       // 异步下载、校验或切换页面时随时可能开始连接。启动前最后再看一次。
       if (busy()) {
-        await _safeDeleteFile(downloadedFile);
+        if (!haveCache) await _safeDeleteFile(downloadedFile);
         return pause();
       }
 
@@ -775,13 +943,13 @@ class TuoMengUpdateService extends ChangeNotifier {
         );
         _safeNotify();
         if (cancelled()) {
-          await _safeDeleteFile(downloadedFile);
+          if (!haveCache) await _safeDeleteFile(downloadedFile);
           return pause();
         }
         try {
           await leaveCallAfterVerification();
         } catch (_) {
-          await _safeDeleteFile(downloadedFile);
+          if (!haveCache) await _safeDeleteFile(downloadedFile);
           _state = _state.copyWith(
             phase: UpdateCheckPhase.error,
             message: '未能确认语音已断开，已停止安装。请检查通话状态后重试。',
@@ -791,7 +959,7 @@ class TuoMengUpdateService extends ChangeNotifier {
         }
       }
       if (cancelled() || _isInActiveCall()) {
-        await _safeDeleteFile(downloadedFile);
+        if (!haveCache) await _safeDeleteFile(downloadedFile);
         return pause();
       }
       _state = _state.copyWith(
@@ -801,7 +969,7 @@ class TuoMengUpdateService extends ChangeNotifier {
       );
       _safeNotify();
       if (cancelled() || _isInActiveCall()) {
-        await _safeDeleteFile(downloadedFile);
+        if (!haveCache) await _safeDeleteFile(downloadedFile);
         return pause();
       }
       final triggerResult = await _bridge.triggerPlatformUpdate(

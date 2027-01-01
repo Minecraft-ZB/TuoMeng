@@ -9,6 +9,7 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:tuomeng/core/api_client.dart';
+import 'package:tuomeng/core/capture_diagnostics.dart';
 import 'package:tuomeng/core/diagnostics.dart';
 import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/features/settings/diagnostic_settings.dart';
@@ -42,6 +43,85 @@ void main() {
       monitorLink: _link,
     );
   }
+
+  testWidgets(
+    'capture reports before and after a roster change, then recovery; mute cancels sampling',
+    (tester) async {
+      var reads = 0;
+      var repairs = 0;
+      final reports = <Map<String, Object?>>[];
+      final capture = CaptureDiagnostics(
+        read: () async => {
+          'active': 1,
+          'muted': 0,
+          'session': 4,
+          'flags': 7,
+          'inputDbfs': -18,
+          'outputDbfs': -32,
+          'validFrames': ++reads * 100,
+          'recoveries': repairs,
+          'delayMs': -1,
+          'secret': 112,
+        },
+        emit: (kind, data, {String level = 'info'}) =>
+            reports.add({...data, 'kind': kind, 'level': level}),
+      );
+      capture.observe(2);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 1));
+      capture.observe(3);
+      await tester.pump();
+      expect(reports.map((s) => s['point']), [
+        'start',
+        'after',
+        'before',
+        'after',
+      ]);
+      expect(reports[2]['count'], 2);
+      expect(reports.last['count'], 3);
+      expect(reports.last['autoGain'], true);
+      expect(reports.last.containsKey('echoDelayMs'), isFalse);
+      expect(reports.last.containsKey('secret'), isFalse);
+      repairs++;
+      await tester.pump(const Duration(seconds: 1));
+      expect(reports.last['kind'], 'audio.issue');
+      expect(reports.last['level'], 'warn');
+      expect(reports.last['point'], 'recovery');
+      capture.observe(4);
+      capture.observe(null);
+      final stopped = reads;
+      final size = reports.length;
+      await tester.pump(const Duration(seconds: 15));
+      expect(reports.length, size);
+      expect(reads, stopped);
+      capture.dispose();
+    },
+  );
+
+  test(
+    'audio diagnostic fields persist across queue upload without unlisted text',
+    () async {
+      bind();
+      final values = {
+        'point': 'recovery',
+        'inputDbfs': -40,
+        'outputDbfs': -60,
+        'recoveries': 2,
+        'recoveryReason': 3,
+        'autoGain': true,
+        'balance': true,
+        'echoDelayMs': 280,
+      };
+      await log.settle();
+      log.record('audio.issue', {...values, 'deviceName': 'never-send'});
+      await log.flush();
+      final row = _events(batches.last).last['data'] as Map;
+      for (final value in values.entries) {
+        expect(row[value.key], value.value);
+      }
+      expect(row.containsKey('deviceName'), isFalse);
+    },
+  );
 
   Future<void> restart({String version = '0.3.9'}) async {
     log.dispose();

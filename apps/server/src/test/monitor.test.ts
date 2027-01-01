@@ -6,6 +6,16 @@ import { monitorData } from '../monitor-query.js';
 import { MonitorStore, type Sample } from '../monitor-store.js';
 
 const now = Date.now();
+test('audio samples survive storage and exclude arbitrary labels and audio', () => {
+  const sample = {point:'after', count:3, captureSession:2, gainPercent:100, autoGain:true,
+    echoCancellation:true, noiseSuppression:true, enhancedNoise:false, suppressPlayback:true,
+    legacyEcho:false, balance:true, inputDbfs:-32, referenceDbfs:-22, apmDbfs:-42,
+    filteredDbfs:-45, outputDbfs:-44, captureFrames:2500, matchedFrames:1200,
+    referenceFrames:1600, voicedFrames:100, mutedFrames:50, discontinuities:1,
+    reopens:0, recoveries:1, recoveryReason:3, echoDelayMs:260};
+  assert.deepEqual(cleanData({...sample, raw:'audio', deviceName:'test'}), sample);
+  assert.deepEqual(cleanData({point:'private', inputDbfs:'recording', autoGain:'secret'}), {});
+});
 test('diagnostics accept known labels only and thin routine legacy samples', t => {
   const store = new MonitorStore(':memory:');
   t.after(() => store.close());

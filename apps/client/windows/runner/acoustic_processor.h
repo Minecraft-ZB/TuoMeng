@@ -21,6 +21,11 @@ class AcousticProcessor {
 
   int Applied() const;
   int Delay() const;
+  unsigned Adjustments() const;
+  double ProcessedPower() const;
+  bool Restart();
+  static bool EnhancedNoise();
+  static bool LegacyEcho();
   static bool SetEnhancedNoiseSuppression(bool enabled);
   static bool SetLegacyEcho(bool enabled);
   bool Process(const Block& render, float* capture);

@@ -276,11 +276,20 @@ class SettingsPage extends StatelessWidget {
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('自动调节音量'),
-                      subtitle: const Text('自动平衡说话声音忽大忽小'),
+                      subtitle: const Text('调节自己的麦克风，让队友听得更清楚。'),
                       value: ap.autoGainControl,
                       onChanged: (v) => controller.updateAudioProcessing(
                         ap.copyWith(autoGainControl: v),
                       ),
+                    ),
+                    SwitchListTile(
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('自动平衡队友音量'),
+                      subtitle: const Text(
+                        '压低过响的人声，适当放大轻声说话的队友。只影响你听到的声音，仍可单独调节每个人的音量。',
+                      ),
+                      value: settings.autoBalanceTeammates,
+                      onChanged: controller.setAutoBalanceTeammates,
                     ),
                   ],
                 ),
@@ -635,7 +644,8 @@ class SettingsPage extends StatelessWidget {
                         ),
                       ),
                     FilledButton.icon(
-                      onPressed: busy || controller.isBusy || !configured
+                      onPressed: (busy && !updateService.isPrefetching) ||
+                              controller.isBusy || !configured
                           ? null
                           : () async {
                               if (updateState.hasAvailableUpdate) {
@@ -660,6 +670,8 @@ class SettingsPage extends StatelessWidget {
                       label: Text(
                         checking
                             ? '正在检查…'
+                            : updateState.isPrepared
+                            ? '新版已就绪，查看并安装'
                             : updateState.hasAvailableUpdate
                             ? '查看新版 ${updateState.availableRelease!.version}'
                             : '检查更新',
@@ -670,7 +682,7 @@ class SettingsPage extends StatelessWidget {
               ),
               const SizedBox(height: 14),
               _SectionCard(
-                title: '启动时',
+                title: '后台更新',
                 child: Column(
                   children: [
                     SwitchListTile(
@@ -678,7 +690,9 @@ class SettingsPage extends StatelessWidget {
                       title: const Text('自动检查更新'),
                       subtitle: Text(
                         canAuto
-                            ? '发现新版时提醒我，可选择立即更新或稍后再说。'
+                            ? '托梦运行时自动预下载新版，校验后等你点安装。'
+                            : bridge.supportedUpdateKind == PlatformUpdateKind.androidApk
+                            ? '仅在 Wi-Fi 下自动预下载，手动更新可使用流量。安装时需要系统确认。'
                             : '发现新版时提醒我，安装时需要系统确认。',
                       ),
                       value: settings.autoCheckUpdates,

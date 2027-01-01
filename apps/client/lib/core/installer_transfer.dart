@@ -12,6 +12,7 @@ Future<bool> fetchInstaller({
   required File file,
   required int? size,
   required bool Function() cancelled,
+  Future<bool> Function()? networkAllowed,
   required void Function(double progress) progress,
 }) async {
   var offset = await file.exists() ? await file.length() : 0;
@@ -22,6 +23,8 @@ Future<bool> fetchInstaller({
   }
   if (cancelled()) return false;
   if (offset != 0 && offset == length) return true;
+  if (networkAllowed != null && !await networkAllowed()) return false;
+  if (cancelled()) return false;
   final request = http.Request('GET', uri)..followRedirects = false;
   request.headers['Accept-Encoding'] = 'identity';
   if (offset > 0) request.headers['Range'] = 'bytes=$offset-';
@@ -40,6 +43,7 @@ Future<bool> fetchInstaller({
   }
   final total = length > 0 ? length : reply.contentLength ?? 0;
   var received = offset;
+  final routeAge = Stopwatch()..start();
   var lastPercent = 0;
   final output = await file.open(
     mode: offset == 0 ? FileMode.write : FileMode.append,
@@ -47,6 +51,12 @@ Future<bool> fetchInstaller({
   try {
     await for (final block in reply.stream.timeout(timeout)) {
       if (cancelled()) return false;
+      // Check the Android route again during a long background download.
+      // A paused transfer keeps the signed-manifest-specific .part file.
+      if (networkAllowed != null && routeAge.elapsedMilliseconds >= 1000) {
+        if (!await networkAllowed() || cancelled()) return false;
+        routeAge.reset();
+      }
       received += block.length;
       if (total > 0 && received > total) throw const FormatException('安装包大小不符');
       await output.writeFrom(block);

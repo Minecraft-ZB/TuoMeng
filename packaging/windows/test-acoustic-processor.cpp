@@ -218,11 +218,160 @@ void Room(int tail, int pause, int gain) {
   Require(duet.Retention() >= .85 && duet.ReturnLoss() >= 10, "double talk");
   Require(recovery > 0 && recovery <= 400, "120ms jump");
 }
+
+// A third independent playback source enters and leaves every 500 ms.
+// Its presence alone must never restart capture. A real step in speaker
+// gain and a small *decrease* in delay both used to poison the old model
+// long after the extra source left. Keep testing the original processor.
+enum class Change { voices, volume, delay };
+void RepeatedChanges(Change change) {
+  constexpr int total = 1600;
+  auto pipe = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  std::vector<float> rendered(total * samples), echo(total * samples),
+      local(total * samples);
+  Noise first{81178}, third{72839}, second{55374}, noise{4321};
+  float a = 0, b = 0, c = 0;
+  Metrics after, duet;
+  int adjustments = 0;
+  for (int frame = 0; frame < total; ++frame) {
+    const bool visiting = frame >= 400 && frame < 950 && frame % 100 < 50;
+    const bool changed = frame >= 400 && !visiting;
+    const int lag = change == Change::delay && changed ? 26 : 28;
+    const float volume = change != Change::volume ? .43f :
+        (visiting || frame >= 950 ? .72f : .37f);
+    Block render{}, input{};
+    for (int i = 0; i < samples; ++i) {
+      const int t = frame * samples + i;
+      a += .38f * (first.Next() - a);
+      b += .31f * (third.Next() - b);
+      c += .39f * (second.Next() - c);
+      const float env = .77f + .23f * std::sin(.000529f * t);
+      render[i] = rendered[t] = env * (.54f * a + (visiting ? .52f * b : 0.f));
+      const int ref = t - lag * samples - 12;
+      float x = ref < 0 ? 0 : rendered[ref];
+      if (ref > 440)
+        x += .16f * rendered[ref - 420] - .22f * rendered[ref - 320] +
+             .32f * rendered[ref - 147];
+      echo[t] = x * volume * 32768.f;
+      local[t] = frame >= 1150 && frame < 1450 ? c * .09f * 32768.f : 0.f;
+      input[i] = echo[t] + local[t] + noise.Next() * 21.f;
+    }
+    pipe->ProcessBlock(samples, input.data(), render, 2000 + frame * 10);
+    Require(pipe->valid, "capture interrupted during room change");
+    if (pipe->repair == CaptureRepair::realigned) ++adjustments;
+    for (int i = 0; i < samples; ++i) {
+      const int t = frame * samples + i - latency;
+      if (t >= 1000 * samples && t < 1150 * samples)
+        after.Add(echo[t], 0, input[i]);
+      if (t >= 1150 * samples && t < 1450 * samples)
+        duet.Add(echo[t], local[t], input[i]);
+    }
+  }
+  std::printf("Source changes %d: adjustments %d, echo %.1f dB, local %.1f%%, "
+              "double talk %.1f dB\n",
+              static_cast<int>(change), adjustments, after.Reduction(),
+              100 * duet.Retention(), duet.ReturnLoss());
+  Require(after.Reduction() >= 18, "stale echo path after participant left");
+  Require(duet.Retention() >= .85 && duet.ReturnLoss() >= 10,
+          "subsequent local speech lost or echo restored");
+  Require(change == Change::voices ? adjustments == 0 : adjustments > 0,
+          "missing or spurious in-place acoustic repair");
+}
+
+void VerifyAmbientNoise() {
+  // First lock to an audible source. The same steady noise must not be
+  // restored as speech when a much quieter participant starts talking.
+  auto pipe = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  Noise hiss{3882}, speaker{1771}, visitor{2034};
+  std::vector<float> played(1100 * samples);
+  float a = 0, b = 0;
+  double ambient = 0, sent = 0;
+  for (int frame = 0; frame < 1100; ++frame) {
+    Block input{}, render{};
+    const float level = frame < 400 ? .54f : frame < 700 ? 0 : .04f;
+    for (int i = 0; i < samples; ++i) {
+      const int t = frame * samples + i;
+      a += .31f * (speaker.Next() - a);
+      b += .16f * (visitor.Next() - b);
+      played[t] = render[i] = level * (a + ((frame / 50) % 2 ? b : 0.f));
+      const int ref = t - 28 * samples - 15;
+      const float background = hiss.Next() * 1000.f;
+      input[i] = (ref < 0 ? 0 : played[ref] * .4f * 32768.f) + background;
+      if (frame >= 800) ambient += background * background;
+    }
+    pipe->ProcessBlock(samples, input.data(), render, 2000 + frame * 10);
+    Require(pipe->valid, "ambient capture stalled");
+    if (frame >= 800)
+      for (float sample : input) sent += sample * sample;
+  }
+  std::printf("Stationary noise with quiet playback: %.1f dB\n",
+              10 * std::log10(sent / ambient));
+  Require(sent > 0 && sent < .5 * ambient, "speech recovery amplified hiss");
+}
+
+void VerifyRecoveryAndLevels() {
+  auto pipe = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  Block silence{}, frame{};
+  int64_t tick = 48000;
+  auto check = [&](uint64_t stream, CaptureRepair expected) {
+    pipe->ObserveClock(tick, stream);
+    tick += 480;
+    pipe->ProcessBlock(samples, frame.data(), silence,
+                       static_cast<uint64_t>(tick / 48));
+    Require(pipe->valid && pipe->repair == expected, "wrong recovery reason");
+    Require(pipe->processor.Applied() == AcousticProcessor::kAll,
+            "lost capture settings");
+  };
+  check(2, CaptureRepair::none);
+  check(0, CaptureRepair::none);  // One unavailable render callback.
+  check(2, CaptureRepair::none);
+  pipe->Muted();
+  check(2, CaptureRepair::none);  // A short push-to-talk transition.
+  check(3, CaptureRepair::reference);
+  tick += 12000;
+  check(3, CaptureRepair::clock);
+  frame.fill(14000);
+  check(3, CaptureRepair::none);
+  for (int i = 0; i < 160; i++) pipe->Muted();
+  frame.fill(0);
+  check(3, CaptureRepair::resumed);
+  for (int i = 0; i < 8; i++) {
+    check(3, CaptureRepair::none);
+    for (float v : frame) Require(v == 0, "pre-mute samples resurfaced");
+  }
+
+  CaptureMeter meter;
+  const CapturePower levels{120., 30., 7.5, 1.875, 7.5};
+  meter.Observe(levels, 500, true, true, 280);
+  auto& info = meter.report;
+  info.MeasureAge(550);
+  Require(info.input_dbfs == -6 && info.reference_dbfs == -12 &&
+          info.apm_dbfs == -18 && info.filtered_dbfs == -24 &&
+          info.output_dbfs == -18 && info.valid == 1 && info.references == 1 &&
+          info.voiced == 1 && info.matches == 1 && info.delay_ms == 280 &&
+          info.age_ms == 50, "inconsistent 10 ms level telemetry");
+  meter.Muted(560);
+  Require(info.muted && info.silent == 1 && info.valid == 1 &&
+          info.input_dbfs == -120 && info.output_dbfs == -120 &&
+          info.delay_ms == -1, "mute leaked previous levels");
+  meter.Recovered(CaptureRepair::reopened);
+  meter.Recovered(CaptureRepair::realigned);
+  meter.Observe({}, 570, false, false, 270);
+  Require(info.output_dbfs == -120 && info.valid == 2 && info.delay_ms == -1 &&
+          info.recoveries == 2 && info.reopens == 1 &&
+          info.recovery_reason == static_cast<int>(CaptureRepair::realigned),
+          "stale capture levels or recovery count");
+}
 }  // namespace
 int main() {
   VerifySettings();
   VerifyDenoising();
   VerifyLiveSwitch();
+  VerifyRecoveryAndLevels();
+  VerifyAmbientNoise();
+  RepeatedChanges(Change::voices);
+  RepeatedChanges(Change::volume);
+  RepeatedChanges(Change::delay);
   Room(150, 5, 100);
   Room(250, 30, 100);
   Room(150, 5, 200);

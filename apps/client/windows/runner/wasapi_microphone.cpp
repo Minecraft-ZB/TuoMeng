@@ -30,6 +30,9 @@ using namespace tuomeng;
 MicrophoneActivity activity;
 std::atomic<int> gain_percent{100};
 std::atomic<uint32_t> frames_seen{0}, voiced{0};
+std::atomic<int64_t> next_session{0};
+SRWLOCK report_lock = SRWLOCK_INIT;
+CaptureReport published;
 
 // The custom source bypasses the sender's default audio transport, so there
 // is no WebRTC AGC or denoiser ahead of the APM. Only final mono PCM is sent.
@@ -45,12 +48,26 @@ struct Capture {
   std::array<int16_t, 480> mono{};
   size_t used = 0;
   bool packet_muted = false;
+  bool interrupted = false;
   int flush_blocks = 0;
+  CaptureMeter meter;
+
+  // Do not make the audio callback wait for a Dart diagnostics request.
+  // Updates carry counters, so a busy lock only skips one meter refresh.
+  void Publish() {
+    if (!TryAcquireSRWLockExclusive(&report_lock)) return;
+    if (!published.active || meter.report.session >= published.session)
+      published = meter.report;
+    ReleaseSRWLockExclusive(&report_lock);
+  }
 
   Capture(const char* device, int options, void* audio, void* owner)
       : source(static_cast<libwebrtc::RTCAudioSource*>(audio)),
         track(static_cast<libwebrtc::RTCAudioTrack*>(owner)),
-        endpoint(EndpointId(device)), flags(options) {}
+        endpoint(EndpointId(device)), flags(options) {
+    meter.report.session = ++next_session;
+    meter.report.flags = flags;
+  }
   ~Capture() {
     if (worker) {
       SetEvent(stop);
@@ -59,12 +76,20 @@ struct Capture {
     }
     if (stop) CloseHandle(stop);
     SecureZeroMemory(mono.data(), sizeof(mono));
+    AcquireSRWLockExclusive(&report_lock);
+    if (published.session == meter.report.session) published = {};
+    ReleaseSRWLockExclusive(&report_lock);
   }
 
   bool Starting() const { return WaitForSingleObject(stop, 0) == WAIT_TIMEOUT; }
 
   bool Send(CaptureFrame& frame, int64_t tick) {
     if (!Starting()) return false;
+    const bool reported_gap = interrupted;
+    interrupted = false;
+    meter.report.gain_percent = gain_percent.load();
+    meter.report.enhanced_noise = AcousticProcessor::EnhancedNoise();
+    meter.report.legacy_echo = AcousticProcessor::LegacyEcho();
     if (packet_muted || !track->enabled()) {
       // A 10 ms frame may span a packet recorded while push-to-talk was off.
       // Never deliver a partial muted frame. Flush the DSP's lookahead with
@@ -75,7 +100,10 @@ struct Capture {
         if (!frame.Process(tick, mono.data(), gain_percent.load())) return false;
         --flush_blocks;
       }
-      source->CaptureFrame(mono.data(), 16, 48000, 1, 480);
+      frame.pipeline.Muted();
+      meter.Muted(GetTickCount64());
+      Publish();
+      if (Starting()) source->CaptureFrame(mono.data(), 16, 48000, 1, 480);
       return true;
     }
     if (flush_blocks > 0 && flush_blocks < 4) {
@@ -88,14 +116,31 @@ struct Capture {
         --flush_blocks;
       }
     }
-    if (!frame.Process(tick, mono.data(), gain_percent.load())) return false;
+    if (!frame.Process(tick, mono.data(), meter.report.gain_percent)) return false;
     flush_blocks = 4;
+    if (!reported_gap && frame.pipeline.repair == CaptureRepair::clock)
+      ++meter.report.discontinuities;
+    meter.Recovered(frame.pipeline.repair);
+    if (!Starting()) return false;
+    // A mute may arrive during a recovery. Never count a discarded block
+    // as transmitted speech, and drain pending lookahead on the next tap.
+    if (!track->enabled()) {
+      packet_muted = true;
+      frame.pipeline.Muted();
+      meter.Muted(GetTickCount64());
+      Publish();
+      return true;
+    }
     std::array<float, 480> level{};
     if (!frame.far_only)
       std::copy(frame.output.begin(), frame.output.end(), level.begin());
-    if (activity.Measure(480, 480, level.data()))
+    const bool speaking = activity.Measure(480, 480, level.data());
+    if (speaking)
       voiced.fetch_add(1u, std::memory_order_relaxed);
     frames_seen.fetch_add(1u, std::memory_order_relaxed);
+    meter.Observe(frame.pipeline.power, GetTickCount64(), speaking,
+                  frame.pipeline.recognized, frame.pipeline.delay.load());
+    Publish();
     if (Starting() && track->enabled())
       source->CaptureFrame(frame.output.data(), 16, 48000, 1, 480);
     return true;
@@ -114,13 +159,18 @@ struct Capture {
     auto frame = std::make_unique<CaptureFrame>(flags);
     if (frame->pipeline.processor.Applied() != flags || !Starting() ||
         !mic.Begin()) return;
-    applied.store(frame->pipeline.processor.Applied());
+    if (applied.exchange(frame->pipeline.processor.Applied()) >= 0)
+      meter.Recovered(CaptureRepair::reopened);
+    meter.report.active = 1;
+    meter.report.muted = !track->enabled();
+    Publish();
     SetEvent(ready.handle);
     const HANDLE handles[] = {stop, mic.event.handle};
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     used = 0;
     packet_muted = false;
+    interrupted = false;
     flush_blocks = 0;
     while (Starting()) {
       const auto signal = WaitForMultipleObjects(2, handles, FALSE, 1500);
@@ -133,14 +183,22 @@ struct Capture {
         const auto hr = reader->GetBuffer(&data, &size, &status, nullptr, &timestamp);
         if (hr == AUDCLNT_S_BUFFER_EMPTY) break;
         if (FAILED(hr)) return;
-        if (status & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) used = 0;
-        int64_t tick = static_cast<int64_t>(static_cast<double>(timestamp) * .0048);
-        if (!timestamp || (status & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR)) {
-          LARGE_INTEGER now{};
-          QueryPerformanceCounter(&now);
-          tick = static_cast<int64_t>(static_cast<double>(now.QuadPart) *
-              48000. / static_cast<double>(frequency.QuadPart)) - size;
+        if (status & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) {
+          if (meter.report.last_frame) {
+            ++meter.report.discontinuities;
+            interrupted = true;
+          }
+          used = 0;
         }
+        int64_t tick = static_cast<int64_t>(static_cast<double>(timestamp) * .0048);
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        const auto local_tick = static_cast<int64_t>(
+            static_cast<double>(now.QuadPart) * 48000. /
+            static_cast<double>(frequency.QuadPart)) - size;
+        if (!timestamp || (status & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ||
+            std::abs(tick - local_tick) > 12000)
+          tick = local_tick;
         const auto* input = reinterpret_cast<const int16_t*>(data);
         const bool muted = !track->enabled();
         bool ok = true;
@@ -163,11 +221,23 @@ struct Capture {
     if (SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED))) {
       // Recover only this same endpoint. Never choose another microphone
       // behind the user's back when a manually selected device disappears.
+      DWORD backoff = 350;
       for (;;) {
+        const auto previous = capture.meter.report.last_frame;
         capture.Record();
+        capture.meter.report.active = 0;
+        capture.Publish();
         SetEvent(capture.ready.handle);
+        if (capture.meter.report.last_frame != previous) backoff = 350;
         if (capture.applied.load() < 0 ||
-            WaitForSingleObject(capture.stop, 350) != WAIT_TIMEOUT) break;
+            WaitForSingleObject(capture.stop, backoff) != WAIT_TIMEOUT) break;
+        backoff = std::min<DWORD>(3500, backoff * 2);
+        // The user may have muted the failed device in the meantime.
+        // Re-opening it must wait until the owner explicitly enables it.
+        while (!capture.track->enabled()) {
+          if (WaitForSingleObject(capture.stop, 100) != WAIT_TIMEOUT) break;
+        }
+        if (!capture.Starting()) break;
       }
       CoUninitialize();
     }
@@ -195,6 +265,14 @@ int Open(const char* key, const char* device, int flags, void* source, void* tra
 
 void Close(const char* key) { if (key) sessions.erase(key); }
 }  // namespace
+
+tuomeng::CaptureReport tuomeng::ReadCaptureDiagnostics() {
+  AcquireSRWLockShared(&report_lock);
+  auto result = published;
+  ReleaseSRWLockShared(&report_lock);
+  result.MeasureAge(GetTickCount64());
+  return result;
+}
 
 bool AttachMicrophoneProcessing() {
   DreamLinkBindAudio(Open, Close, tuomeng::SelectCueOutput);

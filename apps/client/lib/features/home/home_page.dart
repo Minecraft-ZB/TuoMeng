@@ -636,6 +636,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (!update.shouldPrompt(room.settings.dismissedUpdateBuild)) return null;
     return _UpdateBanner(
       versionLabel: 'v${update.availableRelease!.version}',
+      prepared: update.isPrepared,
       onOpenDialog: () => showDialog<void>(
         context: context,
         builder: (_) => UpdateDialog(
@@ -1784,7 +1785,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 }
 
 class _UpdateBanner extends StatelessWidget {
-  const _UpdateBanner({required this.versionLabel, required this.onOpenDialog});
+  const _UpdateBanner({
+    required this.versionLabel,
+    required this.prepared,
+    required this.onOpenDialog,
+  });
+
+  final bool prepared;
 
   final String versionLabel;
   final VoidCallback onOpenDialog;
@@ -1806,11 +1813,14 @@ class _UpdateBanner extends StatelessWidget {
           const SizedBox(width: 10),
           Expanded(
             child: Text(
-              '新版本 $versionLabel 可用',
+              prepared ? '$versionLabel 已下载并校验' : '新版本 $versionLabel 可用',
               style: const TextStyle(fontSize: 13),
             ),
           ),
-          TextButton(onPressed: onOpenDialog, child: const Text('查看详情')),
+          TextButton(
+            onPressed: onOpenDialog,
+            child: Text(prepared ? '查看并安装' : '查看详情'),
+          ),
         ],
       ),
     );

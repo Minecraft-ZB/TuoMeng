@@ -73,12 +73,13 @@ class UpdateDialog extends StatelessWidget {
             state.phase == UpdateCheckPhase.verifying ||
             state.phase == UpdateCheckPhase.checking;
         final installing = state.phase == UpdateCheckPhase.installing;
+        final background = updateService.isPrefetching;
         final disabled =
-            isDownloading || installing || _blocked || state.requiresAppExit;
+            (isDownloading && !background) || installing || _blocked || state.requiresAppExit;
         final explanation = switch (kind) {
           PlatformUpdateKind.windowsInnoInstaller => '安装后托梦会自动重启，保留原来的账号和设置。',
           PlatformUpdateKind.androidApk =>
-            '下载完成后，请在安卓系统弹窗里确认安装。如果系统询问，请允许托梦安装更新。',
+            '请在安卓系统弹窗里确认安装。如果系统询问，请允许托梦安装更新。',
           PlatformUpdateKind.iosTestFlight => 'iPhone 需要在 TestFlight 里确认更新。',
           PlatformUpdateKind.unsupported => '当前设备暂不支持应用内更新。',
         };
@@ -184,6 +185,8 @@ class UpdateDialog extends StatelessWidget {
                             ? '通话结束后再前往 TestFlight 更新。'
                             : _blocked
                             ? '正在连接语音，连接完成后即可更新。'
+                            : state.isPrepared
+                            ? '点安装后会先断开本次语音，再启动安装。'
                             : '下载时可以继续通话。校验通过后会自动断开本次语音，再启动安装。下载或校验失败不会断开。',
                         style: const TextStyle(
                           fontSize: 12,
@@ -200,13 +203,14 @@ class UpdateDialog extends StatelessWidget {
                           : null,
                     ),
                   ],
-                  if (state.phase != UpdateCheckPhase.available &&
-                      state.message != null) ...<Widget>[
+                  if (state.message != null &&
+                      (state.phase != UpdateCheckPhase.available ||
+                          kind == PlatformUpdateKind.androidApk)) ...<Widget>[
                     const SizedBox(height: 10),
                     Text(
                       state.phase == UpdateCheckPhase.downloading &&
                               progress != null
-                          ? '下载中 ${(progress * 100).round()}%'
+                          ? '${background ? '后台预下载' : '下载中'} ${(progress * 100).round()}%'
                           : state.message!,
                       style: TextStyle(
                         fontSize: 13,
@@ -231,18 +235,22 @@ class UpdateDialog extends StatelessWidget {
                           );
                         }
                       },
-                child: Text(isDownloading ? '取消更新' : '稍后更新'),
+                child: Text(background ? '后台继续' : isDownloading ? '取消更新' : '稍后更新'),
               ),
               if (release != null && kind != PlatformUpdateKind.unsupported)
                 FilledButton.icon(
                   onPressed: disabled ? null : () => _install(context),
                   icon: Icon(
-                    ios ? Icons.open_in_new : Icons.download,
+                    ios ? Icons.open_in_new : state.isPrepared ? Icons.system_update_alt : Icons.download,
                     size: 18,
                   ),
                   label: Text(
                     ios
                         ? '前往 TestFlight'
+                        : background
+                        ? (windows ? '下载后安装并重启' : '下载后安装')
+                        : state.isPrepared
+                        ? (windows ? '立即安装并重启' : '立即安装')
                         : windows
                         ? '立即更新并重启'
                         : '立即更新',

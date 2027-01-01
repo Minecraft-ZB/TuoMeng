@@ -307,6 +307,8 @@ class VoiceRoomController extends ChangeNotifier {
 
   RoomSessionData? get session => _session;
   RoomServerSnapshot? get serverSnapshot => _serverSnapshot;
+  int get mediaParticipantCount => 1 + _liveKitRemotes.length;
+  bool get isCapturingAudio => _liveInput;
   RoomConnectionPhase get connectionPhase => _connectionPhase;
   NetworkMetricsSnapshot get networkMetrics {
     // Don't leave the call status showing a frozen RTT after the badge expires.
@@ -1575,6 +1577,20 @@ class VoiceRoomController extends ChangeNotifier {
     }
   }
 
+  Future<void> setAutoBalanceTeammates(bool enabled) async {
+    if (_disposed || _settings.autoBalanceTeammates == enabled) return;
+    _settings = _settings.copyWith(autoBalanceTeammates: enabled);
+    _safeNotify();
+    await _applyRemoteVolumesToLiveKit();
+    if (_disposed || _settings.autoBalanceTeammates != enabled) return;
+    try {
+      await _profileStore.save(_settings);
+    } catch (_) {
+      _statusMessage = '本次已调整队友音量平衡，重启后可能需要重新设置';
+      _safeNotify();
+    }
+  }
+
   /// 调节单个远端成员的收听音量（0% ~ 200%）。
   Future<void> setMemberVolume(String participantId, double volume) async {
     final clamped = RoomMemberView.listeningVolume(volume);
@@ -2715,6 +2731,9 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> _applyRemoteVolumesToLiveKit() async {
     if (!isInRoom) {
       return;
+    }
+    if (_liveKit is RealLiveKitAdapter) {
+      _liveKit.autoBalanceTeammates = _settings.autoBalanceTeammates;
     }
     await _liveKit.applyRemoteVolumes(
       participantVolumes: _playingOtherMedia

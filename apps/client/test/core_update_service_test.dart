@@ -22,7 +22,8 @@ import 'package:tuomeng/features/update/startup_update.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
 import 'package:tuomeng/platform/update_preflight.dart';
 
-class _TestUpdateBridge extends FallbackPlatformBridge implements UpdatePreflight {
+class _TestUpdateBridge extends FallbackPlatformBridge
+    implements UpdatePreflight, UpdateNetworkPolicy {
   _TestUpdateBridge(this.storageDir) : super(profileId: 'update-test');
 
   final String storageDir;
@@ -31,6 +32,10 @@ class _TestUpdateBridge extends FallbackPlatformBridge implements UpdatePrefligh
   bool launchSucceeds = true;
   String? permissionError;
   int? freeSpace;
+  bool? wifi = true;
+  @override
+  Future<bool> isUpdateOnWifi() async =>
+      wifi ?? (throw StateError('network unavailable'));
   Future<void> Function(String path)? beforeInstall;
   @override
   Future<int?> updateFreeBytes(String directory) async => freeSpace;
@@ -65,6 +70,30 @@ class _TestUpdateBridge extends FallbackPlatformBridge implements UpdatePrefligh
       requiresAppExit: true,
       message: '已启动模拟安装器',
     );
+  }
+}
+
+/// Keep file I/O outside the widget fake clock. The signed manifest check is
+/// real; the transfer itself is covered by the file-backed tests below.
+class _ScheduleProbe extends TuoMengUpdateService {
+  _ScheduleProbe({
+    required super.bridge,
+    required super.httpClient,
+    required super.publicKeyBase64,
+  }) : super(
+    isInActiveCall: () => true,
+    channel: 'test',
+    currentBuildNumberOverride: 1,
+  );
+
+  int attempts = 0;
+  @override
+  Future<UpdateStateSnapshot> prefetchUpdate({
+    required String serverUrl,
+    required bool Function() canContinue,
+  }) async {
+    if (canContinue()) attempts++;
+    return state;
   }
 }
 
@@ -125,7 +154,9 @@ void main() {
     TuoMengUpdateService updates({
       void Function()? onDownload,
       Future<void>? beforeManifest,
+      Future<void>? beforeInstaller,
       bool offline = false,
+      bool Function()? isOffline,
     }) {
       final service = TuoMengUpdateService(
         bridge: bridge,
@@ -137,7 +168,9 @@ void main() {
         currentVersionOverride: '0.1.0',
         httpClient: MockClient((request) async {
           requests.add(request.url);
-          if (offline) throw const SocketException('offline');
+          if (offline || (isOffline?.call() ?? false)) {
+            throw const SocketException('offline');
+          }
           if (request.url.path.endsWith('/manifest')) {
             if (beforeManifest != null) await beforeManifest;
             return http.Response.bytes(
@@ -147,6 +180,7 @@ void main() {
             );
           }
           onDownload?.call();
+          if (beforeInstaller != null) await beforeInstaller;
           return http.Response.bytes(installerBytes, 200);
         }),
       );
@@ -214,6 +248,185 @@ void main() {
       manifestBytes = Uint8List.fromList(utf8.encode(jsonEncode(manifestObj)));
       final mSig = await ed.sign(manifestBytes, keyPair: keyPair);
       manifestSigBase64 = base64Encode(mSig.bytes);
+    });
+
+    Future<void> androidRelease() async {
+      bridge.kind = PlatformUpdateKind.androidApk;
+      await signPlatform({
+        'version': '0.1.1',
+        'buildNumber': 2,
+        'url': '/TuoMeng-0.1.1-android-universal.apk',
+        'sha256': installerSha256,
+        'sizeBytes': installerBytes.length,
+        'fileSignatureEd25519': installerSigBase64,
+      });
+    }
+
+    Future<UpdateStateSnapshot> prefetch(TuoMengUpdateService service) =>
+        service.prefetchUpdate(serverUrl: endpoint, canContinue: () => true);
+
+    for (final android in [false, true]) {
+      test('prefetch survives restart, asks no permission and never interrupts a call (android=$android)', () async {
+        if (android) await androidRelease();
+        busy = true;
+        var permissionChecks = 0;
+        bridge.beforeInstall = (_) async { permissionChecks++; };
+        final service = updates();
+        await service.checkForUpdates(serverUrl: endpoint);
+        final prepared = await Future.wait([prefetch(service), prefetch(service)]);
+        expect(prepared.first.isPrepared, isTrue);
+        expect(await File(prepared.first.verifiedInstallerPath!).readAsBytes(), installerBytes);
+        expect(requests, hasLength(2));
+        expect(bridge.triggers, 0);
+        expect(permissionChecks, 0);
+        expect(exits, 0);
+
+        // On the next launch, cellular is sufficient to recheck the signed
+        // manifest. The existing package is verified locally, never fetched.
+        bridge.wifi = false;
+        final restarted = updates();
+        await restarted.checkForUpdates(serverUrl: endpoint);
+        expect((await prefetch(restarted)).isPrepared, isTrue);
+        expect(requests, hasLength(3));
+        expect(permissionChecks, 0);
+        expect(bridge.triggers, 0);
+        var leaves = 0;
+        await restarted.downloadAndInstallUpdate(
+          serverUrl: endpoint,
+          silent: !android,
+          leaveCallAfterVerification: () async {
+            leaves++;
+            busy = false;
+          },
+        );
+        expect(requests, hasLength(3));
+        expect(permissionChecks, 1);
+        expect(bridge.triggers, 1);
+        expect(leaves, 1);
+        expect(exits, android ? 0 : 1);
+      });
+    }
+
+    test('Android waits for Wi-Fi or a manual click, including unknown network', () async {
+      await androidRelease();
+      final service = updates();
+      await service.checkForUpdates(serverUrl: endpoint);
+      for (final wifi in [false, null]) {
+        bridge.wifi = wifi;
+        final state = await prefetch(service);
+        expect(state.phase, UpdateCheckPhase.available);
+        expect(state.message, contains('Wi-Fi'));
+        expect(requests, hasLength(1));
+      }
+      await service.downloadAndInstallUpdate(serverUrl: endpoint);
+      expect(requests, hasLength(2));
+      expect(bridge.triggers, 1);
+    });
+
+    test('Android retries on Wi-Fi, while paused and disabled checks transfer nothing', () async {
+      await androidRelease();
+      bridge.wifi = false;
+      final service = updates();
+      await service.checkForUpdates(serverUrl: endpoint);
+      await prefetch(service);
+      bridge.wifi = true;
+      await service.prefetchUpdate(serverUrl: endpoint, canContinue: () => false);
+      expect(requests, hasLength(1));
+      expect((await prefetch(service)).isPrepared, isTrue);
+      expect(requests, hasLength(2));
+      expect(bridge.triggers, 0);
+    });
+
+    for (final cancel in [false, true]) {
+      test('one click during prefetch shares the transfer, consent preserved=$cancel', () async {
+        final began = Completer<void>();
+        final finished = Completer<void>();
+        final service = updates(
+          onDownload: () => began.complete(),
+          beforeInstaller: finished.future,
+        );
+        await service.checkForUpdates(serverUrl: endpoint);
+        final fetching = prefetch(service);
+        await began.future;
+        expect(service.isPrefetching, isTrue);
+        var open = true;
+        Future<UpdateStateSnapshot> install() =>
+            service.downloadAndInstallUpdate(
+              serverUrl: endpoint,
+              canContinue: () => open,
+            );
+        final first = install();
+        final second = install();
+        open = !cancel;
+        finished.complete();
+        await Future.wait([fetching, first, second]);
+        expect(requests, hasLength(2));
+        expect(bridge.triggers, cancel ? 0 : 1);
+        if (cancel) expect(service.state.isPrepared, isTrue);
+      });
+    }
+
+    for (final missing in [false, true]) {
+      test('a changed prepared file cannot trigger download or disconnect (missing=$missing)', () async {
+        busy = true;
+        final service = updates();
+        await service.checkForUpdates(serverUrl: endpoint);
+        final cached = File((await prefetch(service)).verifiedInstallerPath!);
+        if (missing) {
+          await cached.delete();
+        } else {
+          await cached.writeAsBytes(List.filled(installerBytes.length, 1));
+        }
+        var leaves = 0;
+        final result = await service.downloadAndInstallUpdate(
+          serverUrl: endpoint,
+          leaveCallAfterVerification: () async { leaves++; },
+        );
+        expect(result.phase, UpdateCheckPhase.error);
+        expect(requests, hasLength(2));
+        expect(leaves, 0);
+        expect(bridge.triggers, 0);
+        expect(await cached.exists(), isFalse);
+      });
+    }
+
+    test('prefetch removes only older packages and partials for the same platform', () async {
+      final folder = await Directory('${bridge.storageDir}/updates').create();
+      const old = 'TuoMeng-0.1.0-windows-x64-setup.exe';
+      const retained = [
+        'TuoMeng-0.1.0-android-universal.apk',
+        'TuoMeng-0.2.0-windows-x64-setup.exe',
+        'custom.exe',
+        'profile.json',
+      ];
+      for (final name in [old, '$old.$installerSha256.part', ...retained]) {
+        await File('${folder.path}/$name').writeAsString('test');
+      }
+      final service = updates();
+      await service.checkForUpdates(serverUrl: endpoint);
+      expect((await prefetch(service)).isPrepared, isTrue);
+      expect(
+        folder.listSync().map((file) => file.uri.pathSegments.last),
+        unorderedEquals([...retained, 'TuoMeng-0.1.1-windows-x64-setup.exe']),
+      );
+    });
+
+    test('refresh retains ready status on temporary loss, never on signature failure', () async {
+      var offline = false;
+      final service = updates(isOffline: () => offline);
+      await service.checkForUpdates(serverUrl: endpoint);
+      await prefetch(service);
+      expect((await service.checkForUpdates(serverUrl: endpoint)).isPrepared, isTrue);
+      offline = true;
+      expect((await service.checkForUpdates(serverUrl: endpoint)).isPrepared, isTrue);
+      offline = false;
+      manifestBytes[0] ^= 1;
+      final state = await service.checkForUpdates(serverUrl: endpoint);
+      expect(state.isPrepared, isFalse);
+      expect(state.phase, UpdateCheckPhase.error);
+      expect(state.hasAvailableUpdate, isFalse);
+      expect(bridge.triggers, 0);
+      expect(requests.where((u) => !u.path.endsWith('/manifest')), hasLength(1));
     });
 
     test('mandatory and unsupported clients cannot dismiss a signed release', () async {
@@ -413,6 +626,53 @@ void main() {
         );
       },
     );
+
+    testWidgets('startup gate prefetches on a call without a dialog, obeys opt-out and stops on dispose', (tester) async {
+      final service = _ScheduleProbe(
+        bridge: bridge,
+        publicKeyBase64: rawPubKeyBase64,
+        httpClient: MockClient((request) async {
+          requests.add(request.url);
+          return http.Response.bytes(
+            manifestBytes,
+            200,
+            headers: {'x-tuomeng-manifest-signature': manifestSigBase64},
+          );
+        }),
+      );
+      addTearDown(service.dispose);
+      final room = _ConnectedRoom(bridge, endpoint);
+      addTearDown(room.dispose);
+      await room.initialize();
+      final lobby = LobbyController(room)
+        ..ready = true
+        ..endpoint = endpoint;
+      addTearDown(lobby.dispose);
+      await tester.pumpWidget(MaterialApp(
+        home: StartupUpdateGate(
+          roomController: room,
+          lobby: lobby,
+          updateService: service,
+          child: const SizedBox(),
+        ),
+      ));
+      await tester.pumpAndSettle();
+      expect(requests, hasLength(1));
+      expect(service.state.phase, UpdateCheckPhase.available);
+      expect(service.attempts, 0);
+      await tester.pump(const Duration(seconds: 4));
+      expect(service.attempts, 1);
+      expect(find.byType(AlertDialog), findsNothing);
+      await tester.pump(const Duration(minutes: 1));
+      expect(service.attempts, 2);
+      await room.updateAutoUpdatePrefs(autoCheckUpdates: false);
+      await tester.pump(const Duration(minutes: 1));
+      expect(service.attempts, 2);
+      await tester.pumpWidget(const SizedBox());
+      await tester.pump(const Duration(minutes: 16));
+      expect(service.attempts, 2);
+      expect(bridge.triggers, 0);
+    });
 
     for (final (offline, typing) in [
       (false, false),
