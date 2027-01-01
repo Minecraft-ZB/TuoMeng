@@ -154,7 +154,9 @@ export class Lobby {
       res.once('finish',()=>{
         if(res.statusCode!==200 && res.statusCode!==201)return;
         const [, , id, what, channel, route]=path.split('/');
-        if(what==='channels' && channel && route)this.events.notify(id,channel);
+        if(what==='channels' && channel && route){
+          if(res.statusCode===201 || (route==='messages' && path.split('/')[6]))this.events.notify(id,channel);
+        }
         else this.events.notify(id==='join'||path.startsWith('/auth/')?undefined:id);
       });
     }
@@ -224,12 +226,16 @@ export class Lobby {
     }
     const audit = /^\/spaces\/([a-f0-9-]+)\/audit$/.exec(path);
     if (req.method==='GET' && audit) return sendJson(res,200,this.spaces.audit(actor,audit[1]!));
-    const chat = /^\/spaces\/([a-f0-9-]+)\/channels\/(default|[a-f0-9-]+)\/(messages|files|transfers)(?:\/([a-f0-9-]+))?$/.exec(path);
+    const chat = /^\/spaces\/([a-f0-9-]+)\/channels\/(default|[a-f0-9-]+)\/(messages|files|transfers|seen)(?:\/([a-f0-9-]+))?$/.exec(path);
     if (chat) {
       const id = chat[1]!;
       const channelId = chat[2]!;
       const fileId = chat[4];
       const service = this.spaces.chat;
+      if (post && chat[3]==='seen' && !fileId) {
+        const {cursor}=await readJsonBody(req);
+        return sendJson(res,200,service.seen(this.identities.authenticate(token),id,channelId,cursor));
+      }
       if (chat[3] === 'messages' && !fileId) {
         if(req.method==='GET' && this.spaces.voiceOnly(actor,id,channelId)){
           // Older clients stop polling on a missing history endpoint.
@@ -239,7 +245,7 @@ export class Lobby {
         if (post) {
           const { text,replyTo,search } = await readJsonBody(req, 512 * 1024);
           const writer=this.identities.authenticate(token);
-          if(search!==undefined)return sendJson(res,200,service.search(writer,id,channelId,search));
+          if(search!==undefined)return sendJson(res,200,await service.search(()=>this.identities.authenticate(token),id,channelId,search));
           return sendJson(res, 201, service.post(writer, id, channelId, text, replyTo));
         }
       }

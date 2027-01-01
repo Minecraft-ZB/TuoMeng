@@ -747,6 +747,9 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   assert.equal(done.status, 201);
   const big = await done.json() as any;
   assert.equal(big.attachment.mimeType, 'text/plain; charset=utf-8');
+  const matching=await post(history,{search:'头🌕 末尾'},owner.headers);
+  assert.equal(matching.body.messages[0].id,big.id);
+  assert.match(matching.body.messages[0].text,/头🌕 末尾/);
   assert.equal((await transfer(last, start.uploadId)).status, 400);
   const extra = await get(history + '?after=' + image.id, owner.headers);
   assert.deepEqual(extra.body.messages, [big]);

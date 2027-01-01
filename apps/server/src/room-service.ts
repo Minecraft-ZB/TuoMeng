@@ -415,7 +415,7 @@ export class RoomService {
       if (spaceId && room.spaceId !== spaceId) continue;
       for (const member of room.members.values()) {
         if (member.sessionExp !== undefined && member.sessionExp < cutoff) {
-          void this.detachMember(room, member).catch(() => {});
+          void this.detachMember(room, member).catch(() => console.warn('voice.cleanup.expire'));
         }
       }
     }
@@ -452,7 +452,7 @@ export class RoomService {
       const member = this.findMemberByClientId(room, userId);
       if (!member || member.nickname === nickname) continue;
       member.nickname = nickname;
-      void this.livekit.renameParticipant?.(room.roomId, member.participantId, nickname).catch(() => {});
+      void this.livekit.renameParticipant?.(room.roomId, member.participantId, nickname).catch(() => console.warn('voice.cleanup.rename'));
     }
   }
 
@@ -711,7 +711,7 @@ export class RoomService {
           await transfer.completion;
         } catch {
           if (transfer.leaveRequested && room.members.get(existingMember.participantId) === existingMember) {
-            void this.detachMember(room, existingMember).catch(() => {});
+            void this.detachMember(room, existingMember).catch(() => console.warn('voice.cleanup.transfer_leave'));
           }
           throw Errors.livekitUnavailable('未能切换语音设备，请稍后再试');
         } finally {
@@ -771,12 +771,12 @@ export class RoomService {
     const recheck = () => this.authenticateRoomMember(bearerToken, room.roomId, this.config.sessionRenewGraceSeconds);
     const initial = this.transfers.get(member.participantId);
     if (initial) {
-      await initial.completion.catch(() => {});
+      await initial.completion.catch(() => console.warn('voice.cleanup.transfer_wait'));
       recheck();
     }
     await this.livekit.ensureRoom(room.roomId, this.config.maxMembersPerRoom);
     const pending = this.transfers.get(member.participantId);
-    if (pending) await pending.completion.catch(() => {});
+    if (pending) await pending.completion.catch(() => console.warn('voice.cleanup.renew_wait'));
     recheck();
     const { isHostMuted, textMuted, deafened } = member;
     const session = signSessionToken(
@@ -797,7 +797,7 @@ export class RoomService {
     });
 
     const current = this.transfers.get(member.participantId);
-    if (current) await current.completion.catch(() => {});
+    if (current) await current.completion.catch(() => console.warn('voice.cleanup.renew_result'));
     recheck();
     if (isHostMuted !== member.isHostMuted || textMuted !== member.textMuted || deafened !== member.deafened) {
       throw Errors.livekitUnavailable('语音权限刚刚改变，请重新连接');
@@ -882,7 +882,7 @@ export class RoomService {
       const member = this.findMemberByClientId(room, clientId);
       if (member) {
         if (exceptRoom) this.markReplaced(member);
-        void this.detachMember(room, member).catch(() => {});
+        void this.detachMember(room, member).catch(() => console.warn('voice.cleanup.detach'));
       }
     }
   }
@@ -936,7 +936,7 @@ export class RoomService {
         // Membership is already revoked. Never report an unconfirmed media
         // disconnection as successful, and only retry the old participant ID.
         this.presence.retryRemoval(room.roomId,member.participantId,2000);
-        if (closed) void this.livekit.deleteRoom(room.roomId).catch(() => {});
+        if (closed) void this.livekit.deleteRoom(room.roomId).catch(() => console.warn('voice.cleanup.delete_room'));
         throw Errors.livekitUnavailable('已撤回此账号的频道权限，但还没确认语音断开，正在重试');
       }
       // Best effort for a voluntary disconnect.

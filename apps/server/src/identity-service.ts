@@ -73,6 +73,10 @@ export class IdentityService {
         user_id TEXT NOT NULL REFERENCES identity_users(id) ON DELETE CASCADE,
         session_hash TEXT NOT NULL UNIQUE
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS identity_recovery_notice (
+        user_id TEXT PRIMARY KEY REFERENCES identity_users(id) ON DELETE CASCADE,
+        used_at INTEGER NOT NULL
+      ) STRICT;
       CREATE TABLE IF NOT EXISTS identity_recovery (
         user_id TEXT PRIMARY KEY REFERENCES identity_users(id) ON DELETE CASCADE,
         code_hash TEXT NOT NULL UNIQUE
@@ -252,6 +256,7 @@ export class IdentityService {
     try {
       const consumed=this.db.prepare('DELETE FROM identity_recovery WHERE user_id=? AND code_hash=?').run(String(row.id),digest('recovery:' + code.slice(3)));
       if(!consumed.changes)throw Errors.unauthorized('恢复码已使用');
+      this.db.prepare('INSERT OR REPLACE INTO identity_recovery_notice VALUES(?,?)').run(String(row.id),this.now());
       const result=this.session({ id: String(row.id), nickname: String(row.nickname) });
       this.db.exec('COMMIT');
       return result;
@@ -261,7 +266,7 @@ export class IdentityService {
     }
   }
 
-  sessions(token:string, remove?:unknown): {devices:{id:string,current:boolean,created:number}[]} {
+  sessions(token:string, remove?:unknown): {recoveredAt?:number,devices:{id:string,current:boolean,created:number}[]} {
     const user=this.authenticate(token);
     const current=digest(token);
     const rows=this.db.prepare(`SELECT s.token_hash AS key,s.expires_at FROM identity_sessions s
@@ -283,7 +288,8 @@ export class IdentityService {
       }catch(e){this.db.exec('ROLLBACK');throw e;}
       return this.sessions(token) as {devices:{id:string,current:boolean,created:number}[]};
     }
-    return {devices: rows.map(r=>({id:publicId(String(r.key)),current:r.key===current,
+    const notice=this.db.prepare('SELECT used_at FROM identity_recovery_notice WHERE user_id=?').get(user.id);
+    return {...(notice?{recoveredAt:Number(notice.used_at)}:{}),devices: rows.map(r=>({id:publicId(String(r.key)),current:r.key===current,
         created:r.expires_at?Number(r.expires_at)-SESSION_TTL_MS:0}))};
   }
 

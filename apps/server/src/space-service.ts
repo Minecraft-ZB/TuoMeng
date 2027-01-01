@@ -212,11 +212,16 @@ export class SpaceService {
     const channels = this.db.prepare(`SELECT c.id, c.name FROM space_channels c
         LEFT JOIN channel_settings p ON p.space_id = c.space_id AND p.channel_id = c.id
         WHERE c.space_id = ? ORDER BY coalesce(p.kind, 'voice') = 'text', c.rowid`)
-      .all(spaceId).map(row => ({
-        id: String(row.id), name: String(row.name),
-        ...this.policy.status(spaceId, String(row.id), actor.id, space.role),
-        isDefault: row.id === DEFAULT_CHANNEL, voiceCount: counts.get(String(row.id)) ?? 0,
-      }));
+      .all(spaceId).map(row => {
+        const id=String(row.id);
+        const status=this.policy.status(spaceId,id,actor.id,space.role);
+        return {
+          id, name:String(row.name), ...status,
+          ...(status.kind==='text' && status.allowed && status.unlocked
+            ? this.chat.badges(actor,spaceId,id) : {}),
+          isDefault:row.id===DEFAULT_CHANNEL, voiceCount:counts.get(id) ?? 0,
+        };
+      });
     const assigned=new Map<string,string[]>();
     for (const r of this.db.prepare('SELECT actor_id,name FROM space_member_roles WHERE space_id=? ORDER BY rowid').iterate(spaceId)) {
       const key=String(r.actor_id);

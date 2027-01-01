@@ -803,7 +803,9 @@ function setDevice(id) {
 }
 $('login').addEventListener('submit',e=>{ e.preventDefault(); signIn($('code').value.trim()); });
 $('logout').addEventListener('click',()=>{
-  request('/logout','POST',{}).catch(()=>{});
+  request('/logout','POST',{}).catch(()=>{
+    if(!token) $('loginError').textContent='已退出本机，服务器暂时未确认注销。';
+  });
   signedOut();
 });
 $('detail').addEventListener('close',()=>{ focusNo++; $('context').replaceChildren(); $('facts').replaceChildren(); });

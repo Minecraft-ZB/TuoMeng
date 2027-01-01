@@ -183,6 +183,7 @@ test('revocation rejects remembered keys, consumes recovery and keeps this devic
   const key=auth.remember(second.token).deviceKey;
   const spare=auth.rotateRecovery(first.token).recoveryCode;
   assert.equal(auth.sessions(first.token).devices.length,2);
+  assert.equal(typeof auth.sessions(first.token).recoveredAt,'number');
   assert.equal(auth.sessions(first.token,'others').devices.length,1);
   assert.throws(()=>auth.authenticate(second.token));
   assert.throws(()=>auth.renew(key));

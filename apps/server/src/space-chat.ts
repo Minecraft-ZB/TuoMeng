@@ -7,6 +7,7 @@ import type { DatabaseSync, SQLOutputValue } from 'node:sqlite';
 import { Errors } from './errors.js';
 import { SlidingWindowRateLimiter } from './security.js';
 import type { Actor } from './space-service.js';
+import { mentionTargets } from './mention-targets.js';
 
 const MAX_ACTIVE_UPLOADS = 12;
 
@@ -49,7 +50,7 @@ function integerParam(query: URLSearchParams, key: string, fallback: number): nu
 
 const loadedMessage = `SELECT m.*,
     (SELECT nickname FROM identity_users WHERE id=m.user_id) AS current_name,
-    f.name, f.mime_type, f.size_bytes, x.reply_to,x.revision,x.deleted,
+    f.name, f.mime_type, f.size_bytes, x.reply_to,x.revision,x.deleted,x.edited,
     CASE WHEN q.id IS NOT NULL THEN substr(q.text,1,96) END AS quoted
     FROM space_messages m LEFT JOIN space_files f ON f.id=m.attachment_id
     LEFT JOIN space_message_meta x ON x.id=m.id
@@ -59,7 +60,7 @@ function message(row: Record<string, SQLOutputValue>) {
     id: Number(row.id), userId: String(row.user_id), nickname: String(row.current_name ?? row.nickname),
     text: String(row.text), createdAt: String(row.created_at),
     ...(row.reply_to?{replyTo:Number(row.reply_to),quote:String(row.quoted || '附件或已撤回的消息')} : {}),
-    ...(row.revision?{edited:!row.deleted,deleted:!!row.deleted}:{}),
+    ...(row.revision?{edited:!!row.edited && !row.deleted,deleted:!!row.deleted}:{}),
     ...(row.attachment_id ? {
       attachment: {
         id: String(row.attachment_id), name: String(row.name),
@@ -72,6 +73,7 @@ function message(row: Record<string, SQLOutputValue>) {
 
 export class SpaceChat {
   private activeUploads = 0;
+  private searching = new Set<string>();
   private previews=0;
   private readonly thumbnails=new Map<string,Buffer>();
   private readonly inFlight = new Map<string, number>();
@@ -104,6 +106,23 @@ export class SpaceChat {
         reply_to INTEGER REFERENCES space_messages(id) ON DELETE SET NULL,
         revision INTEGER NOT NULL DEFAULT 0, deleted INTEGER NOT NULL DEFAULT 0
       ) STRICT;
+      CREATE TABLE IF NOT EXISTS space_reads (
+        space_id TEXT NOT NULL, channel_id TEXT NOT NULL, actor_id TEXT NOT NULL, last_seen INTEGER NOT NULL,
+        PRIMARY KEY(space_id,channel_id,actor_id),
+        FOREIGN KEY(space_id,channel_id) REFERENCES space_channels(space_id,id) ON DELETE CASCADE,
+        FOREIGN KEY(space_id,actor_id) REFERENCES space_members(space_id,actor_id) ON DELETE CASCADE
+      ) STRICT, WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS space_mentions (
+        space_id TEXT NOT NULL, channel_id TEXT NOT NULL, actor_id TEXT NOT NULL,
+        message_id INTEGER NOT NULL REFERENCES space_messages(id) ON DELETE CASCADE,
+        PRIMARY KEY(space_id,channel_id,actor_id),
+        FOREIGN KEY(space_id,actor_id) REFERENCES space_members(space_id,actor_id) ON DELETE CASCADE
+      ) STRICT, WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS mentions_by_message ON space_mentions(message_id);
+      CREATE TABLE IF NOT EXISTS chat_initial_cursor (
+        singleton INTEGER PRIMARY KEY CHECK (singleton=1), last_seen INTEGER NOT NULL
+      ) STRICT;
+      INSERT OR IGNORE INTO chat_initial_cursor SELECT 1,coalesce(max(id),0) FROM space_messages;
       CREATE INDEX IF NOT EXISTS chat_revisions ON space_message_meta(revision);
       CREATE INDEX IF NOT EXISTS chat_replies ON space_message_meta(reply_to);
       CREATE TABLE IF NOT EXISTS space_files (
@@ -114,10 +133,62 @@ export class SpaceChat {
         content BLOB NOT NULL
       ) STRICT;
     `);
+    if (!db.prepare("SELECT 1 FROM pragma_table_info('space_message_meta') WHERE name='edited'").get()) {
+      db.exec('ALTER TABLE space_message_meta ADD COLUMN edited INTEGER NOT NULL DEFAULT 0');
+    }
     this.parts = new ChatParts(db);
   }
 
   public expireUploads() { this.parts.sweep(); }
+
+  // Called only after channel authorization. Saturate the label at 99+,
+  // so a long absence is never a full history scan for every channel.
+  public badges(actor: Actor, space: string, channel: string) {
+    const row = this.db.prepare(`SELECT
+      (SELECT coalesce(max(id),0) FROM space_messages WHERE space_id=? AND channel_id=?) AS latest,
+      (SELECT message_id FROM space_mentions WHERE space_id=? AND channel_id=? AND actor_id=?) AS mention,
+      count(*) AS total FROM (
+      SELECT 1 FROM space_messages m LEFT JOIN space_message_meta x ON x.id=m.id
+      WHERE m.space_id=? AND m.channel_id=? AND m.id>coalesce(
+        (SELECT last_seen FROM space_reads WHERE space_id=? AND channel_id=? AND actor_id=?),
+        (SELECT last_seen FROM chat_initial_cursor WHERE singleton=1)
+      ) AND m.user_id<>? AND coalesce(x.deleted,0)=0 LIMIT 100)`)
+      .get(space, channel, space, channel, actor.id, space, channel, space, channel, actor.id, actor.id)!;
+    return {
+      unread: Number(row.total),
+      latestMessageId: Number(row.latest),
+      latestMentionId: Number(row.mention ?? 0),
+    };
+  }
+
+  // Resolve recipients at send time. Keep one numeric pointer per member
+  // and channel, without copying text, or exposing another account's mentions.
+  private mentions(sender: Actor, space: string, channel: string, message: number, text: string) {
+    if (!text.includes('@')) return;
+    const members = this.db.prepare(`
+      SELECT m.actor_id AS id, u.nickname FROM space_roster m
+      JOIN identity_users u ON u.id=m.actor_id WHERE m.space_id=? AND m.blocked=0
+    `).all(space).map(r => ({ id: String(r.id), nickname: String(r.nickname) }));
+    const record = this.db.prepare(`INSERT INTO space_mentions VALUES (?,?,?,?)
+      ON CONFLICT(space_id,channel_id,actor_id) DO UPDATE SET message_id=excluded.message_id`);
+    for (const target of mentionTargets(text, members)) {
+      if (target.id === sender.id) continue;
+      try { this.authorize(target, space, channel, false); }
+      catch { continue; } // No notice for a restricted or password-locked channel.
+      record.run(space, channel, target.id, message);
+    }
+  }
+
+  public seen(actor: Actor, space: string, channel: string, cursor: unknown) {
+    this.authorize(actor,space,channel,false);
+    if (typeof cursor!=='number' || !Number.isSafeInteger(cursor) ||
+        !this.db.prepare('SELECT 1 FROM space_messages WHERE id=? AND space_id=? AND channel_id=?')
+          .get(cursor,space,channel)) throw Errors.invalidInput('消息编号有误');
+    this.db.prepare(`INSERT INTO space_reads VALUES(?,?,?,?)
+      ON CONFLICT(space_id,channel_id,actor_id) DO UPDATE SET last_seen=excluded.last_seen
+      WHERE excluded.last_seen>last_seen`).run(space,channel,actor.id,cursor);
+    return {ok:true};
+  }
 
   public history(actor: Actor, spaceId: string, channelId: string, query: URLSearchParams) {
     const { textMuted } = this.authorize(actor, spaceId, channelId, false);
@@ -149,7 +220,7 @@ export class SpaceChat {
       AND m.id<=? AND x.revision>? ORDER BY x.revision LIMIT 50`).all(spaceId,channelId,cursor,since) : [];
     const revision = changes.length===50?Number(changes.at(-1)!.revision):checkpoint;
     return { messages: after ? page : page.reverse(), hasMore, textMuted,revision,
-      ...(changes.length?{changes:changes.map(message)}:{}) };
+      ...(changes.length?{changes:changes.map(message),moreChanges:changes.length===50}:{}) };
   }
 
   private find(space:string,channel:string,id:unknown) {
@@ -158,14 +229,59 @@ export class SpaceChat {
     if(!row||row.deleted)throw Errors.roomNotFound('消息已撤回或不存在');
     return row;
   }
-  public search(actor:Actor,space:string,channel:string,query:unknown){
+  // Search long posts from the same checked blocks as download. Keep only
+  // a boundary overlap in memory and never hold a SQLite cursor over await.
+  public async search(authenticate:()=>Actor,space:string,channel:string,query:unknown){
+    const actor=authenticate();
     this.authorize(actor,space,channel,false);
     if(typeof query!=='string'||!query.trim())throw Errors.invalidInput('请输入关键词');
-    const rows=this.db.prepare(`${loadedMessage} WHERE m.space_id=? AND m.channel_id=? AND
-      (instr(lower(m.text),lower(?))>0 OR instr(lower(f.name),lower(?))>0) ORDER BY m.id DESC LIMIT 50`).iterate(space,channel,query,query);
-    const messages=[];
-    for(const row of rows)messages.push({...message(row),text:String(row.text).slice(0,2048)});
-    return {messages};
+    if(this.searching.has(actor.id))throw Errors.rateLimited(1);
+    this.searching.add(actor.id);
+    try{
+      const needle=query.toLowerCase();
+      const found=new Map<number,string>();
+      const check=()=>this.authorize(authenticate(),space,channel,false);
+      const candidates=this.db.prepare(`SELECT m.id,m.attachment_id,f.mime_type,f.size_bytes,f.name
+        FROM space_messages m LEFT JOIN space_files f ON m.attachment_id=f.id
+        WHERE m.space_id=? AND m.channel_id=? AND m.id<? AND
+        (instr(lower(m.text),lower(?))>0 OR instr(lower(f.name),lower(?))>0 OR f.mime_type=?)
+        ORDER BY m.id DESC LIMIT 50`);
+      let before=Number.MAX_SAFE_INTEGER;
+      while(found.size<50){
+        const batch=candidates.all(space,channel,before,query,query,plainMessage);
+        if(!batch.length)break;
+        for(const row of batch){
+          before=Number(row.id);
+          if(row.mime_type===plainMessage && !String(row.name).toLowerCase().includes(needle)){
+            let tail='';
+            for(let offset=0;offset<Number(row.size_bytes);){
+              check();
+              const part=await this.parts.get(String(row.attachment_id),offset);
+              offset+=part.length;
+              const chunk=tail+Buffer.from(part).toString('utf8');
+              const position=chunk.toLowerCase().indexOf(needle);
+              if(position!==-1){
+                found.set(before,chunk.slice(Math.max(0,position-80),position+256));
+                break;
+              }
+              tail=needle.length>1?chunk.slice(1-needle.length):'';
+            }
+          }else found.set(before,'');
+          if(found.size===50)break;
+        }
+        if(batch.length<50)break;
+      }
+      check();
+      const messages=[];
+      for(const [id,excerpt] of found){
+        const row=this.db.prepare(`${loadedMessage} WHERE m.space_id=? AND m.channel_id=? AND m.id=?`).get(space,channel,id);
+        if(!row || row.deleted)continue;
+        const text=String(row.text);
+        const start=Math.max(0,text.toLowerCase().indexOf(needle)-80);
+        messages.push({...message(row),text:excerpt || text.slice(start,start+2048)});
+      }
+      return {messages};
+    }finally{this.searching.delete(actor.id);}
   }
 
   public change(actor:Actor,space:string,channel:string,id:number,body:Record<string,unknown>){
@@ -182,11 +298,16 @@ export class SpaceChat {
     try{
       if(remove && row.attachment_id)this.db.prepare('DELETE FROM space_files WHERE id=?').run(row.attachment_id);
       this.db.prepare('UPDATE space_messages SET text=?,attachment_id=NULL WHERE id=?').run(text,id);
-      this.db.prepare(`INSERT INTO space_message_meta(id,revision,deleted)
-        VALUES(?,(SELECT coalesce(max(revision),0)+1 FROM space_message_meta),?)
-        ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,deleted=excluded.deleted`).run(id,+remove);
+      this.db.prepare('DELETE FROM space_mentions WHERE message_id=?').run(id);
+      this.db.prepare(`INSERT INTO space_message_meta(id,revision,deleted,edited)
+        VALUES(?,(SELECT coalesce(max(revision),0)+1 FROM space_message_meta),?,1)
+        ON CONFLICT(id) DO UPDATE SET revision=excluded.revision,deleted=excluded.deleted,edited=1`).run(id,+remove);
       // Update quoted previews without retaining an extra copy of the original.
-      this.db.prepare('UPDATE space_message_meta SET revision=(SELECT max(revision)+1 FROM space_message_meta) WHERE reply_to=?').run(id);
+      this.db.prepare(`WITH revisions AS MATERIALIZED (
+        SELECT id,(SELECT max(revision) FROM space_message_meta)+row_number() OVER (ORDER BY id) AS seq
+        FROM space_message_meta WHERE reply_to=?
+      ) UPDATE space_message_meta SET revision=revisions.seq
+        FROM revisions WHERE space_message_meta.id=revisions.id`).run(id);
       if(remove)new Moderation(this.db).record(space,actor.id,String(row.user_id),'deleteMessage');
       this.db.exec('COMMIT');
     }catch(e){if(this.db.isTransaction)this.db.exec('ROLLBACK');throw e;}
@@ -329,6 +450,7 @@ export class SpaceChat {
         VALUES (?, ?, ?, ?, ?, ?, ?)
       `).run(spaceId, channelId, actor.id, actor.nickname, text, createdAt, attachment?.id ?? null);
       if(replyTo)this.db.prepare('INSERT INTO space_message_meta(id,reply_to) VALUES (?,?)').run(lastInsertRowid,replyTo);
+      if (!file) this.mentions(actor, spaceId, channelId, Number(lastInsertRowid), text);
       if (file && attachment) {
         this.parts.finish(file);
         this.db.prepare(`
