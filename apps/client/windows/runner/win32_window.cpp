@@ -117,8 +117,11 @@ Win32Window::~Win32Window() {
 
 bool Win32Window::Create(const std::wstring& title,
                          const Point& origin,
-                         const Size& size) {
+                         const Size& size,
+                         const std::wstring& profile) {
   Destroy();
+  placement_key_ = profile;
+  first_show_ = true;
 
   const wchar_t* window_class =
       WindowClassRegistrar::GetInstance()->GetWindowClass();
@@ -132,10 +135,31 @@ bool Win32Window::Create(const std::wstring& title,
   info.cbSize = sizeof(info);
   if (!::GetMonitorInfoW(monitor, &info)) return false;
   const auto& work = info.rcWork;
-  const auto bounds = CenteredWindowBounds(
+  auto bounds = CenteredWindowBounds(
       work.left, work.top, work.right, work.bottom,
       static_cast<int>(size.width), static_cast<int>(size.height),
       static_cast<int>(FlutterDesktopGetDpiForMonitor(monitor)));
+
+  placement_ = {bounds, static_cast<int>(FlutterDesktopGetDpiForMonitor(monitor)), 0};
+  SavedPlacement saved{};
+  DWORD bytes = static_cast<DWORD>(sizeof(saved));
+  if (::RegGetValueW(HKEY_CURRENT_USER, L"Software\\TuoMeng\\Window",
+                     profile.c_str(), RRF_RT_REG_BINARY, nullptr, &saved, &bytes)
+          == ERROR_SUCCESS && bytes == sizeof(saved) && ValidPlacement(saved)) {
+    RECT old{saved.normal.x, saved.normal.y,
+             saved.normal.x + saved.normal.width, saved.normal.y + saved.normal.height};
+    auto target = ::MonitorFromRect(&old, MONITOR_DEFAULTTONULL);
+    MONITORINFO restored{};
+    restored.cbSize = sizeof(restored);
+    if (target && ::GetMonitorInfoW(target, &restored)) {
+      const auto& area = restored.rcWork;
+      if (OnWorkArea(saved.normal, area.left, area.top, area.right, area.bottom)) {
+        const int dpi = static_cast<int>(FlutterDesktopGetDpiForMonitor(target));
+        bounds = FitPlacement(saved, area.left, area.top, area.right, area.bottom, dpi);
+        placement_ = {bounds, dpi, saved.maximized};
+      }
+    }
+  }
 
   HWND window = CreateWindow(
       window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
@@ -152,7 +176,30 @@ bool Win32Window::Create(const std::wstring& title,
 }
 
 bool Win32Window::Show() {
-  return ShowWindow(window_handle_, SW_SHOWNORMAL);
+  const bool maximize = first_show_ && placement_.maximized != 0;
+  first_show_ = false;
+  return ShowWindow(window_handle_, maximize ? SW_SHOWMAXIMIZED : SW_SHOW);
+}
+
+void Win32Window::RememberPlacement(HWND window) noexcept {
+  if (first_show_ || !::IsWindowVisible(window) || ::IsIconic(window)) return;
+  SavedPlacement next = placement_;
+  next.maximized = ::IsZoomed(window) ? 1 : 0;
+  if (!next.maximized) {
+    RECT rect{};
+    if (!::GetWindowRect(window, &rect)) return;
+    const auto target = ::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+    next.normal = {static_cast<int>(rect.left), static_cast<int>(rect.top),
+                   static_cast<int>(rect.right - rect.left),
+                   static_cast<int>(rect.bottom - rect.top)};
+    next.dpi = static_cast<int>(FlutterDesktopGetDpiForMonitor(target));
+  }
+  if (ValidPlacement(next)) {
+    placement_ = next;
+    ::RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\TuoMeng\\Window",
+                      placement_key_.c_str(), REG_BINARY, &next,
+                      static_cast<DWORD>(sizeof(next)));
+  }
 }
 
 // static
@@ -169,6 +216,27 @@ LRESULT CALLBACK Win32Window::WndProc(HWND const window,
     EnableFullDpiSupportIfAvailable(window);
     that->window_handle_ = window;
   } else if (Win32Window* that = GetThisFromHandle(window)) {
+    if (message == WM_EXITSIZEMOVE || message == WM_CLOSE ||
+        (message == WM_SHOWWINDOW && !wparam) ||
+        (message == WM_SIZE && (wparam == SIZE_MAXIMIZED ||
+          (wparam == SIZE_RESTORED && that->placement_.maximized)))) {
+      that->RememberPlacement(window);
+    }
+    if (message == WM_GETMINMAXINFO) {
+      const auto result = that->MessageHandler(window, message, wparam, lparam);
+      auto* limits = reinterpret_cast<MINMAXINFO*>(lparam);
+      MONITORINFO info{};
+      info.cbSize = sizeof(info);
+      const auto monitor = ::MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST);
+      if (::GetMonitorInfoW(monitor, &info)) {
+        const auto& area = info.rcWork;
+        const auto minimum = CenteredWindowBounds(area.left, area.top,
+            area.right, area.bottom, 680, 460,
+            static_cast<int>(FlutterDesktopGetDpiForMonitor(monitor)));
+        limits->ptMinTrackSize = {minimum.width, minimum.height};
+      }
+      return result;
+    }
     return that->MessageHandler(window, message, wparam, lparam);
   }
 

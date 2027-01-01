@@ -52,12 +52,21 @@ class _Publication extends Fake
     implements lk.LocalTrackPublication<lk.LocalAudioTrack> {
   _Publication(this.track);
   @override
+  String get sid => 'mic-pub';
+  @override
   final lk.LocalAudioTrack track;
 }
 
 class _Participant extends Fake implements lk.LocalParticipant {
   _Publication? publication;
   final transceiver = _Transceiver();
+  @override
+  Future<void> removePublishedTrack(String trackSid, {bool notify = true}) async {
+    final old = publication!;
+    expect(old.sid, trackSid);
+    publication = null;
+    await old.track.dispose();
+  }
 
   @override
   _Publication? getTrackPublicationBySource(lk.TrackSource source) =>
@@ -156,11 +165,15 @@ void main() {
         expect(call.arguments['rtpSenderId'], sender.senderId);
         final params = call.arguments['parameters'];
         final value = params['encodings'].single['maxBitrate'] as int;
-        expect(params, {
-          'encodings': [
-            {'maxBitrate': value},
-          ],
-        });
+        if (params.length == 1) {
+          expect(params, {
+            'encodings': [
+              {'maxBitrate': value},
+            ],
+          });
+        } else {
+          expect(params['encodings'].single['ssrc'], 42123);
+        }
         sender.updates.add(value);
         if (!sender.writing.isCompleted) sender.writing.complete();
         await sender.wait?.future;
@@ -243,7 +256,7 @@ void main() {
       final sender = local.transceiver.sender;
       expect(track.lastPublishOptions!.encoding!.maxBitrate, 24000);
       expect(track.lastPublishOptions!.dtx, isTrue);
-      expect(track.lastPublishOptions!.red, isTrue);
+      expect(track.lastPublishOptions!.red, isFalse);
       await mic.setVoiceQuality(VoiceQuality.high);
       expect(sender.updates, [96000]);
       expect(track.lastPublishOptions!.encoding!.maxBitrate, 96000);
@@ -423,10 +436,40 @@ void main() {
     },
   );
 
+  test('mobile detects a write ignored by the native sender', () async {
+    mic = LiveKitMicrophone(local, windows: false, publisher: () => peer);
+    await mic.apply(true, before);
+    final sender = local.transceiver.sender..ignoreUpdate = true;
+    await expectLater(mic.setVoiceQuality(VoiceQuality.high), throwsStateError);
+    expect(sender.reads, 2);
+    expect(sender.parameters.encodings!.single.maxBitrate, 48000);
+    expect(local.publication!.track.lastPublishOptions!.encoding!.maxBitrate, 48000);
+    sender.ignoreUpdate = false;
+    await mic.setVoiceQuality(VoiceQuality.standard);
+    expect(sender.reads, 4);
+  });
+
+  test('only a hard interruption relinquishes an already muted recorder', () async {
+    var allowed = true;
+    mic = LiveKitMicrophone(local, windows: false, publisher: () => peer, canEnable: () => allowed);
+    await mic.apply(true, before);
+    await mic.apply(false, before);
+    expect(local.publication, isNotNull);
+    await mic.apply(false, before, forceRestart: true);
+    expect(local.publication, isNull);
+    expect(stopped, contains('mic-1'));
+    allowed = false;
+    await mic.apply(true, before);
+    expect(captures, hasLength(1));
+    allowed = true;
+    await mic.apply(true, before);
+    expect(captures, hasLength(2));
+  });
+
   test(
     'mobile uses native live processing without reopening the microphone',
     () async {
-      mic = LiveKitMicrophone(local, windows: false);
+      mic = LiveKitMicrophone(local, windows: false, publisher: () => peer);
       final calls = <MethodCall>[];
       messenger.setMockMethodCallHandler(liveKitChannel, (call) async {
         calls.add(call);
@@ -436,7 +479,7 @@ void main() {
       await mic.apply(true, after);
       await mic.setVoiceQuality(VoiceQuality.economy);
       expect(local.transceiver.sender.updates, [24000]);
-      expect(local.transceiver.sender.reads, 0);
+      expect(local.transceiver.sender.reads, 2);
       expect(calls.single.method, 'setAudioProcessingOptions');
       expect(calls.single.arguments['trackId'], 'mic-1');
       expect(calls.single.arguments['echoCancellation'], false);

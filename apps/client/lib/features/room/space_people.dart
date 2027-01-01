@@ -1,4 +1,10 @@
-part of 'space_panel.dart';
+import 'package:flutter/material.dart';
+import '../../core/models.dart';
+import '../../core/room_controller.dart';
+import '../../core/space_client.dart';
+import '../dream_ui.dart';
+import 'latency.dart';
+import 'member_actions.dart';
 
 const _peopleBase = Color(0xff202128);
 const _peopleSub = TextStyle(
@@ -7,8 +13,8 @@ const _peopleSub = TextStyle(
   height: 1.25,
 );
 
-class _SpacePeople extends StatefulWidget {
-  const _SpacePeople({
+class SpacePeople extends StatefulWidget {
+  const SpacePeople({
     required this.client,
     required this.data,
     required this.busy,
@@ -22,188 +28,28 @@ class _SpacePeople extends StatefulWidget {
   final Future<void> Function(Future<SpaceDetail?> Function()) onAction;
 
   @override
-  State<_SpacePeople> createState() => _SpacePeopleState();
+  State<SpacePeople> createState() => _SpacePeopleState();
 }
 
 enum _Group { members, former, blocked }
 
-class _SpacePeopleState extends State<_SpacePeople> {
+class _SpacePeopleState extends State<SpacePeople> {
   String _query = '';
   _Group _group = _Group.members;
   SpaceDetail get data => widget.data;
 
   @override
-  void didUpdateWidget(_SpacePeople oldWidget) {
+  void didUpdateWidget(SpacePeople oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (!data.manages) _group = _Group.members;
   }
 
-  Future<void> _change(SpaceMember m, String action) async {
-    bool? enabled;
-    String? destination;
-    switch (action) {
-      case 'roles':
-        await widget.onAction(
-          () => _assignRoles(context, widget.client, data, m),
-        );
-        return;
-      case 'move':
-        final channels = data.channels.where(
-          (c) => !c.isText && c.allowed && c.unlocked,
-        );
-        destination = await showDialog<String>(
-          context: context,
-          builder: (ctx) => SimpleDialog(
-            title: Text('将 ${m.name} 移至'),
-            children: [
-              const Padding(
-                padding: EdgeInsets.symmetric(horizontal: 24, vertical: 8),
-                child: Text('对方需要有进入权限。转入后会默认闭麦。', style: _caption),
-              ),
-              for (final c in channels)
-                if (c.id != m.channel || m.pending != null)
-                  SimpleDialogOption(
-                    onPressed: () => Navigator.pop(ctx, c.id),
-                    child: Text(c.id == m.channel ? '撤销调动' : c.name),
-                  ),
-              SimpleDialogOption(
-                onPressed: () => Navigator.pop(ctx),
-                child: const Text('取消'),
-              ),
-            ],
-          ),
-        );
-        if (destination == null) return;
-      case 'admin':
-        enabled = m.role != 'admin';
-        if (enabled &&
-            !await _confirm(
-              context,
-              '授予管理员权限？',
-              '${m.name} 将能管理频道，管理、移动或拉黑普通成员，并查看离开名单。',
-              '授予权限',
-            )) {
-          return;
-        }
-      case 'voiceMute':
-        enabled = !m.voiceMuted;
-      case 'textMute':
-        enabled = !m.textMuted;
-      case 'block':
-        enabled = !m.blocked;
-        if (enabled &&
-            !await _confirm(
-              context,
-              '拉黑 ${m.name}？',
-              '此账号会被移出语音，也无法再加入、读取历史或下载文件。之前保存到本机的副本仍会保留。',
-              '拉黑',
-              danger: true,
-            )) {
-          return;
-        }
-    }
-    if (!mounted) return;
-    await widget.onAction(
-      () => widget.client.member(
-        m.id,
-        action,
-        enabled: enabled,
-        channelId: destination,
-      ),
-    );
-  }
-
-  List<PopupMenuEntry<String>> _menuItems(SpaceMember m, bool volume) {
-    final mayMove =
-        m.channel != null &&
-        data.channels.any(
-          (c) =>
-              !c.isText &&
-              c.allowed &&
-              c.unlocked &&
-              (c.id != m.channel || m.pending != null),
-        );
-    return [
-      if (volume) const PopupMenuItem(value: 'volume', child: Text('调整收听音量')),
-      if (data.mayManage(m)) ...[
-        if (volume) const PopupMenuDivider(),
-        if (!m.blocked) ...[
-          if (data.owner && data.roles.isNotEmpty)
-            const PopupMenuItem(value: 'roles', child: Text('分配身份')),
-          if (data.owner)
-            PopupMenuItem(
-              value: 'admin',
-              child: Text(m.role == 'admin' ? '撤销管理员' : '设为管理员'),
-            ),
-          PopupMenuItem(
-            value: 'voiceMute',
-            child: Text(m.voiceMuted ? '允许开麦' : '禁止开麦'),
-          ),
-          PopupMenuItem(
-            value: 'textMute',
-            child: Text(m.textMuted ? '解除文字禁言' : '文字禁言'),
-          ),
-          if (mayMove)
-            const PopupMenuItem(value: 'move', child: Text('移动到其他频道')),
-          const PopupMenuDivider(),
-        ],
-        PopupMenuItem(
-          value: 'block',
-          child: Text(
-            m.blocked ? '解除拉黑' : '拉黑此账号',
-            style: const TextStyle(color: dreamCoral),
-          ),
-        ),
-      ],
-    ];
-  }
-
-  void _openVolume(SpaceMember m) {
-    final call = widget.call;
-    if (call == null || m.participant == null) return;
-    final person = call.members
-        .where((v) => v.participantId == m.participant && !v.isLocal)
-        .firstOrNull;
-    if (person != null) {
-      unawaited(
-        showVoiceVolume(
-          context,
-          call,
-          person,
-          name: m.name,
-          photo: widget.client.portrait(m),
-        ),
-      );
-    }
-  }
-
-  void _select(SpaceMember m, String action) {
-    if (!mounted || widget.busy) return;
-    if (action == 'volume') {
-      _openVolume(m);
-    } else if (data.mayManage(m)) {
-      unawaited(_change(m, action));
-    }
-  }
-
-  Future<void> _contextMenu(SpaceMember m, Offset global, bool volume) async {
-    final overlay = Overlay.of(context).context.findRenderObject() as RenderBox;
-    final point = overlay.globalToLocal(global);
-    final value = await showMenu<String>(
-      context: context,
-      position: RelativeRect.fromRect(
-        point & const Size(1, 1),
-        Offset.zero & overlay.size,
-      ),
-      items: _menuItems(m, volume),
-      color: channelBase,
-      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(9)),
-    );
-    if (value != null && mounted) _select(m, value);
-  }
+  SpaceMemberActions get _actions=>SpaceMemberActions(context,widget.client,data,widget.call,widget.onAction,former:_group==_Group.former);
+  final _filter=TextEditingController();
+  @override void dispose(){_filter.dispose(); super.dispose();}
 
   Widget _avatar(SpaceMember person, RoomMemberView? live, bool online) {
-    final deaf = live?.isDeafened == true;
+    final deaf = live?.isDeafened == true || person.deafened;
     final muted =
         live?.isMuted == true || live?.isHostMuted == true || person.voiceMuted;
     final speaking = live?.isSpeaking == true && !muted && !deaf;
@@ -227,9 +73,8 @@ class _SpacePeopleState extends State<_SpacePeople> {
               color: speaking ? voiceGreen : Colors.transparent,
             ),
           ),
-          child: VoiceAvatar(
+          child: DreamAvatar(
             person.name,
-            device: online ? live?.deviceKind ?? person.deviceKind : null,
             size: 30,
             photo: widget.client.portrait(person),
           ),
@@ -270,7 +115,8 @@ class _SpacePeopleState extends State<_SpacePeople> {
     final former = _group == _Group.former;
     final online = m.channel != null && !former && !m.blocked;
     final volume = online && live != null && !live.isLocal;
-    final manages = !former && data.mayManage(m);
+    final manages = data.mayManage(m);
+    final device=live?.deviceKind??m.deviceKind;
     final actions = (volume || manages) && !widget.busy;
     final name = m.id == data.self ? '${m.name}（我）' : m.name;
     final status = former
@@ -284,6 +130,7 @@ class _SpacePeopleState extends State<_SpacePeople> {
               data.nameOf(m.channel) ?? '在语音中',
             if (m.textMuted) '文字禁言',
             if (m.voiceMuted) '禁麦',
+            if(m.deafened) '强制闭耳',
             ...m.roles,
             if (!online && (m.roles.isEmpty || m.role != 'member')) m.badge,
           ].join(' · ');
@@ -294,14 +141,14 @@ class _SpacePeopleState extends State<_SpacePeople> {
       padding: const EdgeInsets.symmetric(horizontal: 5),
       child: GestureDetector(
         onSecondaryTapUp: actions
-            ? (info) => _contextMenu(m, info.globalPosition, volume)
+            ? (info) => _actions.openMenu(m, info.globalPosition, volume)
             : null,
         onLongPressStart: actions
-            ? (info) => _contextMenu(m, info.globalPosition, volume)
+            ? (info) => _actions.openMenu(m, info.globalPosition, volume)
             : null,
         child: InkWell(
           borderRadius: BorderRadius.circular(7),
-          onTap: volume ? () => _openVolume(m) : null,
+          onTap: volume ? () => _actions.openVolume(m) : () => _actions.profile(m),
           child: Padding(
             padding: EdgeInsets.fromLTRB(4, 5, manages ? 0 : 10, 5),
             child: Row(
@@ -317,7 +164,7 @@ class _SpacePeopleState extends State<_SpacePeople> {
                           Flexible(
                             child: Tooltip(
                               message: '$name\n$status',
-                              triggerMode: actions
+                              triggerMode: actions && MediaQuery.sizeOf(context).width<740
                                   ? TooltipTriggerMode.manual
                                   : null,
                               child: Text(
@@ -339,6 +186,10 @@ class _SpacePeopleState extends State<_SpacePeople> {
                               ),
                             ),
                           ),
+                          if (online && device!=null)
+                            Padding(padding:const EdgeInsets.only(left:5),child:Tooltip(
+                              message:device=='mobile'?'手机端':'电脑端',
+                              child:Icon(device=='mobile'?Icons.smartphone_rounded:Icons.desktop_windows_rounded,size:13,color:device=='mobile'?dreamMint:dreamLilac))),
                           if (privileged)
                             Padding(
                               padding: const EdgeInsets.only(left: 4),
@@ -391,14 +242,14 @@ class _SpacePeopleState extends State<_SpacePeople> {
                       shape: RoundedRectangleBorder(
                         borderRadius: BorderRadius.circular(9),
                       ),
-                      onSelected: (v) => _select(m, v),
+                      onSelected: (v) => _actions.select(m, v),
                       padding: EdgeInsets.zero,
                       icon: Icon(
                         Icons.more_horiz_rounded,
                         size: MediaQuery.sizeOf(context).width < 740 ? 24 : 17,
                         color: workspaceSubtle,
                       ),
-                      itemBuilder: (_) => _menuItems(m, volume),
+                      itemBuilder: (_) => _actions.items(m, volume),
                     ),
                   ),
               ],
@@ -568,13 +419,15 @@ class _SpacePeopleState extends State<_SpacePeople> {
                 padding: const EdgeInsets.fromLTRB(12, 6, 12, 0),
                 child: TextFormField(
                   key: const Key('space_member_search'),
-                  initialValue: _query,
+                  controller:_filter,
                   onChanged: (value) =>
                       setState(() => _query = value.trim().toLowerCase()),
                   style: const TextStyle(fontSize: 13, color: moonlight),
                   cursorColor: const Color(0xffb6b9ff),
                   decoration: InputDecoration(
                     hintText: '搜索成员或身份',
+                    suffixIcon:_query.isEmpty?null:IconButton(tooltip:'清空搜索',icon:const Icon(Icons.close_rounded,size:18),
+                      onPressed:(){_filter.clear();setState(()=>_query='');}),
                     fillColor: const Color(0xff17181e),
                     filled: true,
                     hintStyle: const TextStyle(

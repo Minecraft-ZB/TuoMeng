@@ -3,19 +3,22 @@ import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import '../core/portraits.dart';
 
-const railBase = Color(0xff121318);
-const channelBase = Color(0xff1b1c22);
-const conversationBase = Color(0xff25262e);
-const workspaceLine = Color(0xff34353e);
-const workspaceSubtle = Color(0xffa5a8b2);
+// Shared charcoal surfaces. The moonlit illustration keeps its own gradient.
+const railBase = Color(0xff111217);
+const channelBase = Color(0xff181920);
+const conversationBase = Color(0xff22242c);
+const raisedSurface = Color(0xff2a2c36);
+const workspaceLine = Color(0xff343641);
+const workspaceSubtle = Color(0xffacafbb);
+const dreamFonts = ['Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC'];
 const voiceGreen = Color(0xff43d694);
 const linkPurple = Color(0xff6669e8);
 
-const nightBase = Color(0xFF0B1120);
-const nightPanel = Color(0xFF121C30);
-const nightLine = Color(0xFF25334B);
-const moonlight = Color(0xFFF1F5FF);
-const starlight = Color(0xFFA7B6D0);
+const nightBase = channelBase;
+const nightPanel = conversationBase;
+const nightLine = workspaceLine;
+const moonlight = Color(0xfff1f2f6);
+const starlight = workspaceSubtle;
 const dreamMint = Color(0xFF78E6CF);
 const dreamLilac = Color(0xFFB5B7FE);
 const dreamCoral = Color(0xFFFFA7B6);
@@ -126,12 +129,12 @@ class DreamAvatar extends StatelessWidget {
             ? [
                 BoxShadow(
                   color: dreamMint.withValues(alpha: .22),
-                  spreadRadius: 5,
+                  spreadRadius: (size * .055).clamp(1.2, 3),
                 ),
                 BoxShadow(
                   color: dreamMint.withValues(alpha: .14),
-                  spreadRadius: 10,
-                  blurRadius: 12,
+                  spreadRadius: (size * .085).clamp(1.8, 5),
+                  blurRadius: (size * .12).clamp(2.5, 8),
                 ),
               ]
             : const [],

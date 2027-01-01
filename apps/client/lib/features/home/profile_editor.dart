@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -174,7 +175,7 @@ class _ProfileEditorState extends State<ProfileEditor> {
           children: [
             SizedBox.square(
               dimension: 88,
-              child: ClipOval(
+              child: ClipRRect(borderRadius:BorderRadius.circular(widget.server?26:44),
                 child: image == null
                     ? placeholder
                     : !_preview
@@ -258,6 +259,9 @@ class _ProfileEditorState extends State<ProfileEditor> {
               enabled: !_busy,
               key: Key(widget.server ? 'server_name_field' : 'rename_field'),
               textInputAction: TextInputAction.done,
+              onSubmitted:(_) {
+                if(!_busy && (_changed || _nameChanged) && _name.value.composing.isCollapsed) unawaited(_save());
+              },
               onChanged: (_) => setState(() => _error = null),
               decoration: InputDecoration(
                 labelText: widget.server ? '服务器名称' : '昵称',

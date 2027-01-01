@@ -2,12 +2,12 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
-import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart' as ph;
 
 import 'platform_bridge.dart';
+import 'update_preflight.dart';
 
 /// Android 平台原生桥接完整实现。
 ///
@@ -17,7 +17,7 @@ import 'platform_bridge.dart';
 /// - 通信音频焦点（来电打断/恢复）、蓝牙/有线/听筒/扬声器路由枚举与切换；
 /// - 已验签 APK 的 FileProvider 系统覆盖安装拉起（遵守系统确认，不静默安装）；
 /// - `tuomeng://join` Deep Link 捕获与外链安全打开。
-class AndroidPlatformBridge extends PlatformBridge {
+class AndroidPlatformBridge extends PlatformBridge implements UpdatePreflight {
   AndroidPlatformBridge({
     String profileId = 'default',
     MethodChannel? methodChannel,
@@ -45,6 +45,50 @@ class AndroidPlatformBridge extends PlatformBridge {
 
   StreamSubscription<dynamic>? _nativeEventSub;
   bool _disposed = false;
+
+  @override
+  Future<int?> updateFreeBytes(String directory) =>
+      _methodChannel.invokeMethod<int>('updateFreeBytes');
+
+  @override
+  Future<String?> prepareVerifiedInstaller(String path) async {
+    final preparation = await _methodChannel.invokeMapMethod<Object?, Object?>(
+      'prepareApk',
+      <String, Object?>{'apkPath': path},
+    );
+    if (preparation?['ready'] == true) return null;
+    return preparation?['message'] as String? ?? '请先允许安装更新，通话将保持连接。';
+  }
+
+  Future<bool> moveCallToBackground() async {
+    try {
+      return await _methodChannel.invokeMethod<bool>('moveCallToBackground') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
+
+  Future<bool?> batteryUnrestricted() async {
+    try {
+      return await _methodChannel.invokeMethod<bool>('batteryUnrestricted');
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  Future<bool> openBackgroundSettings() async {
+    try {
+      return await _methodChannel.invokeMethod<bool>('openBackgroundSettings') ?? false;
+    } on MissingPluginException {
+      return false;
+    } on PlatformException {
+      return false;
+    }
+  }
 
   @override
   String get platformName => 'android';
@@ -328,13 +372,6 @@ class AndroidPlatformBridge extends PlatformBridge {
         'setAudioOutputRoute',
         <String, Object?>{'route': route.name},
       );
-      if (ok == true && Platform.isAndroid) {
-        // Keep LiveKit's own AudioSwitch preference in sync when it rebuilds
-        // the call. Never force the speaker over newly attached headphones.
-        await lk.AudioManager.instance.setSpeakerOutputPreferred(
-          route == AudioOutputRoute.speaker,
-        );
-      }
       return ok ?? false;
     } on MissingPluginException {
       return false;

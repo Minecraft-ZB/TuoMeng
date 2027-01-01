@@ -54,6 +54,7 @@ Future<bool> _saveDocument(
   if (Platform.isAndroid) {
     final selected = await _mobileSave.invokeMethod<bool>('select', name);
     if (selected != true) return false;
+    var complete = false;
     try {
       if (!active()) return false;
       await for (final block in _contentOf(source)) {
@@ -63,10 +64,11 @@ Future<bool> _saveDocument(
           block is Uint8List ? block : Uint8List.fromList(block),
         );
       }
+      complete = active();
     } finally {
-      await _mobileSave.invokeMethod<void>('finish');
+      await _mobileSave.invokeMethod<void>(complete ? 'finish' : 'cancel');
     }
-    return true;
+    return complete;
   }
 
   final target = await getSaveLocation(suggestedName: name);
@@ -191,6 +193,18 @@ class _TextDocumentState extends State<_TextDocument> {
   }
 
   Future<void> _copy() async {
+    if (widget.source.file.bytes>16*1024*1024) {
+      final full=await showDialog<bool>(context:context,builder:(d)=>AlertDialog(
+        title:const Text('复制大段文字'),content:Text('全文共 ${widget.source.file.size}，一次复制会占用较多内存。也可以复制当前页或另存原件。'),
+        actions:[TextButton(onPressed:()=>Navigator.pop(d),child:const Text('取消')),
+          TextButton(onPressed:()=>Navigator.pop(d,false),child:const Text('仅复制本页')),
+          TextButton(onPressed:()=>Navigator.pop(d,true),child:const Text('复制全文'))]));
+      if(!mounted || full==null)return;
+      if(!full){
+        if(_text!=null)await _copyText(context,_text!);
+        return;
+      }
+    }
     setState(() => _busy = true);
     try {
       final text = await _file!.readAsString();

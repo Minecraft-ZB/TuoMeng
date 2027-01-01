@@ -54,9 +54,9 @@ class _DesktopFrameState extends State<DesktopFrame> with WindowListener {
     return Column(
       children: [
         Material(
-          color: const Color(0xff0d1525),
+          color: railBase,
           child: SizedBox(
-            height: 44,
+            height: 32,
             child: Row(
               children: [
                 Expanded(
@@ -125,7 +125,7 @@ class _DesktopFrameState extends State<DesktopFrame> with WindowListener {
                       : windowManager.maximize(),
                 ),
                 _caption(
-                  '关闭到托盘',
+                  '关闭窗口',
                   Icons.close_rounded,
                   windowManager.close,
                   close: true,
@@ -134,7 +134,7 @@ class _DesktopFrameState extends State<DesktopFrame> with WindowListener {
             ),
           ),
         ),
-        const Divider(height: 1, thickness: 1, color: Color(0xff202c41)),
+        const Divider(height: 1, thickness: 1, color: workspaceLine),
         Expanded(child: widget.child),
       ],
     );
@@ -147,13 +147,14 @@ class _DesktopFrameState extends State<DesktopFrame> with WindowListener {
     bool close = false,
   }) => Semantics(
     label: label,
+    tooltip: label,
     button: true,
     child: InkWell(
       onTap: action,
-      hoverColor: close ? const Color(0xffc23b56) : const Color(0xff23334c),
+      hoverColor: close ? const Color(0xffc23b56) : raisedSurface,
       child: SizedBox(
         width: 48,
-        height: 44,
+        height: 32,
         child: Icon(
           icon,
           color: _focused ? moonlight : starlight,

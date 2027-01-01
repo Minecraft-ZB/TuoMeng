@@ -11,7 +11,7 @@ add_executable(${BINARY_NAME} WIN32
   "chat_clipboard.cpp"
   "default_audio_devices.cpp"
   "echo_test.cpp"
-  "microphone_gain.cpp"
+  "windows_cue.cpp"
   "playback_suppression.cpp"
   "physical_interfaces.cpp"
   "main.cpp"
@@ -25,7 +25,15 @@ add_executable(${BINARY_NAME} WIN32
 # Apply the standard set of build settings. This can be removed for applications
 # that need different build settings.
 apply_standard_settings(${BINARY_NAME})
-set_source_files_properties(microphone_gain.cpp PROPERTIES
+if(TUOMENG_USE_APM)
+  include(audio_processing.cmake)
+  target_sources(${BINARY_NAME} PRIVATE "wasapi_microphone.cpp")
+  target_link_libraries(${BINARY_NAME} PRIVATE tuomeng_apm)
+  target_compile_definitions(${BINARY_NAME} PRIVATE TUOMENG_USE_APM)
+else()
+  target_sources(${BINARY_NAME} PRIVATE "microphone_gain.cpp")
+endif()
+set_source_files_properties(microphone_gain.cpp wasapi_microphone.cpp PROPERTIES
   COMPILE_DEFINITIONS "RTC_DESKTOP_DEVICE;_USE_MATH_DEFINES")
 
 # Add preprocessor definitions for the build version.
@@ -41,7 +49,7 @@ target_compile_definitions(${BINARY_NAME} PRIVATE "NOMINMAX")
 # Add dependency libraries and include directories. Add any application-specific
 # dependencies here.
 target_link_libraries(${BINARY_NAME} PRIVATE flutter flutter_wrapper_app)
-target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "ole32.lib" "iphlpapi.lib")
+target_link_libraries(${BINARY_NAME} PRIVATE "dwmapi.lib" "ole32.lib" "iphlpapi.lib" "advapi32.lib")
 target_link_libraries(${BINARY_NAME} PRIVATE "windowscodecs.lib" "shell32.lib" "cfgmgr32.lib" "sapi.lib")
 target_include_directories(${BINARY_NAME} PRIVATE "${CMAKE_SOURCE_DIR}")
 

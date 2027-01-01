@@ -11,6 +11,11 @@ namespace tuomeng::paste {
 // disk and use 64-bit offsets, independent of the number of pending drafts.
 constexpr size_t kPixels = 24 * 1024 * 1024;
 constexpr size_t kBitmapBytes = kPixels * 5;
+// IO_REPARSE_TAG_CLOUD and CLOUD_1 ... CLOUD_F differ in bits 12–15.
+// In particular, this does not admit symlinks or mount-point/junction tags.
+inline bool ResidentCloudTag(uint32_t tag) {
+  return (tag & 0xffff0fffu) == 0x9000001au;
+}
 inline bool ValidFileLength(uint64_t size) {
   return size > 0 && size <= INT64_MAX;
 }
@@ -73,6 +78,7 @@ struct Dib {
   uint32_t width = 0, height = 0;
   size_t offset = 0, stride = 0, pixel = 0;
   bool top_down = false;
+  bool alpha = false;
 
   // Read unaligned clipboard memory, never dereference embedded pointers
   // or follow a linked color profile. Only common BGR screenshot layouts.
@@ -89,6 +95,7 @@ struct Dib {
     const uint32_t format = Little(p + 12);
     if (format != 0x00180001 && format != 0x00200001) return "unsupported";
     pixel = (format >> 16) / 8;
+    alpha = pixel == 4 && header >= 56 && Little(p + 52) == 0xff000000;
     const uint32_t compression = Little(p + 16);
     offset = header;
     if (compression == 3) {  // BI_BITFIELDS with standard BGR masks
@@ -110,11 +117,12 @@ struct Dib {
 
   void BgrRow(const uint8_t* p, uint32_t y, uint8_t* row) const {
     const auto* src = p + offset + (top_down ? y : height - 1 - y) * stride;
-    // Ignore DIB padding and the fourth byte, often zero on Windows captures.
+    // Ignore padding unless the header explicitly defines an alpha mask.
     for (uint32_t x = 0; x < width; ++x, src += pixel) {
       *row++ = src[0];
       *row++ = src[1];
       *row++ = src[2];
+      if (alpha) *row++ = src[3];
     }
   }
 };

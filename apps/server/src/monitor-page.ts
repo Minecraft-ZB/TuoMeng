@@ -230,10 +230,10 @@ dd{overflow-wrap:anywhere}
      <div class="tools">
       <select id="metric" aria-label="趋势指标">
        <optgroup label="客户端语音">
-        <option value="rttMs">往返延迟</option><option value="lossPct">丢包率</option><option value="jitterMs">抖动</option>
+        <option value="rttMs">往返延迟</option><option value="p50Ms">常见延迟</option><option value="p95Ms">延迟高位值（95%）</option><option value="lossPct">丢包率</option><option value="jitterMs">抖动</option>
         <option value="sendKbps">发送码率</option><option value="recvKbps">接收码率</option>
        </optgroup>
-       <optgroup label="广州服务">
+       <optgroup label="房间服务">
         <option value="cpuPct">主机 CPU</option><option value="ramPct">主机内存</option><option value="inKbps">主机下行</option><option value="outKbps">主机上行</option><option value="memoryMB">房间进程内存</option><option value="lagMs">调度延迟</option>
         <option value="seats">房间席位</option><option value="mediaSeats">实际通话人数</option><option value="slowMs">请求耗时</option><option value="apiErrors">请求失败</option>
        </optgroup>
@@ -311,6 +311,8 @@ const kinds = {
 };
 const names = {
  phase:'阶段',attempt:'尝试次数',code:'诊断码',reason:'原因',durationMs:'耗时',delayMs:'等待',
+ p50Ms:'常见延迟',p95Ms:'95% 采样延迟不超过',captureFrames:'麦克风帧数',referenceFrames:'播放参照帧数',
+ echoDelayMs:'回声延迟',maxBitrate:'发送码率上限',red:'冗余发送',transport:'传输协议',candidate:'连接类型',
  route:'线路',rttMs:'往返延迟',lossPct:'丢包率',jitterMs:'抖动',sendKbps:'发送码率',recvKbps:'接收码率',
  operation:'操作',status:'状态码',method:'请求方法',count:'次数',bytes:'字节数',muted:'闭麦',
  deafened:'闭耳',hostMuted:'管理员禁麦',interrupted:'音频中断',publishing:'正在发送',permission:'权限',
@@ -481,7 +483,7 @@ function supplemental(c){
 }
 
 const units = {
- rttMs:['ms','峰值'], lossPct:['%','峰值'], jitterMs:['ms','峰值'],
+ p50Ms:['ms','中位数'],p95Ms:['ms','95% 高位值'],rttMs:['ms','峰值'], lossPct:['%','峰值'], jitterMs:['ms','峰值'],
  sendKbps:['kbps','平均'],recvKbps:['kbps','平均'],
  ramPct:['%','平均'],inKbps:['kbps','平均'],outKbps:['kbps','平均'],mediaSeats:['人','峰值'],cpuPct:['%','平均'],memoryMB:['MB','平均'], lagMs:['ms','峰值'],
  seats:['人','峰值'],slowMs:['ms','峰值'],apiErrors:['次','合计']
@@ -492,8 +494,8 @@ function renderChart() {
   if (!snapshot) return;
   const metric = $('metric').value;
   const [unit,stat] = units[metric];
-  const client = ['rttMs','jitterMs','lossPct','sendKbps','recvKbps'].includes(metric);
-  const scope = client ? ($('device').value || '全部设备') : '广州主机';
+  const client = ['rttMs','p50Ms','p95Ms','jitterMs','lossPct','sendKbps','recvKbps'].includes(metric);
+  const scope = client ? ($('device').value || '全部设备') : '服务主机';
   const rows = snapshot.series.filter(row => finite(row.at)).slice().sort((a,b)=>a.at-b.at);
   points = rows.filter(row=>finite(row[metric]));
   $('chartScope').textContent = scope + ' · 各时间段'+stat;

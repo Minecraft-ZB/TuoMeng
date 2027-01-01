@@ -3,6 +3,8 @@ package io.github.minecraftzb.tuomeng
 import android.app.Activity
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.util.Log
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMethodCodec
@@ -50,8 +52,8 @@ internal class ChatSave(private val activity: Activity, messenger: BinaryMesseng
                         }
                         result.success(null)
                     }
-                    "finish" -> {
-                        finish()
+                    "finish", "cancel" -> {
+                        finish(call.method == "finish")
                         result.success(null)
                     }
                     else -> result.notImplemented()
@@ -69,11 +71,28 @@ internal class ChatSave(private val activity: Activity, messenger: BinaryMesseng
         result.success(target != null)
     }
 
-    @Synchronized private fun finish() {
+    @Synchronized private fun finish(success: Boolean) {
         val stream = output
+        val document = target
         output = null
         target = null
-        stream?.close()
+        var complete = false
+        try {
+            stream?.close()
+            complete = success && stream != null
+        } finally {
+            if (!complete && document != null) {
+                // ACTION_CREATE_DOCUMENT always creates a new document rather
+                // than returning an existing file. Never delete arbitrary URIs.
+                val resolver = activity.contentResolver
+                val removed = runCatching {
+                    DocumentsContract.deleteDocument(resolver, document)
+                }.getOrDefault(false) || runCatching {
+                    resolver.delete(document, null, null) > 0
+                }.getOrDefault(false)
+                if (!removed) Log.w("TuoMengChatSave", "Provider refused to remove partial document")
+            }
+        }
     }
 
     fun close() {
@@ -81,6 +100,6 @@ internal class ChatSave(private val activity: Activity, messenger: BinaryMesseng
         channel.setMethodCallHandler(null)
         pending?.success(false)
         pending = null
-        runCatching { finish() }
+        runCatching { finish(false) }
     }
 }

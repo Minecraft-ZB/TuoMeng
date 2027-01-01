@@ -21,12 +21,18 @@ class UserProfileSettings {
     this.mobileUnmuteRequired = false,
     this.manualMuted = false,
     this.deafened = false,
+    this.listeningLevels = const {},
     this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
+    this.voiceSensitivity = 50,
+    this.gameHud = false,
+    this.gameHudPassthrough = true,
+    this.callHotkeys = false,
     this.pttReleaseDelayMs = 180,
     this.audioProcessing = const AudioProcessingSettings(),
     bool? playbackSuppressionEnabled,
     this.playbackMode = PlaybackMode.auto,
+    this.speakerModes=const {},
     this.microphoneGainPercent = 100,
     this.selectedInputDeviceId,
     this.selectedOutputDeviceId,
@@ -47,14 +53,18 @@ class UserProfileSettings {
   final bool mobileUnmuteRequired;
   final bool manualMuted;
   final bool deafened;
+  final Map<String, double> listeningLevels;
   final VoiceQuality voiceQuality;
   final int pttVirtualKeyCode;
+  final int voiceSensitivity;
+  final bool gameHud,gameHudPassthrough,callHotkeys;
   final int pttReleaseDelayMs;
   final AudioProcessingSettings audioProcessing;
   final bool? _playbackSuppressionEnabled;
   bool get playbackSuppressionEnabled =>
       _playbackSuppressionEnabled ?? audioProcessing.echoCancellation;
   final PlaybackMode playbackMode;
+  final Map<String,PlaybackMode> speakerModes;
   final int microphoneGainPercent;
   final String? selectedInputDeviceId;
   final String? selectedOutputDeviceId;
@@ -76,12 +86,16 @@ class UserProfileSettings {
     bool? mobileUnmuteRequired,
     bool? manualMuted,
     bool? deafened,
+    Map<String,double>? listeningLevels,
     VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
+    int? voiceSensitivity,
+    bool? gameHud, bool? gameHudPassthrough, bool? callHotkeys,
     int? pttReleaseDelayMs,
     AudioProcessingSettings? audioProcessing,
     bool? playbackSuppressionEnabled,
     PlaybackMode? playbackMode,
+    Map<String,PlaybackMode>? speakerModes,
     int? microphoneGainPercent,
     String? selectedInputDeviceId,
     bool clearSelectedInputDevice = false,
@@ -102,13 +116,19 @@ class UserProfileSettings {
       mobileUnmuteRequired: mobileUnmuteRequired ?? this.mobileUnmuteRequired,
       manualMuted: manualMuted ?? this.manualMuted,
       deafened: deafened ?? this.deafened,
+      listeningLevels: listeningLevels ?? this.listeningLevels,
       voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
+      voiceSensitivity:(voiceSensitivity??this.voiceSensitivity).clamp(0,100),
+      gameHud:gameHud??this.gameHud,
+      gameHudPassthrough:gameHudPassthrough??this.gameHudPassthrough,
+      callHotkeys:callHotkeys??this.callHotkeys,
       pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
       audioProcessing: audioProcessing ?? this.audioProcessing,
       playbackSuppressionEnabled:
           playbackSuppressionEnabled ?? this.playbackSuppressionEnabled,
       playbackMode: playbackMode ?? this.playbackMode,
+      speakerModes:speakerModes??this.speakerModes,
       microphoneGainPercent:
           (microphoneGainPercent ?? this.microphoneGainPercent).clamp(0, 200),
       selectedInputDeviceId: clearSelectedInputDevice
@@ -134,12 +154,18 @@ class UserProfileSettings {
         if (mobileUnmuteRequired) 'mobileUnmuteRequired': true,
         'manualMuted': manualMuted,
         'deafened': deafened,
+        'listeningLevels': listeningLevels,
         'voiceQuality': voiceQuality.name,
         'pttVirtualKeyCode': pttVirtualKeyCode,
+        'voiceSensitivity':voiceSensitivity,
+        'gameHud':gameHud,
+        'gameHudPassthrough':gameHudPassthrough,
+        'callHotkeys':callHotkeys,
         'pttReleaseDelayMs': pttReleaseDelayMs,
         'audioProcessing': audioProcessing.toJson(),
         'playbackSuppressionEnabled': playbackSuppressionEnabled,
         'playbackMode': playbackMode.name,
+        'speakerModes':speakerModes.map((id,v)=>MapEntry(id,v.name)),
         'microphoneGainPercent': microphoneGainPercent,
         'selectedInputDeviceId': selectedInputDeviceId,
         'selectedOutputDeviceId': selectedOutputDeviceId,
@@ -168,10 +194,20 @@ class UserProfileSettings {
       // explicit, well-typed 'false' allows a microphone on migration.
       manualMuted: json['manualMuted'] != false,
       deafened: json['deafened'] == true,
+      listeningLevels: {
+        if (json['listeningLevels'] is Map)
+          for (final e in (json['listeningLevels'] as Map).entries)
+            if (e.key is String && e.value is num)
+              e.key as String: (e.value as num).clamp(0.0,2.0).toDouble(),
+      },
       voiceQuality: VoiceQuality.values.firstWhere(
         (q) => q.name == json['voiceQuality'],
         orElse: () => VoiceQuality.standard,
       ),
+      voiceSensitivity:json['voiceSensitivity'] is int ? (json['voiceSensitivity'] as int).clamp(0,100):50,
+      gameHud:json['gameHud']==true,
+      gameHudPassthrough:json['gameHudPassthrough']!=false,
+      callHotkeys:json['callHotkeys']==true,
       pttVirtualKeyCode: (json['pttVirtualKeyCode'] as num?)?.toInt() ??
           PttKeyBinding.defaultBinding.virtualKeyCode,
       pttReleaseDelayMs:
@@ -184,6 +220,10 @@ class UserProfileSettings {
       playbackSuppressionEnabled: json['playbackSuppressionEnabled'] is bool
           ? json['playbackSuppressionEnabled'] as bool
           : null,
+      speakerModes:{
+        if(json['speakerModes'] is Map)for(final item in (json['speakerModes'] as Map).entries)
+          if(item.key is String)item.key as String:PlaybackMode.values.firstWhere((v)=>v.name==item.value,orElse:()=>PlaybackMode.auto),
+      },
       playbackMode: PlaybackMode.values.firstWhere(
         (mode) => mode.name == json['playbackMode'],
         orElse: () => PlaybackMode.auto,

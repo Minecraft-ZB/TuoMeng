@@ -1,8 +1,71 @@
+import 'dart:async';
 import 'dart:convert';
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/services.dart';
 import 'package:path/path.dart' as p;
 
 import 'package:file_selector/file_selector.dart';
+
+int _lastDropSession = 0;
+int _currentDropSession = 0;
+
+/// Listen only while the visible text composer is editable. Files become
+/// local drafts. No content is read or sent until the user clicks Send.
+Stream<List<ChatAttachment>> get chatFileDrops {
+  if (defaultTargetPlatform != TargetPlatform.windows) return const Stream.empty();
+  const channel = ChatAttachment._channel;
+  late StreamController<List<ChatAttachment>> events;
+  late int session;
+
+  Future<void> setTarget(int id) async {
+    try {
+      await channel.invokeMethod<void>('setDropTarget', id);
+    } on MissingPluginException {
+      // An older platform shell can still use the file picker.
+    } on PlatformException {
+      if (id != 0 && _currentDropSession == id && events.hasListener) {
+        events.addError(const FormatException('拖入文件暂时不可用，请点加号选择文件。'));
+      }
+    }
+  }
+
+  events = StreamController<List<ChatAttachment>>(
+    sync: true,
+    onListen: () {
+      session = _currentDropSession = ++_lastDropSession;
+      channel.setMethodCallHandler((call) async {
+        if (call.method != 'drop' || call.arguments is! Map) return null;
+        final data = call.arguments as Map;
+        final files = data['files'];
+        final active = _currentDropSession == session &&
+            data['session'] == session && events.hasListener && !events.isPaused;
+        final items = <ChatAttachment>[];
+        if (files is List) {
+          for (final entry in files) {
+            if (entry case {'name': final String name, 'native': final String id, 'size': final int size}) {
+              items.add(ChatAttachment.source(name, size, native: id));
+            }
+          }
+        }
+        if (active && items.isNotEmpty && files is List && items.length == files.length) {
+          events.add(items);
+        } else {
+          if (active) events.addError(const FormatException('无法拖入这些文件，请选择已下载到本机的普通文件。'));
+          await Future.wait(items.map((item) => item.release()));
+        }
+        return null;
+      });
+      unawaited(setTarget(session));
+    },
+    onCancel: () async {
+      if (_currentDropSession != session) return;
+      _currentDropSession = 0;
+      // Leave the handler in place to release stale drafts already in transit.
+      await setTarget(0);
+    },
+  );
+  return events.stream;
+}
 
 /// Clipboard access is user-initiated only. Native drafts live only until removal, sending or channel exit.
 /// Never turn plain text paths, links or URI strings into file reads.

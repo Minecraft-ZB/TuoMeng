@@ -98,7 +98,6 @@ class _StartupUpdateGateState extends State<StartupUpdateGate> {
     if (!service.hasConfiguredPublicKey ||
         endpoint.isEmpty ||
         !room.settings.autoCheckUpdates ||
-        widget.lobby.signedIn ||
         widget.lobby.busy ||
         widget.lobby.waiting ||
         room.isBusy ||
@@ -111,12 +110,13 @@ class _StartupUpdateGateState extends State<StartupUpdateGate> {
       serverUrl: endpoint,
       autoInstallIfIdle: automatic,
       canAutoInstall: () =>
-          _idleLogin(endpoint) && room.settings.autoUpdateWhenIdle,
+          _idleLogin(endpoint) && room.settings.autoUpdateWhenIdle &&
+          service.state.shouldPrompt(room.settings.dismissedUpdateBuild),
     );
-    if (!mounted ||
-        automatic ||
+    if (!mounted || !result.shouldPrompt(room.settings.dismissedUpdateBuild) ||
         result.phase != UpdateCheckPhase.available ||
-        !_idleLogin(endpoint)) {
+        result.requiresUpdate ||
+        automatic || !_idleLogin(endpoint)) {
       return;
     }
     await showDialog<void>(
@@ -127,5 +127,24 @@ class _StartupUpdateGateState extends State<StartupUpdateGate> {
   }
 
   @override
-  Widget build(BuildContext context) => widget.child;
+  Widget build(BuildContext context) => AnimatedBuilder(
+    animation: Listenable.merge([widget.roomController, widget.updateService]),
+    child: widget.child,
+    builder: (context, child) {
+      final state = widget.updateService.state;
+      final room = widget.roomController;
+      // A signed minimum version can gate new work. A failed download or
+      // invalid signature must never interrupt an active call or lock login.
+      final required = widget.enabled && state.requiresUpdate &&
+          state.phase != UpdateCheckPhase.error && !room.isInRoom &&
+          !room.isBusy && !room.isInActiveCall;
+      return Stack(fit: StackFit.expand, children: [
+        ExcludeFocus(excluding: required, child: IgnorePointer(ignoring: required, child: child)),
+        if (required) ...[
+          const ModalBarrier(dismissible: false, color: Colors.black54),
+          UpdateDialog(roomController: room, updateService: widget.updateService),
+        ],
+      ]);
+    },
+  );
 }

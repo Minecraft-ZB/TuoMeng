@@ -6,6 +6,11 @@ package io.github.minecraftzb.tuomeng
  * This controller owns no microphone state and never leaves a voice room.
  */
 internal class CallAudioFocus {
+    companion object {
+        // Video playback can lag the focus request during cold start. A real
+        // telecom mode or competing recorder still preempts this deadline.
+        const val PLAYBACK_GRACE_MS = 1_800L
+    }
     enum class Change { MODE, TRANSIENT_LOSS, LOSS, GAIN, RETRY_GRANTED }
     enum class Event(val type: String, val resume: Boolean = false) {
         PAUSE("audioInterruptionBegan"),
@@ -19,6 +24,8 @@ internal class CallAudioFocus {
     var needsUserResume = false
         private set
     val paused: Boolean get() = lastPause != null
+
+    fun canRetry(active: Boolean, phone: Boolean) = active && paused && !phone
 
     enum class MediaDecision { WAIT, MIX, PAUSE }
 

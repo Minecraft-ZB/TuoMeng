@@ -6,6 +6,7 @@
 
 #include "flutter_window.h"
 #include "utils.h"
+#include "windows_shell.h"
 
 namespace {
 
@@ -41,9 +42,10 @@ BOOL CALLBACK FindProfileWindow(HWND hwnd, LPARAM data) {
   return FALSE;
 }
 
-// Never send synchronous messages to another process. A rapid second launch
-// may race the first window's creation, so retry briefly, then let it open.
-void ActivateExistingWindow(const std::wstring& tag, UINT activate) {
+// A rapid second launch may race the first window's creation. Activation
+// is asynchronous. Only a validated invite uses a bounded COPYDATA send.
+void ActivateExistingWindow(const std::wstring& tag, UINT activate,
+                            const std::vector<std::string>& arguments) {
   WindowSearch search{tag.c_str(), nullptr};
   for (int attempt = 0; attempt < 40; ++attempt) {
     ::EnumWindows(FindProfileWindow, reinterpret_cast<LPARAM>(&search));
@@ -52,6 +54,12 @@ void ActivateExistingWindow(const std::wstring& tag, UINT activate) {
       if (::GetWindowThreadProcessId(search.found, &pid)) {
         ::AllowSetForegroundWindow(pid);
         ::PostMessageW(search.found, activate, 0, 0);
+        for (const auto& arg : arguments) {
+          if (tuomeng::shell::ValidLink(arg)) {
+            tuomeng::shell::Forward(search.found, pid, arg);
+            break;
+          }
+        }
       }
       return;
     }
@@ -79,7 +87,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   std::unique_ptr<void, decltype(&::CloseHandle)> guard(handle, &::CloseHandle);
   if (status == ERROR_ALREADY_EXISTS) {
     guard.reset();
-    ActivateExistingWindow(tag, activate);
+    ActivateExistingWindow(tag, activate, command_line_arguments);
     return EXIT_SUCCESS;
   }
 
@@ -100,7 +108,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   FlutterWindow window(project);
   Win32Window::Point origin(10, 10);
   Win32Window::Size size(1120, 740);
-  if (!window.Create(L"\u6258\u68A6", origin, size)) {
+  if (!window.Create(L"\u6258\u68A6", origin, size, tag)) {
     return EXIT_FAILURE;
   }
   if (!::SetPropW(window.GetHandle(), tag.c_str(), window.GetHandle())) {

@@ -251,6 +251,9 @@ class Diagnostics extends ChangeNotifier {
 
   void record(String kind, Map<String, Object?> data, {String level = 'info'}) {
     if (!_enabled || _disposed || !_kinds.contains(kind)) return;
+    if (kind == 'api.request' && level == 'info' && data['method'] == 'GET' &&
+        ((data['status'] as num?) ?? 500) < 400 &&
+        ((data['durationMs'] as num?) ?? 0) < 500) return;
     final seq = ++_seq;
     final entry = <String, dynamic>{
       'id': '${_boot}_$seq',
@@ -332,7 +335,7 @@ class Diagnostics extends ChangeNotifier {
     final version = _pending.first['version'];
     final entries = <Map<String, dynamic>>[];
     var size = 512;
-    for (final item in _pending.take(64)) {
+    for (final item in _pending.take(32)) {
       if (item['version'] != version) break;
       final copy = {...item}..remove('version');
       size += utf8.encode(jsonEncode(copy)).length + 1;

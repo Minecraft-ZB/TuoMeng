@@ -2,16 +2,18 @@ import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import type http from 'node:http';
 import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
+import { setTimeout as wait } from 'node:timers/promises';
 import { Errors } from './errors.js';
 
-const ALLOWED_CHANNELS = new Set(['stable', 'beta', 'test']);
+export const ALLOWED_CHANNELS = new Set(['stable', 'beta', 'test', 'friends-beta']);
 const SAFE_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
 const SAFE_QUERY_TOKEN_RE = /^[A-Za-z0-9_-]{1,32}$/;
 
 function validateChannel(raw: string): string {
   const normalized = raw.trim().toLowerCase();
   if (!ALLOWED_CHANNELS.has(normalized)) {
-    throw Errors.invalidInput('channel 仅支持 stable、beta 或 test');
+    throw Errors.invalidInput(`channel 仅支持 ${[...ALLOWED_CHANNELS].join('、')}`);
   }
   return normalized;
 }
@@ -149,6 +151,35 @@ export async function handleUpdatesManifest(
   res.end(manifestBytes);
 }
 
+// Resume a single interrupted installer download. No multipart byte ranges.
+export function installerRange(header: string, size: number): { start: number; end: number } | null {
+  const parsed = /^bytes=(\d*)-(\d*)$/i.exec(header.trim());
+  if (!parsed || !size || (!parsed[1] && !parsed[2])) return null;
+  const first = Number(parsed[1]);
+  const last = Number(parsed[2]);
+  if (!Number.isSafeInteger(first) || !Number.isSafeInteger(last)) return null;
+  const start = parsed[1] ? first : Math.max(0, size - last);
+  const end = parsed[1] && parsed[2] ? Math.min(size - 1, last) : size - 1;
+  return start <= end ? { start, end } : null;
+}
+
+// Keep a shared host responsive during rollout. Stream in bounded blocks and
+// divide the download budget between concurrent transfers as they come and go.
+let activeDownloads = 0;
+const aggregateBytesPerSecond = 8 * 1024 * 1024;
+const maxDownloads = 24;
+
+async function* paceUpdates(source: AsyncIterable<Buffer>) {
+  let deadline = performance.now();
+  for await (const chunk of source) {
+    const now = performance.now();
+    if (deadline > now) await wait(deadline - now);
+    deadline = Math.max(now, deadline) +
+      chunk.length * Math.max(2, activeDownloads) * 1000 / aggregateBytesPerSecond;
+    yield chunk;
+  }
+}
+
 export async function handleUpdatesDownload(
   updatesDir: string,
   rawChannel: string,
@@ -174,9 +205,27 @@ export async function handleUpdatesDownload(
     throw Errors.updateFileNotFound();
   }
 
-  res.writeHead(200, {
+  const modified = stat.mtime.toUTCString();
+  const request = res.req.headers;
+  const requested = method === 'GET' && (!request['if-range'] || request['if-range'] === modified)
+    ? request.range : undefined;
+  const range = requested ? installerRange(requested, stat.size) : null;
+  if (requested && !range) {
+    res.writeHead(416, { 'Content-Range': `bytes */${stat.size}`, 'Accept-Ranges': 'bytes' });
+    res.end();
+    return;
+  }
+  if (method !== 'HEAD' && activeDownloads >= maxDownloads) {
+    res.writeHead(503, { 'Retry-After': '2', 'Cache-Control': 'no-store' });
+    res.end();
+    return;
+  }
+  res.writeHead(range ? 206 : 200, {
     'Content-Type': 'application/octet-stream',
-    'Content-Length': String(stat.size),
+    'Accept-Ranges': 'bytes',
+    'Last-Modified': modified,
+    'Content-Length': String(range ? range.end - range.start + 1 : stat.size),
+    ...(range ? { 'Content-Range': `bytes ${range.start}-${range.end}/${stat.size}` } : {}),
     'Content-Disposition': `attachment; filename="${filename}"`,
     'Cache-Control': 'public, max-age=300',
     'X-Content-Type-Options': 'nosniff',
@@ -187,14 +236,12 @@ export async function handleUpdatesDownload(
     return;
   }
 
-  await new Promise<void>((resolve, reject) => {
-    const stream = fs.createReadStream(filePath);
-    stream.on('error', reject);
-    res.on('close', () => {
-      stream.destroy();
-      resolve();
-    });
-    res.on('finish', resolve);
-    stream.pipe(res);
-  });
+  activeDownloads++;
+  try {
+    await pipeline(fs.createReadStream(filePath, range ?? {}), paceUpdates, res);
+  } catch (error) {
+    if (!res.destroyed) throw error;
+  } finally {
+    activeDownloads--;
+  }
 }

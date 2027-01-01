@@ -85,6 +85,7 @@ void main() {
     result = null;
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
+          if(call.method=='setDropTarget'){expect(call.arguments,isA<int>());return null;}
           expect(call.method, 'read');
           reads++;
           return result;
@@ -172,6 +173,42 @@ void main() {
       expect(room.sent, isEmpty);
     },
   );
+
+  testWidgets('composer preserves IME, Shift+Enter and channel drafts', (t) async {
+    Future<void> open(String key) async {
+      await t.pumpWidget(MaterialApp(home:Scaffold(body: ChannelChat(
+          client:room,channel:key,draftScope:key,self:'self'))));
+      await t.pumpAndSettle();
+    }
+    await open('first');
+    final field = find.byKey(const Key('chat_input_field'));
+    await t.enterText(field,'你好');
+    await t.sendKeyDownEvent(LogicalKeyboardKey.shiftLeft);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.sendKeyUpEvent(LogicalKeyboardKey.shiftLeft);
+    await t.pump();
+    final input=t.widget<TextField>(field).controller!;
+    expect(input.text,'你好\n');
+    input.value=const TextEditingValue(text:'pinyin',composing:TextRange(start:0,end:6));
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    expect(room.sent,isEmpty);
+    t.testTextInput.updateEditingValue(const TextEditingValue(text:'nihao',
+      selection:TextSelection.collapsed(offset:5),composing:TextRange(start:0,end:5)));
+    await t.pump();
+    await t.testTextInput.receiveAction(TextInputAction.send);
+    await t.pump();
+    expect(room.sent,isEmpty);
+    expect(input.text,'nihao');
+    input.text='未发的消息';
+    await open('second');
+    expect(t.widget<TextField>(field).controller!.text,isEmpty);
+    await open('first');
+    expect(t.widget<TextField>(field).controller!.text,'未发的消息');
+    await t.tap(field);
+    await t.sendKeyEvent(LogicalKeyboardKey.enter);
+    await t.pumpAndSettle();
+    expect(room.sent,['first:未发的消息']);
+  });
 
   testWidgets('late paste must not upload into another channel', (t) async {
     await mount(t);

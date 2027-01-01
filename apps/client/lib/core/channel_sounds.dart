@@ -1,8 +1,6 @@
 import 'dart:async';
-import 'dart:ffi';
 import 'dart:io';
 
-import 'package:ffi/ffi.dart';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
@@ -122,30 +120,11 @@ Future<void> _playAsset(ChannelCue cue) async {
   final data = await rootBundle.load('assets/sounds/${cue.name}.wav');
   final bytes = Uint8List.sublistView(data);
   if (Platform.isWindows) {
-    await compute(_playWindowsWave, bytes);
+    const channel = MethodChannel('tuomeng/windows_audio');
+    final accepted = await channel.invokeMethod<bool>('playChannelSound', bytes);
+    if (accepted != true) throw StateError('未能播放频道提示音');
   } else {
     const channel = MethodChannel('io.github.minecraftzb.tuomeng/platform');
     await channel.invokeMethod<void>('playChannelSound', bytes);
-  }
-}
-
-// Keep the in-memory WAV alive for the complete WinMM call. Synchronous
-// playback runs on a short-lived worker isolate, never on the Flutter UI.
-void _playWindowsWave(Uint8List bytes) {
-  const sndMemory = 0x0004;
-  const sndNoDefault = 0x0002;
-  final playSound = DynamicLibrary.open('winmm.dll')
-      .lookupFunction<
-        Int32 Function(Pointer<Uint8>, Pointer<Void>, Uint32),
-        int Function(Pointer<Uint8>, Pointer<Void>, int)
-      >('PlaySoundW');
-  final buffer = malloc<Uint8>(bytes.length);
-  try {
-    buffer.asTypedList(bytes.length).setAll(0, bytes);
-    if (playSound(buffer, nullptr, sndMemory | sndNoDefault) == 0) {
-      throw StateError('系统音频不可用');
-    }
-  } finally {
-    malloc.free(buffer);
   }
 }

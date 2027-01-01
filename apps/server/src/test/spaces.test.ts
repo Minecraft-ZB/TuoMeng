@@ -1,3 +1,5 @@
+import { AttachmentStorage, checksum } from '../attachment-storage.js';
+import { rmSync, writeFileSync } from 'node:fs';
 import { bindVoicePersistence } from '../voice-persistence.js';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -175,6 +177,8 @@ test('unlock is account and channel scoped, expires on password change, block or
   const block = (enabled: boolean) => spaces.changeMember(owner, id, { action: 'block', userId: member.id, enabled });
   await block(true);
   await block(false);
+  assert.throws(() => spaces.details(member, id), {code:'ROOM_NOT_FOUND'});
+  await spaces.joinWithPassword(member,inviteCode,password);
   assert.throws(() => spaces.chat.download(member, id, text, file), { code: 'ROOM_LOCKED' });
   await unlock(replacement);
   spaces.leave(member, id);
@@ -304,7 +308,8 @@ test('legacy migration preserves a voice channel named 闲聊, old history and p
   const { spaces } = setup(db);
   const { id, inviteCode } = spaces.create(owner, '旧资料');
   const oldTextId = spaces.details(owner, id).channels.find(c => c.kind === 'text')!.id;
-  await spaces.changeChannel(owner, id, { action: 'delete', channelId: oldTextId });
+  await assert.rejects(spaces.changeChannel(owner,id,{action:'delete',channelId:oldTextId}),/保留/);
+  db.prepare('DELETE FROM space_channels WHERE id=?').run(oldTextId); // fixture predates the last-channel rule
   await spaces.changeChannel(owner, id, { action: 'rename', channelId: 'default', name: '闲聊' });
   spaces.join(member, inviteCode);
   spaces.join(guest, inviteCode);
@@ -324,8 +329,8 @@ test('legacy migration preserves a voice channel named 闲聊, old history and p
   assert.throws(() => restored.chat.history(owner, id, 'default', new URLSearchParams()), { code: 'INVALID_INPUT' });
   assert.equal(db.prepare("SELECT text FROM space_messages WHERE space_id=? AND channel_id='default'").get(id)?.text, '不能丢');
   assert.deepEqual(restored.chat.history(owner, id, detail.channels[1]!.id, new URLSearchParams()).messages, []);
-  await restored.changeChannel(owner, id, { action: 'delete', channelId: detail.channels[1]!.id });
-  assert.equal(setup(db).spaces.details(owner, id).channels.length, 1);
+  await assert.rejects(restored.changeChannel(owner, id, { action: 'delete', channelId: detail.channels[1]!.id }),/保留/);
+  assert.equal(setup(db).spaces.details(owner, id).channels.length, 2);
 });
 
 test('password rotation is atomic with invite settings and preserves existing members', async t => {
@@ -547,9 +552,10 @@ test('space voice respects locks and host mutes, leaving a space also leaves the
   const space = spaces.create(owner, '开黑');
   spaces.join(member, space.inviteCode);
   const host = await spaces.voice(owner, space.id, ctx);
-  rooms.setRoomLock(host.sessionToken, host.roomId, true);
+  assert.throws(() => rooms.setRoomLock(host.sessionToken, host.roomId, true), {code:'INVALID_INPUT'});
+  await spaces.changeChannel(owner, space.id, {action:'settings',channelId:'default',password:'test1234'});
   await assert.rejects(spaces.voice(member, space.id, ctx), { code: 'ROOM_LOCKED' });
-  rooms.setRoomLock(host.sessionToken, host.roomId, false);
+  await spaces.changeChannel(owner, space.id, {action:'settings',channelId:'default',password:''});
   const call = await spaces.voice(member, space.id, ctx);
   await rooms.setParticipantHostMute(host.sessionToken, host.roomId, call.participantId, true);
   const next = await spaces.voice(member, space.id, ctx);
@@ -604,7 +610,7 @@ test('legacy SQLite gets exactly one default channel, retains owner, roles and m
     totalMembers: 3, inviteRole: 'owner', locked: false }]);
   assert.throws(() => restarted.join(guest, 'TS-AAAA-BBBB'), { code: 'PARTICIPANT_KICKED' });
   await restarted.changeMember(member, 'a1', { action: 'block', userId: guest.id, enabled: false });
-  restarted.leave(guest, 'a1');
+  assert.throws(() => restarted.details(guest,'a1'), {code:'ROOM_NOT_FOUND'});
   restarted.join(guest, 'TS-AAAA-BBBB');
   const text = restarted.details(member, 'a1').channels.find(c => c.kind === 'text')!.id;
   assert.throws(() => restarted.chat.post(guest, 'a1', text, '测试'), { code: 'FORBIDDEN_HOST_ONLY' });
@@ -651,10 +657,11 @@ test('only owners appoint admins, moves require live members and preserve calls 
   assert.equal(pending.pendingChannelId, channelId);
   assert.equal(pending.participantId, before.participantId);
   assert.equal(pending.channelId, 'default');
-  rooms.setRoomLock(other.sessionToken, other.roomId, true);
+  assert.throws(() => rooms.setRoomLock(other.sessionToken, other.roomId, true), {code:'INVALID_INPUT'});
+  await spaces.changeChannel(owner,id,{action:'settings',channelId,password:'test1234'});
   await assert.rejects(spaces.voice(guest, id, ctx, channelId), { code: 'ROOM_LOCKED' });
   assert.equal(rooms.getRoomState(before.sessionToken, before.roomId).members.length, 1);
-  rooms.setRoomLock(other.sessionToken, other.roomId, false);
+  await spaces.changeChannel(owner,id,{action:'settings',channelId,password:''});
   const switched = await spaces.voice(guest, id, ctx, channelId);
   assert.equal(switched.roomId, other.roomId);
   assert.throws(() => rooms.getRoomState(before.sessionToken, before.roomId), { code: 'VOICE_REPLACED' });
@@ -735,6 +742,7 @@ test('uploads stream beyond former limits, re-check membership, and cascade file
   })()), { code: 'PARTICIPANT_KICKED' });
   assert.equal(chat.history(owner, id, channelId, new URLSearchParams()).messages.length, 0);
   await spaces.changeMember(owner, id, { action: 'block', userId: member.id, enabled: false });
+  spaces.join(member,inviteCode);
   assert.equal((await upload([max, max, Buffer.alloc(1)])).attachment?.sizeBytes, max.length * 2 + 1);
   assert.equal(db.prepare('SELECT count(*) AS n FROM space_file_parts').get()?.n, 41);
   await spaces.changeChannel(owner, id, { action: 'delete', channelId, confirmHistory: true });
@@ -831,4 +839,110 @@ test('restored voice keeps moderation, discards replaced devices, explicit leave
   assert.equal(restart().rooms.getMetricsSnapshot().concurrentOnlineMembers,1);
   clock+=86400000*30;
   assert.equal(restart().rooms.getMetricsSnapshot().concurrentOnlineMembers,0);
+});
+test('disk uploads survive bad chunks, lost responses, rollback, and checksum failure',async t=>{
+  const dir=mkdtempSync(join(tmpdir(),'tuomeng-blocks-'));
+  const db=new DatabaseSync(join(dir,'test.sqlite'));
+  t.after(()=>{db.close(); rmSync(dir,{recursive:true,force:true});});
+  const {spaces}=setup(db);
+  const {id}=spaces.create(owner,'存储');
+  const channel=spaces.details(owner,id).channels.find(c=>c.kind==='text')!.id;
+  const {chat}=spaces;
+  const bytes=Buffer.alloc(512*1024,3);
+  const send=(data:Buffer,tid?:string,key='1'.repeat(32))=>{
+    const req=Readable.from([data]) as IncomingMessage;
+    req.headers={'x-upload-size':String(bytes.length+2),'x-upload-offset':String(tid?bytes.length:0),
+      'x-file-name':'test.bin','x-transfer-key':key,...(tid?{'x-upload-id':tid}:{})};
+    return chat.receive(()=>owner,id,channel,req);
+  };
+  const first=await send(bytes);
+  assert.ok('uploadId' in first);
+  assert.deepEqual(await send(bytes),first);
+  await assert.rejects(send(Buffer.from('bad'),first.uploadId));
+  const last=await send(Buffer.from('ok'),first.uploadId);
+  assert.deepEqual(await send(Buffer.from('ok'),first.uploadId),last);
+  assert.equal(chat.history(owner,id,channel,new URLSearchParams()).messages.length,1);
+  const aborted=await send(bytes,undefined,'2'.repeat(32));
+  assert.ok('uploadId' in aborted);
+  chat.cancel(owner,id,channel,aborted.uploadId);
+  assert.equal(db.prepare('SELECT count(*) n FROM space_file_parts').get()?.n,0);
+  const store=new AttachmentStorage(db);
+  assert.equal(await store.convert('verify'),2);
+  assert.equal(await store.convert('inline'),2);
+  assert.ok(bytes.equals(db.prepare('SELECT content FROM space_file_parts WHERE pos=0').get()?.content as Uint8Array));
+  assert.equal(await store.convert('external'),2);
+  const hash=checksum(bytes);
+  const path=join(store.root!,hash.slice(0,2),hash);
+  writeFileSync(path,Buffer.alloc(bytes.length,4));
+  await assert.rejects(store.convert('verify'),/校验/);
+});
+test('cross-space takeover waits for old media and a failed media probe cannot vacate a seat',async t=>{
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  let now=Date.now(),status:boolean|undefined=false;
+  const gate=deferred(), started=deferred();
+  const {rooms,spaces}=setup(db,{async participantConnected(){return status;},
+    async removeParticipant(){started.resolve();await gate.promise;}},()=>now);
+  t.after(()=>rooms.close());
+  const a=spaces.create(owner,'一队'), b=spaces.create(owner,'二队');
+  const first=await spaces.voice(owner,a.id,ctx);
+  now+=30000;
+  await rooms.checkPresence();
+  assert.equal(rooms.spaceVoices(a.id).size,1);
+  status=undefined;
+  await rooms.checkPresence();
+  assert.equal(rooms.spaceVoices(a.id).size,1);
+  status=false;
+  await rooms.checkPresence();
+  assert.equal(rooms.spaceVoices(a.id).size,0);
+  assert.ok((await rooms.renewSession(first.sessionToken,ctx)).livekitToken);
+  let settled=false;
+  const next=spaces.voice(owner,b.id,ctx).then(value=>{settled=true;return value;});
+  await started.promise;
+  assert.equal(settled,false);
+  gate.resolve();
+  await next;
+  assert.equal(rooms.spaceVoices(a.id).size,0);
+  assert.equal(rooms.spaceVoices(b.id).size,1);
+  await assert.rejects(rooms.renewSession(first.sessionToken,ctx),{code:'VOICE_REPLACED'});
+});
+test('moderator actions follow media grants, expiry, kick/rejoin and ownership',async t=>{
+  const db=new DatabaseSync(':memory:');t.after(()=>db.close());
+  let deaf=false;
+  const {spaces,rooms}=setup(db,{async setParticipantHostMuted(_r,_p,_v,_t,d){deaf=!!d;}});
+  const {id,inviteCode}=spaces.create(owner,'管理测试');
+  spaces.join(member,inviteCode);
+  const act=(action:string,extra:Record<string,unknown>={})=>spaces.changeMember(owner,id,{userId:member.id,action,...extra});
+  await spaces.voice(member,id,ctx);
+  await act('deafen',{enabled:true});
+  assert.equal(deaf,true);
+  await act('voiceMute',{enabled:true,minutes:10});
+  db.exec('UPDATE moderation_limits SET until_ms=1');
+  await spaces.expireLimits();
+  assert.equal(spaces.details(owner,id).members.find(m=>m.id===member.id)?.voiceMuted,false);
+  assert.throws(()=>spaces.audit(member,id));
+  assert.ok(spaces.audit(owner,id).events.length>=2);
+  await act('disconnect');assert.equal(rooms.spaceVoices(id).size,0);
+  await act('kick');assert.throws(()=>spaces.details(member,id));
+  spaces.join(member,inviteCode);
+  await assert.rejects(act('transferOwner',{confirmName:'x'}));
+  await act('transferOwner',{confirmName:'管理测试'});
+  assert.equal(spaces.details(member,id).role,'owner');
+});
+test('chat edits, search, replies and moderator deletion remain channel-scoped',async t=>{
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  const {spaces}=setup(db);
+  const space=spaces.create(owner,'消息'); spaces.join(member,space.inviteCode);
+  const ch=spaces.details(owner,space.id).channels.find(c=>c.kind==='text')!.id;
+  const chat=spaces.chat;
+  const first=chat.post(member,space.id,ch,'初始原话');
+  const next=chat.post(owner,space.id,ch,'引用',first.id);
+  assert.throws(()=>chat.change(member,space.id,ch,next.id,{action:'delete'}));
+  chat.change(member,space.id,ch,first.id,{action:'edit',text:'新的原话'});
+  assert.equal(chat.search(member,space.id,ch,'新的').messages[0]?.id,first.id);
+  const delta=chat.history(member,space.id,ch,new URLSearchParams('after='+next.id+'&since=0'));
+  assert.equal(delta.changes?.length,2);
+  assert.equal(delta.changes?.find(m=>m.id===next.id)?.quote,'新的原话');
+  chat.change(owner,space.id,ch,first.id,{action:'delete'});
+  assert.equal(chat.search(owner,space.id,ch,'原话').messages.length,0);
+  assert.throws(()=>chat.post(member,space.id,ch,'引用撤回的消息',first.id));
 });

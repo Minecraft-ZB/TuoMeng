@@ -10,15 +10,21 @@ import '../../core/room_controller.dart';
 import '../../core/space_client.dart';
 import '../../core/update_service.dart';
 import '../../platform/android_platform.dart';
+import '../../platform/windows_platform.dart';
+import '../../platform/android_call_back.dart';
 import '../../platform/platform_bridge.dart';
 import '../desktop_frame.dart';
 import '../dream_ui.dart';
 import '../room/space_panel.dart';
-import '../room/room_page.dart';
+import '../room/voice_network.dart';
 import '../room/voice_dock.dart';
 import 'server_rail.dart';
+import 'server_order.dart';
 import 'profile_editor.dart';
 import '../settings/settings_page.dart';
+import '../secret_toggle.dart';
+import 'entry_dialog.dart';
+import '../space_join_id.dart';
 import '../update/update_dialog.dart';
 
 class HomePage extends StatefulWidget {
@@ -41,7 +47,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   String? _loginEndpoint;
   LobbyController get lobby => widget.lobby;
   VoiceRoomController get room => widget.controller;
-  bool _loaded = false;
+  bool _loaded = false, _hideBeta = true;
   bool _showingLink = false;
   bool _checkingVoice = false;
 
@@ -49,6 +55,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    final bridge = room.bridge;
+    if (bridge is WindowsPlatformBridge) bridge.shell.invite.addListener(_windowsLink);
     lobby.addListener(_onReady);
     _moveCheck = Timer.periodic(
       const Duration(seconds: 4),
@@ -59,6 +67,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    final bridge = room.bridge;
+    if (bridge is WindowsPlatformBridge) bridge.shell.invite.removeListener(_windowsLink);
     _moveCheck?.cancel();
     lobby.removeListener(_onReady);
     WidgetsBinding.instance.removeObserver(this);
@@ -74,6 +84,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       // Keep the account suffix visible after switching between saved logins.
       final changedAccount = scope != null && _signedAccount != null;
       _signedAccount = scope;
+      final order=_order=ServerOrder(scope??'guest');
+      if(scope!=null)unawaited(order.load().then((_){
+        if(mounted && identical(order,_order))setState((){});
+      }));
       _chats.clear();
       _browsing = !changedAccount && lobby.pendingCode == null ? null : '';
     }
@@ -81,6 +95,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       _loginEndpoint = lobby.endpoint;
       _betaCode.clear();
     }
+    if (_loaded) _windowsLink();
     if (!_loaded) {
       _loaded = true;
       _nickname.text = room.settings.nickname;
@@ -113,11 +128,33 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     if (mounted) await lobby.refreshOnResume();
   }
 
+  void _windowsLink() {
+    final bridge = room.bridge;
+    if (bridge is WindowsPlatformBridge && bridge.shell.invite.value != null &&
+        mounted && _loaded && !lobby.busy && !_showingLink) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_consumeLink());
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
+    }
+  }
+
   Future<void> _consumeLink() async {
     final bridge = room.bridge;
-    if (bridge is! AndroidPlatformBridge || lobby.busy || _showingLink) return;
-    final link = await bridge.consumePendingDeepLink();
-    if (link != null && mounted && !lobby.busy) await _invite(link);
+    if (lobby.busy || _showingLink) return;
+    final link = switch (bridge) {
+      AndroidPlatformBridge android => await android.consumePendingDeepLink(),
+      WindowsPlatformBridge windows => windows.shell.takeLink(),
+      _ => null,
+    };
+    if (link == null || !mounted || lobby.busy) return;
+    _showingLink = true;
+    try {
+      await _invite(link);
+    } finally {
+      _showingLink = false;
+      if (mounted) _windowsLink();
+    }
   }
 
   void message(String text) {
@@ -185,9 +222,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     bool private = false,
     required Future<void> Function(String value, String password) submit,
   }) async {
-    final values = await showDialog<(String, String, String)>(
+    await showDialog<bool>(
       context: context,
-      builder: (_) => _EntryDialog(
+      builder: (_) => EntryDialog(
+        submit:(value,secret,_) async {
+          if (key == 'custom_endpoint') {
+            final url = InviteLinkParser.normalizeServerUrl(value);
+            if (url == null || Uri.parse(url).scheme != 'https') return '请填写完整的 HTTPS 服务地址。';
+            if (!await _confirm('切换到自建服务？','将连接到 $url。\n\n这个服务由其他人管理，账号和历史也与当前服务分开。请核对完整地址，勿向陌生服务提供原账号恢复码或内测码。','我信任此服务')) return '';
+            if (!mounted) return '';
+            _betaCode.clear();
+            _nickname.clear();
+          }
+          await submit(value,secret);
+          return lobby.error;
+        },
         action: action,
         label: label,
         fieldKey: key,
@@ -198,16 +247,23 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         private: private,
       ),
     );
-    if (values != null && mounted) await submit(values.$1, values.$2);
   }
 
   Future<void> _join() => _serverForm(create: false);
   Future<void> _create() => _serverForm(create: true);
 
   Future<void> _serverForm({required bool create, String? initial}) async {
-    final values = await showDialog<(String, String, String)>(
+    final accepted = await showDialog<bool>(
       context: context,
-      builder: (_) => _EntryDialog(
+      builder: (_) => EntryDialog(
+        submit:(value,secret,password) async {
+          if(create) {
+            await lobby.create(value, secret, password: password);
+          } else {
+            await lobby.join(value, password:password);
+          }
+          return lobby.error;
+        },
         action: create ? '创建服务器' : '加入服务器',
         label: create ? '服务器名称' : '加入 ID 或邀请链接',
         fieldKey: create ? 'room_name_field' : 'invite_code_field',
@@ -218,13 +274,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         serverPassword: true,
       ),
     );
-    if (values == null || !mounted) return;
-    if (create) {
-      await lobby.create(values.$1, values.$2, password: values.$3);
-    } else {
-      await lobby.join(values.$1, password: values.$3);
-    }
-    if (mounted && lobby.error == null && lobby.spaces.isNotEmpty) {
+    if (accepted == true && mounted && lobby.error == null && lobby.spaces.isNotEmpty) {
       _browse(lobby.spaces.first);
     }
   }
@@ -275,6 +325,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (s.owner) await _editProfile(s);
       case 'code':
         await _copy(s.invite!, '邀请码');
+      case 'folder':
+        await _group(s);
       case 'link':
         await _copy(lobby.shareLink(s), '邀请链接');
       case 'rotate':
@@ -362,6 +414,37 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     }
   }
 
+  Future<void> _devices() async {
+    String? remove;
+    while(mounted){
+      try{
+        final list = await lobby.devices(remove:remove);
+        if(!mounted)return;
+        remove = await showDialog<String>(context:context,builder:(dialog)=>SimpleDialog(
+          title:const Text('登录设备'),
+          children:[
+            for(final d in list)
+              ListTile(
+                title: Text(d['current']==true ? '当前设备' : '其他设备 · ${(d['id'] as String).substring(0,6)}'),
+                subtitle: Text(d['created']==0?'保留登录': '最近登录  ${DateTime.fromMillisecondsSinceEpoch(d['created'] as int).toString().substring(0,16)}'),
+                trailing:d['current']==true?const Icon(Icons.check):TextButton(
+                  onPressed:()=>Navigator.pop(dialog,d['id']),child:const Text('退出')),
+              ),
+            if (list.length>1)
+              TextButton(onPressed:()=>Navigator.pop(dialog,'others'),child:const Text('退出其他所有设备')),
+            TextButton(onPressed:()=>Navigator.pop(dialog),child:const Text('完成')),
+          ],
+        ));
+        if(!mounted || remove==null)return;
+        if(!await _confirm(remove=='others'?'退出其他所有设备？':'退出这台设备？',
+            '这会结束该账号当前的语音，并使未使用的恢复码失效。本机保留登录。','确认退出'))return;
+      } catch(e){
+        if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('设备列表暂时无法更新，请稍后重试')));
+        return;
+      }
+    }
+  }
+
   Future<void> _accountAction(String value) async {
     if (value.startsWith('back:')) {
       await lobby.switchBack(int.parse(value.substring(5)));
@@ -370,10 +453,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     switch (value) {
       case 'existing':
         await _existingAccount();
+      case 'devices':
+        await _devices();
       case 'recovery':
         if (!await _confirm(
               '生成新的账号恢复码？',
-              '在自己的另一台设备上选“登录已有账号”，输入这里生成的恢复码。它可以反复登录，请严格保密。生成新码后，旧码立即失效，已登录设备不受影响。',
+              '在另一台设备选“登录已有账号”，输入新恢复码。它只能使用一次，请妥善保管。生成新码后，旧码立即失效。两台设备都能保持登录。',
               '生成恢复码',
             ) ||
             !mounted) {
@@ -394,7 +479,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 children: [
                   if (lobby.accountSuffix != null)
                     Text('账号尾号 ${lobby.accountSuffix}'),
-                  const Text('仅显示这一次，可以反复使用。拿到它的人就能登录你的账号。请私下保存，千万别当成邀请码发给朋友。'),
+                  const Text('仅显示这一次。拿到它的人就能登录你的账号。请私下保存，千万别当成邀请码发给朋友。'),
                   const SizedBox(height: 20),
                   SelectableText(
                     code,
@@ -408,6 +493,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               ),
             ),
             actions: [
+              TextButton.icon(
+                key:const Key('copy_recovery_code'),
+                onPressed:()=>_copy(code,'恢复码'),icon:const Icon(Icons.copy_rounded),label:const Text('复制恢复码')),
               FilledButton(
                 onPressed: () => Navigator.pop(ctx),
                 child: const Text('我已保存'),
@@ -449,12 +537,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Widget build(BuildContext context) {
     return AnimatedBuilder(
       animation: Listenable.merge([room, lobby, widget.updateService]),
-      builder: (context, _) => Scaffold(
-        backgroundColor: nightBase,
-        body: SafeArea(
-          child: LayoutBuilder(
-            builder: (_, bounds) =>
-                lobby.signedIn ? _workspace(bounds) : _welcome(bounds),
+      builder: (context, _) => AndroidCallBack(
+        bridge: room.bridge,
+        active: room.isInRoom,
+        backToList: lobby.signedIn && _selectedSpace != null
+            ? () => _browse(null)
+            : null,
+        child: Scaffold(
+          backgroundColor: nightBase,
+          body: SafeArea(
+            child: LayoutBuilder(
+              builder: (_, bounds) =>
+                  lobby.signedIn ? _workspace(bounds) : _welcome(bounds),
+            ),
           ),
         ),
       ),
@@ -486,9 +581,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
         ),
-      if (update.hasAvailableUpdate &&
-          update.availableRelease!.buildNumber !=
-              room.settings.dismissedUpdateBuild) ...[
+      if (update.shouldPrompt(room.settings.dismissedUpdateBuild)) ...[
         _UpdateBanner(
           versionLabel: 'v${update.availableRelease!.version}',
           onOpenDialog: () => showDialog<void>(
@@ -603,9 +696,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   );
 
   Widget _welcome(BoxConstraints bounds) {
-    final wide = bounds.maxWidth >= 740;
+    final wide = bounds.maxWidth >= 740 || (bounds.maxWidth >= 645 && bounds.maxHeight < 530);
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final compact = bounds.maxHeight < 505;
+    final compact = bounds.maxHeight < 530;
     final panoramaHeight = keyboard || compact
         ? 60.0
         : (bounds.maxHeight * .31).clamp(172.0, 276.0);
@@ -614,6 +707,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       fit: StackFit.expand,
       children: [
         if (wide || (!keyboard && !compact)) const NightScene(),
+        if(wide) const DecoratedBox(decoration:BoxDecoration(gradient:LinearGradient(
+          begin:Alignment.centerLeft,end:Alignment.centerRight,
+          stops:[.72,1], colors:[Colors.transparent,nightBase],
+        ))),
         Positioned(
           left: inset,
           right: wide ? inset : 12,
@@ -621,7 +718,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           child: Row(
             children: [
               _brand(compact: !wide),
-              if (!wide)
+              if (!wide || compact)
                 Expanded(
                   child: Align(
                     alignment: Alignment.centerRight,
@@ -658,7 +755,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
-          children: _login(),
+          children: _login(compact:compact),
         ),
       ),
     );
@@ -672,21 +769,21 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.end,
               children: [
-                Padding(
+                if (!compact) Padding(
                   padding: const EdgeInsets.fromLTRB(20, 10, 16, 0),
                   child: _topActions(),
                 ),
                 Expanded(
                   child: Center(
-                    child: SingleChildScrollView(
-                      padding: EdgeInsets.fromLTRB(
-                        bounds.maxWidth < 890 ? 30 : 46,
-                        14,
-                        bounds.maxWidth < 890 ? 30 : 46,
+                    child: Scrollbar(child:SingleChildScrollView(
+                      primary:true,padding: EdgeInsets.fromLTRB(
+                        bounds.maxWidth < 890 ? 18 : 46,
+                        compact ? 0:14,
+                        bounds.maxWidth < 890 ? 18 : 46,
                         compact ? 16 : 54,
                       ),
                       child: form,
-                    ),
+                    )),
                   ),
                 ),
               ],
@@ -710,13 +807,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  List<Widget> _login() {
+  List<Widget> _login({bool compact=false}) {
     final saved = lobby.savedName;
     final waiting = lobby.waiting;
     final busy = lobby.busy;
-    const heading = TextStyle(
+    final heading = TextStyle(
       fontWeight: FontWeight.w800,
-      fontSize: 29,
+      fontSize: compact ? 23 : 29,
       color: moonlight,
       letterSpacing: .6,
     );
@@ -733,7 +830,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               waiting
                   ? '等待授权'
                   : saved == null
-                  ? '登录托梦'
+                  ? (lobby.local && lobby.ready ? '初次使用托梦' : '登录托梦')
                   : '欢迎回来',
               style: heading,
             ),
@@ -745,8 +842,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ],
         ],
       ),
-      const SizedBox(height: 24),
-      ..._notices(),
+      SizedBox(height: compact ? 10:24),
+      if (!compact || !lobby.ready || lobby.error != null) ..._notices(),
+      if(lobby.usingCustomService)
+        Padding(padding:const EdgeInsets.only(bottom:10),child:Text('自建服务 · ${lobby.endpoint}',maxLines:3,overflow:TextOverflow.ellipsis,style:const TextStyle(color:dreamLilac,fontSize:12))),
       if (Diagnostics.instance case final log?)
         ListenableBuilder(
           listenable: log,
@@ -848,9 +947,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (lobby.local) ...[
           if (lobby.deviceLogin) ...[
             _existingLoginButton(),
-            const SizedBox(height: 10),
-            const Divider(color: nightLine),
-            const SizedBox(height: 12),
+            if (!compact) ...[
+              const SizedBox(height: 10),
+              const Divider(color: nightLine),
+              const SizedBox(height: 12),
+            ],
           ],
           const Text('昵称', style: label),
           const SizedBox(height: 8),
@@ -869,13 +970,13 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
           if (lobby.beta) ...[
-            const SizedBox(height: 18),
+            SizedBox(height: compact ? 8:18),
             const Text('内测码', style: label),
             const SizedBox(height: 8),
             TextField(
               key: const Key('beta_code_field'),
               controller: _betaCode,
-              obscureText: true,
+              obscureText: _hideBeta,
               autocorrect: false,
               enableSuggestions: false,
               enableIMEPersonalizedLearning: false,
@@ -884,23 +985,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               decoration: InputDecoration(
                 hintText: '粘贴服主发来的内测码',
                 prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
-                suffixIcon: IconButton(
+                suffixIcon: Row(mainAxisSize:MainAxisSize.min,children:[
+                  SecretToggle(hidden:_hideBeta,toggle:()=>setState(()=>_hideBeta=!_hideBeta)),
+                  IconButton(
                   tooltip: '粘贴内测码',
                   icon: const Icon(Icons.content_paste_rounded, size: 19),
                   onPressed: busy ? null : _pasteBetaCode,
-                ),
+                )]),
               ),
             ),
           ],
-          const SizedBox(height: 24),
+          SizedBox(height:compact ? 10:24),
           FilledButton(
             key: const Key('local_login'),
             onPressed: busy ? null : _loginWithNickname,
             style: FilledButton.styleFrom(
-              minimumSize: const Size.fromHeight(52),
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.circular(13),
-              ),
+              minimumSize: Size.fromHeight(compact ? 44:52),
               foregroundColor: const Color(0xFF082B2C),
               backgroundColor: dreamMint,
             ),
@@ -966,9 +1066,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (!lobby.local && lobby.providers.isEmpty)
           const Text('服主还没有启用登录方式，请联系服主。', textAlign: TextAlign.center),
       ],
-      if (!lobby.waiting && !lobby.fixedService) ...[
+      if (compact && lobby.ready && lobby.error == null) ..._notices(),
+      if (!lobby.waiting) ...[
         const SizedBox(height: 14),
-        TextButton.icon(
+        if (!lobby.fixedService) TextButton.icon(
           icon: const Icon(Icons.link),
           onPressed: lobby.busy
               ? null
@@ -981,15 +1082,27 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 ),
           label: const Text('使用好友邀请'),
         ),
-        if (!lobby.ready && !lobby.busy)
+        if (!lobby.busy)
           TextButton(
+            key:const Key('advanced_service'),
             onPressed: () => _form(
               '连接自建服务',
               '自建服务地址',
               'custom_endpoint',
-              submit: (v, _) => lobby.selectService(v),
+              hint:'https://…',
+              initial:lobby.usingCustomService ? lobby.endpoint:'',
+              submit: (v, _) => lobby.selectService(v, confirmed:true),
             ),
             child: const Text('高级 · 自建服务'),
+          ),
+        if (!lobby.busy && lobby.usingCustomService && lobby.defaultService?.isNotEmpty == true)
+          TextButton(
+            onPressed: () {
+              _betaCode.clear();
+              _nickname.clear();
+              unawaited(lobby.selectService(lobby.defaultService!, confirmed:true));
+            },
+            child:const Text('返回默认服务'),
           ),
       ],
     ];
@@ -997,6 +1110,24 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   String? _browsing;
   Object? _signedAccount;
+  ServerOrder _order=ServerOrder('guest');
+  void _updateOrder(void Function() action){
+    if(!mounted|| !lobby.signedIn || _signedAccount!=lobby.accountScope) return;
+    setState(action);
+    final order=_order;
+    unawaited(order.save(lobby.spaces).then((ok){
+      if(!ok && mounted && identical(order,_order))message('此设备未能记住服务器排列。');
+    }));
+  }
+
+  Future<void> _group(Space space) async{
+    final order=_order;
+    final name=await editGroup(context,order,space,lobby.spaces);
+    if(name!=null && mounted && identical(order,_order)){
+      _updateOrder(()=>order.assign(space,name));
+    }
+  }
+
   bool _switchingCall = false;
   final Map<String, String> _chats = {};
   int _openSignal = 0;
@@ -1116,7 +1247,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Widget _rail({bool small = false, VoidCallback? close}) => ServerRail(
-    spaces: lobby.spaces,
+    spaces: _order.ordered(lobby.spaces),
+    order:_order,
+    onMove:(dragged,over)=>_updateOrder(()=>_order.move(lobby.spaces,dragged,over)),
+    onGroup:_group,
+    onFolder:(name)=>_updateOrder(()=>_order.fold(name)),
     photoOf: lobby.serverPortrait,
     small: small,
     selected: _selectedSpace?.id,
@@ -1132,10 +1267,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     join: () {
       close?.call();
       _join();
-    },
-    settings: () {
-      close?.call();
-      _settings();
     },
   );
 
@@ -1153,7 +1284,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     room: room,
     displayName: lobby.savedName,
     photo: lobby.portrait,
-    editProfile: _editProfile,
+    accountMenu: (avatar) => _accountMenu(lobby.savedName ?? room.settings.nickname,avatar:avatar),
     serverName:
         lobby.spaces
             .where((s) => s.id == lobby.activeSpace?.id)
@@ -1198,30 +1329,22 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             },
             onServerAction: (value) => _spaceAction(selected, value),
             personal: !live ? _profilePanel() : null,
+            notices: notices,
             dock: live ? _callDock : null,
           );
-    final page = Column(
-      children: [
-        if (!dashboard && notices.isNotEmpty && bounds.maxHeight > 350)
-          ConstrainedBox(
-            constraints: BoxConstraints(maxHeight: bounds.maxHeight * .25),
-            child: SingleChildScrollView(
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(14, 8, 14, 0),
-                child: Column(children: notices),
-              ),
-            ),
-          ),
-        Expanded(child: content),
-      ],
-    );
+    final page = content;
 
     // Tie the notice to this room's lifetime. A disconnect removes it
     // immediately and can never leave a dialog over the next room.
     return Stack(
       fit: StackFit.expand,
       children: [
-        page,
+        CallbackShortcuts(bindings:{
+          for(final (i,space) in _order.ordered(lobby.spaces).take(9).indexed)
+            SingleActivator(const [LogicalKeyboardKey.digit1,LogicalKeyboardKey.digit2,LogicalKeyboardKey.digit3,
+              LogicalKeyboardKey.digit4,LogicalKeyboardKey.digit5,LogicalKeyboardKey.digit6,
+              LogicalKeyboardKey.digit7,LogicalKeyboardKey.digit8,LogicalKeyboardKey.digit9][i],control:true):()=>_browse(space),
+        },child:Focus(autofocus:true,child:page)),
         if (live &&
             lobby.firstVoiceMuted &&
             room.connectionPhase == RoomConnectionPhase.connected) ...[
@@ -1249,7 +1372,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   Widget _profilePanel() {
     final nickname = lobby.savedName ?? room.settings.nickname;
     return Material(
-      color: const Color(0xff18191e),
+      color: channelBase,
       child: Padding(
         padding: const EdgeInsets.fromLTRB(9, 7, 5, 7),
         child: Row(
@@ -1298,7 +1421,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _accountMenu(String name) => PopupMenuButton<String>(
+  Widget _accountMenu(String name,{Widget? avatar}) => PopupMenuButton<String>(
     tooltip: '个人资料',
     enabled: !lobby.busy,
     onSelected: _accountAction,
@@ -1306,6 +1429,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       const PopupMenuItem(value: 'rename', child: Text('修改昵称与头像')),
       if (!room.isInRoom && lobby.deviceLogin) ...[
         const PopupMenuItem(value: 'recovery', child: Text('账号恢复码')),
+        const PopupMenuItem(value: 'devices', child: Text('登录设备')),
         const PopupMenuItem(value: 'existing', child: Text('登录已有账号')),
         for (final (i, name) in lobby.savedAccounts.indexed)
           PopupMenuItem(
@@ -1318,9 +1442,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
       ],
       if (!room.isInRoom)
-        const PopupMenuItem(value: 'logout', child: Text('退出登录')),
+        const PopupMenuItem(value: 'logout', child: Text('退出登录'))
+      else
+        const PopupMenuItem(enabled:false, child: Text('离开语音后可切换或退出账号')),
     ],
-    child: Padding(
+    child: avatar ?? Padding(
       padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 5),
       child: DreamAvatar(name, size: 33, photo: lobby.portrait),
     ),
@@ -1361,6 +1487,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           icon: const Icon(Icons.refresh_rounded, size: 20),
                           tooltip: '刷新服务器',
                         ),
+                        if (!live) IconButton(tooltip:'设置与更新',onPressed:_settings,icon:const Icon(Icons.settings_outlined,size:20)),
                         _accountMenu(name),
                       ],
                     ),
@@ -1444,7 +1571,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                           onTap: busy ? null : _join,
                         ),
                       const SizedBox(height: 22),
-                      for (final s in lobby.spaces) ...[
+                      for (final s in _order.ordered(lobby.spaces)) ...[
                         const Divider(height: 1, color: workspaceLine),
                         Material(
                           color: Colors.transparent,
@@ -1496,17 +1623,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
 
   Widget _space(Space s, bool wide, bool busy) {
     void open() => _browse(s);
-    final channels = OutlinedButton.icon(
-      onPressed: busy ? null : open,
-      icon: const Icon(Icons.tag_rounded, size: 17),
-      label: const Text('频道'),
-      style: OutlinedButton.styleFrom(
-        padding: const EdgeInsets.symmetric(horizontal: 10),
-        foregroundColor: dreamLilac,
-        minimumSize: const Size(0, 42),
-      ),
-    );
-    final details = Row(
+    final details = InkWell(
+      onTap:busy ? null : open,
+      borderRadius:BorderRadius.circular(8),
+      child:Row(
       children: [
         InkWell(
           borderRadius: BorderRadius.circular(30),
@@ -1541,7 +1661,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                     Flexible(
                       child: Text(
                         s.name,
-                        maxLines: 1,
+                        maxLines: wide?1:2,
                         overflow: TextOverflow.ellipsis,
                         style: const TextStyle(
                           fontSize: 17,
@@ -1569,13 +1689,15 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ),
         ),
       ],
-    );
+    ));
     final menu = PopupMenuButton<String>(
       tooltip: '服务器管理',
       enabled: !busy,
       onSelected: (v) => _spaceAction(s, v),
+      /* Server grouping is local to the signed-in account. */
       icon: const Icon(Icons.more_horiz_rounded, color: starlight),
       itemBuilder: (_) => [
+        const PopupMenuItem(value:'folder',child:Text('整理服务器分组')),
         if (s.invite != null) ...const [
           PopupMenuItem(value: 'code', child: Text('复制加入 ID')),
           PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
@@ -1619,8 +1741,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           ? Row(
               children: [
                 Expanded(child: details),
-                channels,
-                const SizedBox(width: 10),
                 if (s.invite != null) ...[invite, const SizedBox(width: 12)],
                 talk,
                 const SizedBox(width: 4),
@@ -1632,7 +1752,6 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                 Row(
                   children: [
                     Expanded(child: details),
-                    channels,
                     menu,
                   ],
                 ),
@@ -1656,186 +1775,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _joinId(Space space, bool busy) => Padding(
-    padding: const EdgeInsets.only(top: 7),
-    child: Tooltip(
-      message: '复制加入 ID',
-      child: Material(
-        color: const Color(0xFF183A43),
-        borderRadius: BorderRadius.circular(8),
-        child: InkWell(
-          key: ValueKey('join-id-${space.id}'),
-          onTap: busy ? null : () => _copy(space.invite!, '加入 ID'),
-          borderRadius: BorderRadius.circular(8),
-          child: Padding(
-            padding: const EdgeInsets.symmetric(vertical: 7, horizontal: 10),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text(
-                  '加入 ID',
-                  style: TextStyle(color: Color(0xFFB2DED9), fontSize: 12),
-                ),
-                const SizedBox(width: 9),
-                Flexible(
-                  child: FittedBox(
-                    fit: BoxFit.scaleDown,
-                    child: Text(
-                      space.invite!,
-                      style: const TextStyle(
-                        fontFeatures: [FontFeature.tabularFigures()],
-                        fontWeight: FontWeight.w800,
-                        letterSpacing: .7,
-                        color: dreamMint,
-                        fontSize: 14,
-                      ),
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 9),
-                const Icon(Icons.copy_rounded, size: 15, color: dreamMint),
-              ],
-            ),
-          ),
-        ),
-      ),
-    ),
-  );
-}
-
-class _EntryDialog extends StatefulWidget {
-  const _EntryDialog({
-    required this.action,
-    required this.label,
-    required this.fieldKey,
-    required this.initial,
-    required this.secret,
-    required this.paste,
-    this.private = false,
-    this.serverPassword = false,
-    this.hint,
-  });
-  final String action, label, fieldKey, initial;
-  final String? hint;
-  final bool secret, paste, private, serverPassword;
-  @override
-  State<_EntryDialog> createState() => _EntryDialogState();
-}
-
-class _EntryDialogState extends State<_EntryDialog> {
-  late final _value = TextEditingController(text: widget.initial);
-  final _secret = TextEditingController();
-  final _password = TextEditingController();
-  bool _missing = false;
-  @override
-  void dispose() {
-    _value.dispose();
-    _secret.dispose();
-    _password.dispose();
-    super.dispose();
-  }
-
-  void _submit() {
-    if (_value.text.trim().isEmpty) {
-      setState(() => _missing = true);
-      return;
-    }
-    Navigator.pop(context, (_value.text.trim(), _secret.text, _password.text));
-  }
-
-  @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: Text(widget.action),
-    scrollable: true,
-    content: SizedBox(
-      width: 360,
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          TextField(
-            key: Key(widget.fieldKey),
-            obscureText: widget.private,
-            autocorrect: !widget.private,
-            enableSuggestions: !widget.private,
-            enableIMEPersonalizedLearning: !widget.private,
-            controller: _value,
-            autofocus: true,
-            textInputAction: widget.secret || widget.serverPassword
-                ? TextInputAction.next
-                : TextInputAction.done,
-            onSubmitted: widget.secret || widget.serverPassword
-                ? null
-                : (_) => _submit(),
-            decoration: InputDecoration(
-              labelText: widget.label,
-              hintText: widget.hint,
-              errorText: _missing ? '请填写${widget.label}' : null,
-              suffixIcon: widget.paste
-                  ? IconButton(
-                      tooltip: '粘贴',
-                      icon: const Icon(Icons.content_paste),
-                      onPressed: () async {
-                        final data = await Clipboard.getData(
-                          Clipboard.kTextPlain,
-                        );
-                        if (mounted && data?.text != null) {
-                          _value.text = data!.text!.trim();
-                        }
-                      },
-                    )
-                  : null,
-            ),
-          ),
-          if (widget.fieldKey == 'recovery_code') ...[
-            const SizedBox(height: 12),
-            const Text('在已登录的设备上点头像，选“账号恢复码”。恢复码可反复登录，只能自己使用，请勿分享。'),
-          ],
-          if (widget.secret) ...[
-            const SizedBox(height: 12),
-            TextField(
-              controller: _secret,
-              obscureText: true,
-              textInputAction: widget.serverPassword
-                  ? TextInputAction.next
-                  : TextInputAction.done,
-              onSubmitted: widget.serverPassword ? null : (_) => _submit(),
-              decoration: const InputDecoration(labelText: '创建口令'),
-            ),
-          ],
-          if (widget.serverPassword) ...[
-            const SizedBox(height: 14),
-            TextField(
-              key: const Key('server_password_field'),
-              controller: _password,
-              obscureText: true,
-              autocorrect: false,
-              enableSuggestions: false,
-              enableIMEPersonalizedLearning: false,
-              maxLength: 64,
-              onSubmitted: (_) => _submit(),
-              decoration: InputDecoration(
-                labelText: '服务器密码（选填）',
-                hintText: widget.paste ? '未加密的服务器请留空' : '留空即可凭邀请加入',
-                counterText: '',
-                prefixIcon: const Icon(Icons.lock_outline_rounded),
-              ),
-            ),
-          ],
-        ],
-      ),
-    ),
-    actions: [
-      TextButton(
-        onPressed: () => Navigator.pop(context),
-        child: const Text('取消'),
-      ),
-      FilledButton(
-        key: const Key('confirm_entry'),
-        onPressed: _submit,
-        child: const Text('确定'),
-      ),
-    ],
-  );
+  Widget _joinId(Space space,bool busy)=>Padding(padding:const EdgeInsets.only(top:7),
+    child:SpaceJoinIdChip(space.invite!, actionKey:ValueKey('join-id-${space.id}'),
+      onCopy:busy?null:()=>_copy(space.invite!,'加入 ID'),large:MediaQuery.sizeOf(context).width < 740));
 }
 
 class _UpdateBanner extends StatelessWidget {

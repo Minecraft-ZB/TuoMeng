@@ -10,6 +10,7 @@ Group=ubuntu
 SupplementaryGroups=docker
 ExecStart=/usr/bin/python3 -B /opt/apps/tuomeng/collector.py
 Environment=DOCKER_HOST=unix:///run/docker.sock
+EnvironmentFile=-/etc/default/tuomeng-observer
 Environment=DOCKER_CONFIG=/tmp/tuomeng-observer-docker
 Restart=always
 RestartSec=5

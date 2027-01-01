@@ -18,6 +18,8 @@ const _highlight = Color(0xffb6b9ff);
 class ChannelChat extends StatefulWidget {
   const ChannelChat({
     super.key,
+    this.draftScope,
+    this.events,
     required this.client,
     required this.channel,
     this.title = '频道聊天',
@@ -28,12 +30,65 @@ class ChannelChat extends StatefulWidget {
   final SpaceClient client;
   final String channel, title;
   final String? self, channelName;
+  final String? draftScope;
+  final SpaceEvents? events;
   final Map<String, SpaceMember> authors;
   @override
   State<ChannelChat> createState() => _ChannelChatState();
 }
 
 class _ChannelChatState extends State<ChannelChat> {
+  static final _drafts = <String, (String, List<ChatAttachment>)>{};
+  int _misses = 0;
+  int _unread = 0;
+  SpaceMessage? _reply;
+  bool _away=false;
+  void _scrollChanged(){
+    if(!mounted||!_scroll.hasClients)return;
+    final away = _scroll.offset>100;
+    if(away!=_away)setState((){_away=away;if(!away)_unread=0;});
+  }
+  DateTime? _nextPoll;
+  void _storeDraft(ChannelChat source) {
+    final key = source.draftScope;
+    if (key == null || _denied || _muted) return;
+    if (_text.text.isEmpty && _pending.isEmpty) return;
+    _drafts[key] = (_text.text, List.of(_pending));
+    _pending.clear();
+    while (_drafts.length > 32) {
+      final old = _drafts.remove(_drafts.keys.first);
+      for (final file in old!.$2) {
+        unawaited(file.release());
+      }
+    }
+  }
+  void _restoreDraft() {
+    final draft = _drafts.remove(widget.draftScope);
+    if (draft == null) return;
+    _text.text = draft.$1;
+    _pending.addAll(draft.$2);
+  }
+
+  KeyEventResult _composerKey(FocusNode node, KeyEvent event) {
+    if (event.logicalKey != LogicalKeyboardKey.enter &&
+        event.logicalKey != LogicalKeyboardKey.numpadEnter) {
+      return KeyEventResult.ignored;
+    }
+    final value = _text.value;
+    if (!value.composing.isCollapsed) return KeyEventResult.skipRemainingHandlers;
+    if (event is! KeyDownEvent) return KeyEventResult.handled;
+    if (HardwareKeyboard.instance.isShiftPressed) {
+      final start = value.selection.isValid ? value.selection.start : value.text.length;
+      final end = value.selection.isValid ? value.selection.end : start;
+      _text.value = TextEditingValue(
+        text: value.text.replaceRange(start,end,'\n'),
+        selection: TextSelection.collapsed(offset:start+1),
+      );
+    } else {
+      unawaited(_send());
+    }
+    return KeyEventResult.handled;
+  }
   late ChannelImages _images;
   final _messages = SplayTreeMap<int, SpaceMessage>();
   final _text = TextEditingController();
@@ -42,6 +97,44 @@ class _ChannelChatState extends State<ChannelChat> {
   List<SpaceMessage>? _dragRows;
   int? _dragPointer;
   Timer? _timer;
+  StreamSubscription<String>? _signals;
+  StreamSubscription<List<ChatAttachment>>? _drops;
+
+  void _stopDrops(){
+    unawaited(_drops?.cancel());
+    _drops=null;
+  }
+  void _enableDrops(){
+    if(!_editable || !_done || _sending || _reading){_stopDrops();return;}
+    if(_drops!=null)return;
+    final owner=_images;
+    void error(Object e){
+      if(mounted && identical(_images,owner))setState(()=>_sendError=e is FormatException?e.message:'没有读取到拖入的文件');
+    }
+    _drops=chatFileDrops.listen((files){
+      if(mounted && identical(owner,_images) && _editable && !_sending && !_reading){
+        try{_stage(files);return;}catch(e){error(e);}
+      }
+      for(final file in files)unawaited(file.release());
+    },onError:error);
+  }
+  bool _queued=false;
+  void _listen(){
+    _signals?.cancel();
+    void poll(){
+      _timer?.cancel();
+      _timer=Timer.periodic(Duration(seconds:widget.events?.connected==true?60:2),(_)=>unawaited(_refresh()));
+    }
+    poll();
+    _signals=widget.events?.changes.listen((signal){
+      if(!mounted||_denied)return;
+      if(signal=='ready'||signal=='offline')poll();
+      if(signal=='ready'||signal=='space'||signal=='chat/${widget.channel}'){
+        if(_polling){_queued=true;return;}
+        unawaited(_refresh());
+      }
+    });
+  }
   bool _more = false,
       _polling = false,
       _older = false,
@@ -54,17 +147,21 @@ class _ChannelChatState extends State<ChannelChat> {
   @override
   void initState() {
     super.initState();
+    _restoreDraft();
+    _focus.onKeyEvent = _composerKey;
+    _scroll.addListener(_scrollChanged);
     _images = ChannelImages(widget.client, widget.channel, widget.self);
     unawaited(_refresh());
-    _timer = Timer.periodic(
-      const Duration(seconds: 2),
-      (_) => unawaited(_refresh()),
-    );
+    _listen();
   }
 
   @override
   void dispose() {
     _timer?.cancel();
+    _stopDrops();
+    _signals?.cancel();
+    _draftGeneration++;
+    _storeDraft(widget);
     _images.dispose();
     _clearFiles();
     _text.dispose();
@@ -77,6 +174,7 @@ class _ChannelChatState extends State<ChannelChat> {
     if (e is! ApiException || ![401, 403, 404].contains(e.statusCode)) {
       return false;
     }
+    _stopDrops();
     _images.dispose(denied: true);
     _messages.clear();
     _dragRows = null;
@@ -93,6 +191,7 @@ class _ChannelChatState extends State<ChannelChat> {
 
   Future<void> _refresh({bool older = false}) async {
     if (!mounted || _denied || (older ? _older : _polling)) return;
+    if (!older && (_nextPoll?.isAfter(DateTime.now()) ?? false)) return;
     if (older) {
       setState(() => _older = true);
     } else {
@@ -108,7 +207,15 @@ class _ChannelChatState extends State<ChannelChat> {
         after: after,
       );
       if (!mounted || _denied || !identical(scope, _images)) return;
+      for (final m in page.changes) {
+        final old = _messages[m.id];
+        if(old==null)continue;
+        if(m.deleted && old.file!=null)_images.revoke(old.file!);
+        _messages[m.id]=m;
+        if(_reply?.id==m.id)_reply=m.deleted?null:m;
+      }
       for (final m in page.messages) {
+        if(!older && !initial && _away && m.author!=widget.self && !_messages.containsKey(m.id))_unread++;
         _messages[m.id] = m;
       }
       if (initial || older) _more = page.more;
@@ -129,9 +236,12 @@ class _ChannelChatState extends State<ChannelChat> {
         _lastReceived = page.messages.lastOrNull?.id ?? after;
       }
       _refreshError = null;
+      _misses = 0;
+      _nextPoll = null;
     } catch (e) {
       if (mounted && identical(scope, _images) && !_lost(e)) {
         _refreshError = '消息同步失败，正在重试';
+        _nextPoll = DateTime.now().add(Duration(seconds: 1 << (++_misses).clamp(1,5)));
       }
     } finally {
       if (mounted && identical(scope, _images)) {
@@ -140,7 +250,9 @@ class _ChannelChatState extends State<ChannelChat> {
             _older = false;
           } else {
             _done = true;
+            _enableDrops();
             _polling = false;
+            if(_queued){ _queued=false; scheduleMicrotask(()=>_refresh()); }
           }
         });
       }
@@ -165,13 +277,22 @@ class _ChannelChatState extends State<ChannelChat> {
   @override
   void didUpdateWidget(ChannelChat oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if(oldWidget.events!=widget.events)_listen();
     // A renewed login can replace the client while the same channel is open.
     _images.client = widget.client;
     // Workspace normally keys this state by account/server/channel. Also
     // protect embedded uses when a channel changes during a native read.
     if (oldWidget.channel != widget.channel ||
         oldWidget.self != widget.self ||
+        oldWidget.draftScope != widget.draftScope ||
         oldWidget.client.id != widget.client.id) {
+      _stopDrops();
+      _storeDraft(oldWidget);
+      _reply=null;
+      _unread=0;
+      _away=false;
+      _misses = 0;
+      _nextPoll = null;
       _images.dispose();
       _images = ChannelImages(widget.client, widget.channel, widget.self);
       _messages.clear();
@@ -180,14 +301,12 @@ class _ChannelChatState extends State<ChannelChat> {
       _lastReceived = null;
       _denied = _more = _done = _muted = _older = _polling = false;
       _timer?.cancel();
-      _timer = Timer.periodic(
-        const Duration(seconds: 2),
-        (_) => unawaited(_refresh()),
-      );
+      _listen();
       unawaited(_refresh());
       _draftGeneration++;
       _text.clear();
       _clearFiles();
+      _restoreDraft();
       _sendError = null;
     }
   }
@@ -256,7 +375,7 @@ class _ChannelChatState extends State<ChannelChat> {
       final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text;
       if (!_current(generation)) return [];
       if (text == null || text.isEmpty) {
-        throw const FormatException('剪贴板里没有可粘贴的内容。');
+        return [];
       }
       final old = _text.value;
       final selection = old.selection.isValid
@@ -315,6 +434,7 @@ class _ChannelChatState extends State<ChannelChat> {
   });
 
   Future<void> _send() async {
+    if (!_text.value.composing.isCollapsed) return;
     final draft = _text.text;
     if (!_editable ||
         !_done ||
@@ -326,6 +446,7 @@ class _ChannelChatState extends State<ChannelChat> {
     final generation = _draftGeneration;
     setState(() {
       _sending = true;
+      _stopDrops();
       _sendError = null;
     });
     try {
@@ -356,15 +477,25 @@ class _ChannelChatState extends State<ChannelChat> {
         });
       }
       if (draft.trim().isNotEmpty && _current(generation)) {
-        final msg = await widget.client.post(widget.channel, draft);
+        final target=_reply;
+        final msg = target==null
+            ? await widget.client.post(widget.channel,draft)
+            : await widget.client.reply(widget.channel,draft,target.id);
         if (!_current(generation)) return;
         _messages[msg.id] = msg;
         if (_text.text == draft) _text.clear();
+        _reply=null;
       }
       if (!_current(generation)) return;
+      // Catch a concurrent send only if there is an actual gap. An ordinary
+      // successful send needs no extra trip before the next poll.
+      final last = _lastReceived;
+      if (last != null && (_messages.lastKey() ?? last) > last + 1 &&
+          !_messages.containsKey(last + 1)) {
+        unawaited(_refresh());
+      }
       if (_scroll.hasClients) _scroll.jumpTo(0);
       _focus.requestFocus();
-      unawaited(_refresh());
     } catch (e) {
       if (_current(generation)) {
         _sendError = e is FormatException ? e.message : spaceError(e);
@@ -373,6 +504,7 @@ class _ChannelChatState extends State<ChannelChat> {
       if (mounted) {
         setState(() {
           _sending = false;
+          _enableDrops();
           _progress = null;
         });
       }
@@ -457,6 +589,76 @@ class _ChannelChatState extends State<ChannelChat> {
       return '昨天';
     }
     return '${t.year == now.year ? '' : '${t.year}年'}${t.month}月${t.day}日';
+  }
+
+  Future<void> _action(SpaceMessage m,String action) async{
+    final channel=widget.channel;
+    final scope=_images;
+    if(action=='reply'){
+      setState(()=>_reply=m);
+      _focus.requestFocus();
+      return;
+    }
+    if(action=='mention'){
+      final v=_text.text+'@${widget.authors[m.author]?.name??m.name} ';
+      _text.value=TextEditingValue(text:v,selection:TextSelection.collapsed(offset:v.length));
+      _focus.requestFocus();
+      return;
+    }
+    if(action=='copy'){await Clipboard.setData(ClipboardData(text:m.text));return;}
+    final edit=action=='edit';
+    var value=m.text;
+    final ok=await showDialog<bool>(context:context,builder:(d)=>AlertDialog(
+      title:Text(edit?'编辑消息':m.author==widget.self?'撤回这条消息？':'删除这条消息？'),
+      content: edit ? TextFormField(initialValue:value,maxLines:8,minLines:1,autofocus:true,
+        onChanged:(s)=>value=s) : const Text('所有成员将无法再从频道中打开这条消息或附件。'),
+      actions:[TextButton(onPressed:()=>Navigator.pop(d),child:const Text('取消')),
+        FilledButton(onPressed:()=>Navigator.pop(d,true),child:Text(edit?'保存':'确认'))]));
+    if(ok!=true || !mounted || !identical(scope,_images))return;
+    try{
+      final next=await widget.client.change(channel,m.id,text:edit?value:null);
+      if(!mounted||!identical(scope,_images))return;
+      if(next.deleted && m.file!=null)_images.revoke(m.file!);
+      setState(()=>_messages[m.id]=next);
+    }catch(e){if(mounted && identical(scope,_images))setState(()=>_sendError=spaceError(e));}
+  }
+
+  Future<void> _search() async{
+    var query='';
+    final scope=_images;
+    final keyword=await showDialog<String>(context:context,builder:(d)=>AlertDialog(
+      title:const Text('搜索当前文字频道'),
+      content:TextField(autofocus:true,onChanged:(s)=>query=s,
+        onSubmitted:(s)=>Navigator.pop(d,s),decoration:const InputDecoration(hintText:'关键词或文件名')),
+      actions:[TextButton(onPressed:()=>Navigator.pop(d),child:const Text('取消')),
+        FilledButton(onPressed:()=>Navigator.pop(d,query),child:const Text('搜索'))]));
+    if(keyword==null || keyword.trim().isEmpty ||!mounted||!identical(scope,_images))return;
+    try{
+      final matches=await widget.client.search(widget.channel,keyword);
+      if(!mounted||!identical(scope,_images))return;
+      await showDialog<void>(context:context,builder:(d)=>AlertDialog(
+        title:Text(matches.isEmpty?'没有匹配的消息':'最近 ${matches.length} 条匹配的消息'),
+        content:SizedBox(width:420,child:ListView.builder(shrinkWrap:true,itemCount:matches.length,itemBuilder:(_,i){
+          final m=matches[i];
+          return ListTile(title:Text('${m.name} · ${_day(m.at)} ${_clock(m.at)}'),
+            subtitle:SelectableText(m.file?.name??m.text));
+        })),actions:[TextButton(onPressed:()=>Navigator.pop(d),child:const Text('完成'))]));
+    }catch(e){if(mounted&&identical(scope,_images))setState(()=>_sendError=spaceError(e));}
+  }
+
+  Widget _menu(SpaceMessage m){
+    final me=widget.authors[widget.self];
+    final mine=m.author==widget.self;
+    return PopupMenuButton<String>(
+      tooltip:'消息操作',padding:EdgeInsets.zero,icon:const Icon(Icons.more_horiz,size:17),
+      constraints:const BoxConstraints(minWidth:140),
+      onSelected:(s)=>_action(m,s),itemBuilder:(_)=>[
+        if(_editable) const PopupMenuItem(value:'reply',child:Text('回复')),
+        if(_editable && !mine) const PopupMenuItem(value:'mention',child:Text('提及成员')),
+        if(m.text.isNotEmpty && m.file==null) const PopupMenuItem(value:'copy',child:Text('复制文字')),
+        if(mine && m.file==null && _editable)const PopupMenuItem(value:'edit',child:Text('编辑消息')),
+        if(mine||me?.role=='admin'||me?.role=='owner') PopupMenuItem(value:'delete',child:Text(mine?'撤回消息':'删除消息')),
+      ]);
   }
 
   Widget _message(List<SpaceMessage> messages, int index, bool compact) {
@@ -561,6 +763,9 @@ class _ChannelChatState extends State<ChannelChat> {
                       ),
                       const SizedBox(height: 3),
                     ],
+                    if (m.deleted) const Text('消息已撤回',style:TextStyle(color:workspaceSubtle,fontStyle:FontStyle.italic)),
+                    if (!m.deleted && m.quote!=null) Text('↳  ${m.quote}',maxLines:2,overflow:TextOverflow.ellipsis,style:const TextStyle(color:workspaceSubtle)),
+                    if(m.edited) const Text('已编辑',style:TextStyle(fontSize:11,color:workspaceSubtle)),
                     if (m.file?.longMessage == true)
                       Text(
                         m.text,
@@ -574,7 +779,7 @@ class _ChannelChatState extends State<ChannelChat> {
                         style: TextStyle(
                           fontSize: compact ? 14 : 15,
                           height: 1.4,
-                          color: const Color(0xffe2e3e9),
+                          color: widget.authors[widget.self]?.name!=null && m.text.contains('@${widget.authors[widget.self]!.name}') ? _highlight : const Color(0xffe2e3e9),
                         ),
                       ),
                     if (m.file case final file?)
@@ -588,6 +793,7 @@ class _ChannelChatState extends State<ChannelChat> {
                   ],
                 ),
               ),
+              if(!m.deleted)SizedBox(width:compact?34:30,height:compact?34:26,child:_menu(m)),
             ],
           ),
         ),
@@ -763,8 +969,11 @@ class _ChannelChatState extends State<ChannelChat> {
                     borderRadius: BorderRadius.circular(10),
                   ),
                   onSelected: (item) =>
-                      item == 'paste' ? _paste() : _pick(item == 'image'),
+                      item=='search'?_search():item == 'paste' ? _paste() : _pick(item == 'image'),
                   itemBuilder: (_) => const [
+                    PopupMenuItem(
+                      value:'search',child:Row(children:[
+                        Icon(Icons.search,size:19),SizedBox(width:10),Text('搜索频道消息')])),
                     PopupMenuItem(
                       value: 'paste',
                       child: Row(
@@ -826,6 +1035,9 @@ class _ChannelChatState extends State<ChannelChat> {
                         ? 2
                         : 4,
                     textInputAction: TextInputAction.send,
+                    // Keep the IME's composing range until our submission
+                    // check. EditableText normally clears it first.
+                    onEditingComplete: () {},
                     onSubmitted: (_) => _send(),
                     style: const TextStyle(
                       color: moonlight,
@@ -878,7 +1090,16 @@ class _ChannelChatState extends State<ChannelChat> {
                     size: 20,
                   ),
                 ),
-              IconButton(
+              if (_sending && _pending.isNotEmpty)
+                IconButton(
+                  tooltip: '取消上传，保留草稿',
+                  icon: const Icon(Icons.stop_circle_outlined),
+                  onPressed: () => setState(() {
+                    _draftGeneration++;
+                    _sendError = '正在停止上传，草稿会保留';
+                  }),
+                )
+              else IconButton(
                 key: const Key('chat_send_button'),
                 tooltip: '发送',
                 padding: EdgeInsets.zero,
@@ -924,7 +1145,13 @@ class _ChannelChatState extends State<ChannelChat> {
                     ),
                   ),
                 ),
-              Expanded(child: _history(messages, box.maxWidth < 380)),
+              Expanded(child:Stack(fit:StackFit.expand,children:[
+                _history(messages, box.maxWidth < 380),
+                if(_away && !_denied)Positioned(bottom:6,right:10,child:FilledButton.tonalIcon(
+                  icon:const Icon(Icons.arrow_downward,size:16),
+                  label:Text(_unread==0?'回到最新':'$_unread 条新消息'),
+                  onPressed:()=>_scroll.animateTo(0,duration:const Duration(milliseconds:180),curve:Curves.easeOut))),
+              ])),
               // A soft keyboard can leave less space than a single input line.
               // Keep the draft and its focus when the available height changes.
               ConstrainedBox(
@@ -938,6 +1165,9 @@ class _ChannelChatState extends State<ChannelChat> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
+                      if (_reply!=null && !_denied && !_muted)
+                        Row(children:[const SizedBox(width:12),Expanded(child:Text('回复 ${_reply!.name}  ·  ${_reply!.text}',maxLines:1,overflow:TextOverflow.ellipsis)),
+                          IconButton(tooltip:'取消回复',icon:const Icon(Icons.close,size:18),onPressed:()=>setState(()=>_reply=null))]),
                       if (_pending.isNotEmpty && !_denied && !_muted)
                         _attachments(),
                       if (_sending || _reading)

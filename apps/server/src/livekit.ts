@@ -9,6 +9,7 @@ export interface IssueLiveKitTokenParams {
   role: RoomRole;
   isHostMuted: boolean;
   textMuted?: boolean;
+  deafened?: boolean;
   ttlSeconds: number;
 }
 
@@ -20,7 +21,7 @@ export interface LiveKitGateway {
   removeParticipant(roomId: string, participantId: string): Promise<void>;
   participantConnected?(roomId: string, participantId: string): Promise<boolean | undefined>;
   renameParticipant?(roomId: string, participantId: string, nickname: string): Promise<void>;
-  setParticipantHostMuted(roomId: string, participantId: string, muted: boolean, textMuted?: boolean): Promise<void>;
+  setParticipantHostMuted(roomId: string, participantId: string, muted: boolean, textMuted?: boolean, deafened?:boolean): Promise<void>;
   issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string>;
 }
 
@@ -103,7 +104,13 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       if (participant.identity !== participantId) return undefined;
       if (participant.state === ParticipantInfo_State.ACTIVE) return true;
       if (participant.state === ParticipantInfo_State.DISCONNECTED) return false;
-      // JOINING and JOINED are in transit. A muted or listen-only user can be ACTIVE.
+      // A stalled transition cannot be treated as healthy indefinitely. A
+      // fresh handshake still gets a grace period and a second client probe.
+      if (participant.state === ParticipantInfo_State.JOINING ||
+          participant.state === ParticipantInfo_State.JOINED) {
+        const joined = Number(participant.joinedAt) * 1000;
+        if (joined > 0 && Date.now()-joined>15000) return false;
+      }
       return undefined;
     } catch (err) {
       // A proxy 404 or a timeout is not evidence that the caller lost their seat.
@@ -155,13 +162,14 @@ export class LiveKitServiceGateway implements LiveKitGateway {
     participantId: string,
     muted: boolean,
     textMuted = false,
+    deafened = false,
   ): Promise<void> {
     try {
       await withTimeout(
         this.client.updateParticipant(roomId, participantId, {
           permission: {
             canPublish: !muted,
-            canSubscribe: true,
+            canSubscribe: !deafened,
             canPublishData: !textMuted,
             canUpdateMetadata: false,
           },
@@ -228,7 +236,7 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       room: params.roomId,
       roomRecord: false,
       canPublish: !params.isHostMuted,
-      canSubscribe: true,
+      canSubscribe: !params.deafened,
       canPublishData: !params.textMuted,
       canUpdateOwnMetadata: false,
     });

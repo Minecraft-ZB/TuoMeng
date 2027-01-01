@@ -14,6 +14,7 @@ import 'package:flutter/services.dart'
     show Clipboard, ClipboardData, MethodChannel;
 import 'package:path/path.dart' as path;
 
+import '../../core/chat_cache.dart';
 import '../../core/models.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
@@ -336,9 +337,9 @@ class _SharedFileTileState extends State<SharedFileTile> {
     final actions = TextButton.styleFrom(
       foregroundColor: _fileAction,
       padding: const EdgeInsets.symmetric(horizontal: 6),
-      minimumSize: const Size(0, 32),
+      minimumSize: Size(0, MediaQuery.sizeOf(context).width<650 ? 44 : 32),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      textStyle: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+      textStyle: const TextStyle(fontFamilyFallback:dreamFonts,fontSize: 12, fontWeight: FontWeight.w600),
     );
     final links = Wrap(
       spacing: 2,
@@ -606,6 +607,7 @@ class _PreviewState extends State<_Preview> {
 
   @override
   void dispose() {
+    if(_animated)unawaited(MemoryImage(widget.data).evict());
     _image?.dispose();
     super.dispose();
   }
@@ -630,14 +632,16 @@ class _PreviewState extends State<_Preview> {
     }
     return InteractiveViewer(
       maxScale: 8,
-      child: RawImage(image: _image, fit: BoxFit.contain),
+      child: _animated?Image.memory(widget.data,fit:BoxFit.contain,cacheWidth:_image!.width,
+        gaplessPlayback:true,errorBuilder:(_,_,_)=>RawImage(image:_image,fit:BoxFit.contain)):
+        RawImage(image: _image, fit: BoxFit.contain),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final hint = _image != null
-        ? (_animated ? '仅预览首帧 · 滚轮或双指缩放' : '滚轮或双指缩放')
+        ? (_animated ? '动图 · 滚轮或双指缩放' : '滚轮或双指缩放')
         : widget.file.size;
     return Dialog(
       backgroundColor: _fileSurface,

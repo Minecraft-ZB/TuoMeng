@@ -60,11 +60,11 @@ if ($env:GITHUB_ACTIONS -eq 'true' -and (Test-Path -LiteralPath (Join-Path $absS
 }
 
 function Find-InnoSetupCompiler {
+  $candidates = @()
   $cmd = Get-Command "iscc" -ErrorAction SilentlyContinue
   if ($null -ne $cmd -and -not [string]::IsNullOrWhiteSpace($cmd.Source)) {
-    return $cmd.Source
+    $candidates += $cmd.Source
   }
-  $candidates = @()
   if (-not [string]::IsNullOrWhiteSpace(${env:ProgramFiles(x86)})) {
     $candidates += (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe")
   }
@@ -75,7 +75,10 @@ function Find-InnoSetupCompiler {
     $candidates += (Join-Path $env:LOCALAPPDATA "Programs\Inno Setup 6\ISCC.exe")
   }
   foreach ($candidate in $candidates) {
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+    if (-not (Test-Path -LiteralPath $candidate -PathType Leaf)) { continue }
+    # PATH may still point to an older installation after a runner upgrade.
+    $language = Join-Path (Split-Path -Parent $candidate) "Languages\ChineseSimplified.isl"
+    if (Test-Path -LiteralPath $language -PathType Leaf) {
       return $candidate
     }
   }
@@ -86,7 +89,7 @@ $isccPath = Find-InnoSetupCompiler
 $issPath = Join-Path $PSScriptRoot "tuomeng.iss"
 
 if ($null -eq $isccPath) {
-  throw "Inno Setup compiler (iscc) is required to build the Windows installer."
+  throw "Inno Setup compiler with Languages\ChineseSimplified.isl is required. Install Inno Setup 6.5 or newer with translations."
 }
 
 Write-Host "[package-windows] Compiling Inno Setup installer via ISCC..."

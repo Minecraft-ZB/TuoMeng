@@ -188,6 +188,39 @@ void main() {
       expect(api.actions, isEmpty);
     },
   );
+  testWidgets('former member can only be blocked, not promoted or moved',(tester) async {
+    await mount(tester);
+    await tap(tester,find.byTooltip('成员与来访记录'));
+    await tap(tester,find.text('已离开 · 1'));
+    await tap(tester,find.byTooltip('管理 离开的人'));
+    expect(find.text('设为管理员'),findsNothing);
+    expect(find.text('转让房主'),findsNothing);
+    expect(find.text('移出服务器'),findsNothing);
+    await tap(tester,find.text('拉黑此账号'));
+    expect(api.actions,isEmpty);
+    await tap(tester,find.text('拉黑'));
+    expect(api.actions.single,containsPair('userId','old'));
+    expect(api.actions.single,containsPair('action','block'));
+    expect(api.actions.single,containsPair('enabled',true));
+  });
+  testWidgets('timed mute uses a duration, ownership needs exact name',(tester) async {
+    await mount(tester);
+    await tap(tester,find.byTooltip('管理 小雨'));
+    await tap(tester,find.text('文字禁言 15 分钟'));
+    expect(api.actions.single,containsPair('action','textMute'));
+    expect(api.actions.single,containsPair('minutes',15));
+    await tap(tester,find.byTooltip('管理 小雨'));
+    await tap(tester,find.text('转让房主'));
+    final name=find.byKey(const Key('ownership_name'));
+    await tester.enterText(name,'错误名称');
+    await tester.pumpAndSettle();
+    expect(tester.widget<FilledButton>(submit).onPressed,isNull);
+    await tester.enterText(name,'青柠小队');
+    await tester.pumpAndSettle();
+    await tap(tester,submit);
+    expect(api.actions.last,containsPair('action','transferOwner'));
+    expect(api.actions.last,containsPair('confirmName','青柠小队'));
+  });
   testWidgets(
     'desktop defaults to text, TS ID and cumulative count, history visible to managers',
     (tester) async {

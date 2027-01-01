@@ -2,6 +2,7 @@
 #define RUNNER_PLAYBACK_SUPPRESSION_H_
 
 #include <string>
+#include <cstdint>
 
 struct IMMDevice;
 
@@ -25,7 +26,13 @@ const char* PlaybackSuppressionStatus();
 void StopPlaybackSuppression();
 void ResetPlaybackAnalysis();
 // True only for confirmed far-end-only echo. Do not boost that residue.
+#ifdef TUOMENG_USE_APM
+struct PlaybackPipeline;
+bool ProcessPlaybackFrame(PlaybackPipeline& pipeline, float* samples,
+                          int64_t tick, bool* got_reference = nullptr);
+#else
 bool SuppressPlayback(int frames, int capacity, float* samples);
+#endif
 
 }  // namespace tuomeng
 

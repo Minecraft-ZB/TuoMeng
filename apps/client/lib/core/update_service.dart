@@ -10,6 +10,8 @@ import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path/path.dart' as p;
 
 import '../platform/platform_bridge.dart';
+import '../platform/update_preflight.dart';
+import 'installer_transfer.dart';
 import 'models.dart';
 
 /// 编译期可注入的更新签名公钥（32 字节原始 Ed25519 公钥标准 Base64）与更新渠道。
@@ -63,6 +65,12 @@ class UpdateStateSnapshot {
   bool get hasAvailableUpdate =>
       availableRelease != null &&
       availableRelease!.buildNumber > currentBuildNumber;
+
+  bool get requiresUpdate => hasAvailableUpdate &&
+      (availableRelease!.mandatory || currentBuildNumber < availableRelease!.minSupportedBuild);
+
+  bool shouldPrompt(int dismissedBuild) =>
+      hasAvailableUpdate && (requiresUpdate || availableRelease!.buildNumber > dismissedBuild);
 
   UpdateStateSnapshot copyWith({
     UpdateCheckPhase? phase,
@@ -252,8 +260,7 @@ class TuoMengUpdateService extends ChangeNotifier {
       if (!await file.exists()) {
         return (ok: false, error: '安装包临时文件不存在');
       }
-      final bytes = await file.readAsBytes();
-      final actualSha = computeSha256Hex(bytes);
+      final actualSha = (await crypto.sha256.bind(file.openRead()).first).toString();
       final normalizedExpectedSha = expectedSha256Hex.trim().toLowerCase();
       if (normalizedExpectedSha.length != 64 ||
           actualSha != normalizedExpectedSha) {
@@ -261,8 +268,10 @@ class TuoMengUpdateService extends ChangeNotifier {
         return (ok: false, error: '安装包 SHA-256 校验不匹配，已自动删除并中止安装');
       }
 
+      // The v1 signature is over the original bytes. Preserve that contract
+      // for old packages. Never substitute a checksum for a file signature.
       final sigOk = await verifyEd25519Bytes(
-        data: bytes,
+        data: await file.readAsBytes(),
         signatureBase64: expectedSignatureBase64,
         publicKeyBase64: publicKeyBase64,
       );
@@ -670,55 +679,39 @@ class TuoMengUpdateService extends ChangeNotifier {
         await updatesDir.create(recursive: true);
       }
       final finalPath = p.join(updatesDir.path, filename);
-      downloadedFile = File('$finalPath.part');
-      await _safeDeleteFile(downloadedFile);
-      if (busy()) return pause();
-      final request = http.Request('GET', downloadUri)..followRedirects = false;
-      final streamed = await _http.send(request).timeout(_timeout);
-      if (streamed.statusCode != 200) {
-        await streamed.stream.listen(null).cancel();
-        _state = _state.copyWith(
-          phase: UpdateCheckPhase.error,
-          clearProgress: true,
-          message: '下载更新包失败（HTTP ${streamed.statusCode}），不影响正常使用',
-        );
-        _safeNotify();
-        return _state;
+      final cached = File(finalPath);
+      final preflight = _bridge is UpdatePreflight ? _bridge as UpdatePreflight : null;
+      final size = target.sizeBytes;
+      if (!RegExp(r'^[a-fA-F0-9]{64}$').hasMatch(expectedSha)) {
+        throw const FormatException('清单缺少正确的文件校验信息');
       }
-
-      final totalBytes = target.sizeBytes ?? streamed.contentLength ?? 0;
-      var receivedBytes = 0;
-      var lastPercent = 0;
-      final sink = downloadedFile.openWrite();
-      try {
-        await for (final chunk in streamed.stream.timeout(_timeout)) {
-          if (busy()) break;
-          receivedBytes += chunk.length;
-          if (totalBytes > 0 && receivedBytes > totalBytes) {
-            throw const FormatException('安装包大小不符');
-          }
-          sink.add(chunk);
-          if (totalBytes > 0 &&
-              receivedBytes * 100 ~/ totalBytes > lastPercent) {
-            lastPercent = receivedBytes * 100 ~/ totalBytes;
-            _state = _state.copyWith(
-              downloadProgress: (receivedBytes / totalBytes).clamp(0.0, 1.0),
-            );
-            _safeNotify();
-          }
+      if (preflight != null && size != null && size > 0) {
+        final free = await preflight.updateFreeBytes(updatesDir.path);
+        if (free != null && free < (size * (await cached.exists() ? 1.2 : 2.2)).ceil()) {
+          _state = _state.copyWith(
+            phase: UpdateCheckPhase.error, clearProgress: true,
+            message: '存储空间不足，请先腾出安装空间。当前通话不会中断。',
+          );
+          _safeNotify();
+          return _state;
         }
-      } finally {
-        await sink.flush();
-        await sink.close();
       }
-
-      if (busy()) {
-        await _safeDeleteFile(downloadedFile);
-        return pause();
-      }
-      if (receivedBytes == 0 ||
-          (totalBytes > 0 && receivedBytes != totalBytes)) {
-        throw const FormatException('安装包下载不完整');
+      if (await cached.exists() && (size == null || size == await cached.length())) {
+        downloadedFile = cached;
+      } else {
+        downloadedFile = File('$finalPath.$expectedSha.part');
+        final complete = await fetchInstaller(
+          client: _http, uri: downloadUri, timeout: _timeout, file: downloadedFile,
+          size: size, cancelled: busy,
+          progress: (value) {
+            _state = _state.copyWith(downloadProgress: value);
+            _safeNotify();
+          },
+        );
+        if (!complete) {
+          await _safeDeleteFile(downloadedFile);
+          return pause();
+        }
       }
 
       _state = _state.copyWith(
@@ -744,7 +737,27 @@ class TuoMengUpdateService extends ChangeNotifier {
         return _state;
       }
 
-      downloadedFile = await downloadedFile.rename(finalPath);
+      if (downloadedFile.path != finalPath) {
+        downloadedFile = await downloadedFile.rename(finalPath);
+      }
+      if (preflight != null && !busy()) {
+        final failure = await preflight.prepareVerifiedInstaller(finalPath);
+        if (failure != null) {
+          _state = _state.copyWith(
+            phase: UpdateCheckPhase.error, clearProgress: true,
+            verifiedInstallerPath: finalPath, message: failure,
+          );
+          _safeNotify();
+          return _state;
+        }
+        // Going to Android settings can take an arbitrary time. Re-read the
+        // digest of the signed bytes before disconnecting the original call.
+        if (_bridge.supportedUpdateKind == PlatformUpdateKind.androidApk &&
+            (await crypto.sha256.bind(downloadedFile.openRead()).first).toString() !=
+                expectedSha.toLowerCase()) {
+          throw const FormatException('授权期间安装包已变化');
+        }
+      }
       // 异步下载、校验或切换页面时随时可能开始连接。启动前最后再看一次。
       if (busy()) {
         await _safeDeleteFile(downloadedFile);
@@ -817,14 +830,19 @@ class TuoMengUpdateService extends ChangeNotifier {
       _safeNotify();
       if (exitAfterLaunch) _onExitForUpdate?.call();
       return _state;
-    } catch (_) {
-      if (downloadedFile != null) {
+    } catch (error) {
+      final resumable = downloadedFile != null &&
+          downloadedFile.path.endsWith('.part') && (target.sizeBytes ?? 0) > 0 &&
+          (error is SocketException || error is TimeoutException ||
+              error is http.ClientException || error is HttpException);
+      if (downloadedFile != null && !resumable) {
         await _safeDeleteFile(downloadedFile);
       }
       _state = _state.copyWith(
         phase: UpdateCheckPhase.error,
         clearProgress: true,
-        message: _state.phase == UpdateCheckPhase.installing
+        message: resumable ? '下载暂时中断。再次点击更新可继续下载。'
+            : _state.phase == UpdateCheckPhase.installing
             ? '无法启动安装程序，当前版本仍可使用。请重试。'
             : '下载或校验更新失败，已清理临时文件（不影响正常使用）',
       );

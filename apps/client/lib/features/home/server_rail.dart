@@ -3,6 +3,7 @@ import 'package:flutter/material.dart';
 import '../../core/lobby_controller.dart';
 import '../../core/portraits.dart';
 import '../dream_ui.dart';
+import 'server_order.dart';
 
 /// A stable mark for a server even if two teams share the same name.
 class ServerMark extends StatelessWidget {
@@ -80,7 +81,10 @@ class ServerRail extends StatelessWidget {
     required this.onSelect,
     required this.create,
     required this.join,
-    required this.settings,
+    required this.order,
+    required this.onMove,
+    required this.onFolder,
+    required this.onGroup,
     this.photoOf,
     this.small = false,
   });
@@ -88,7 +92,11 @@ class ServerRail extends StatelessWidget {
   final Portrait? Function(Space)? photoOf;
   final String? selected, connected;
   final ValueChanged<Space?> onSelect;
-  final VoidCallback create, join, settings;
+  final VoidCallback create, join;
+  final ServerOrder order;
+  final void Function(Space dragged,Space target) onMove;
+  final ValueChanged<String> onFolder;
+  final ValueChanged<Space> onGroup;
   final bool small;
   @override
   Widget build(BuildContext context) {
@@ -153,6 +161,36 @@ class ServerRail extends StatelessWidget {
       );
     }
 
+    Widget entry(Space space){
+      final active=space.id==selected;
+      final mark=ServerMark(space:space,photo:photoOf?.call(space),active:active,size:side);
+      return DragTarget<Space>(
+        key:ValueKey('rail_target_${space.id}'),
+        onWillAcceptWithDetails:(details)=>details.data.id!=space.id,
+        onAcceptWithDetails:(details)=>onMove(details.data,space),
+        builder:(ctx,candidates,_)=>AnimatedContainer(
+          duration:const Duration(milliseconds:110),
+          decoration:BoxDecoration(
+            border:Border(top:BorderSide(width:2,color:candidates.isEmpty?Colors.transparent:dreamMint)),
+          ),
+          child:GestureDetector(
+            onSecondaryTap:()=>onGroup(space),
+            child:LongPressDraggable<Space>(
+              data:space, delay:const Duration(milliseconds:310),
+              feedback:Material(color:Colors.transparent,child:mark),
+              childWhenDragging:Opacity(opacity:.28,child:mark),
+              child:item(
+                key: ValueKey('server_rail_${space.id}'),
+                title: [space.name, if(space.invite!=null)space.invite!, if(order.folder(space)!=null)order.folder(space)!].join(' · '),
+                active:active,live: space.id==connected,
+                tap:()=>onSelect(space),child:mark,
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+
     return Material(
       color: railBase,
       child: SizedBox(
@@ -191,22 +229,21 @@ class ServerRail extends StatelessWidget {
                       color: workspaceLine,
                       height: 14,
                     ),
-                    for (final s in spaces)
-                      item(
-                        key: ValueKey('server_rail_${s.id}'),
-                        title: s.invite == null
-                            ? s.name
-                            : '${s.name} · ${s.invite}',
-                        active: s.id == selected,
-                        live: s.id == connected,
-                        tap: () => onSelect(s),
-                        child: ServerMark(
-                          space: s,
-                          photo: photoOf?.call(s),
-                          active: s.id == selected,
-                          size: side,
+                    for(final (name,group) in order.groups(spaces))...[
+                      if(name!=null)
+                        item(
+                          key:ValueKey('rail_folder_$name'),title:'$name · ${group.length} 个服务器',
+                          active:order.collapsed(name) && group.any((s)=>s.id==selected),
+                          live:order.collapsed(name) && group.any((s)=>s.id==connected),
+                          tap:()=>onFolder(name),child:Column(mainAxisSize:MainAxisSize.min,children:[
+                            Icon(order.collapsed(name)?Icons.folder_rounded:Icons.folder_open_rounded,size:20,color:dreamLilac),
+                            Padding(padding:const EdgeInsets.symmetric(horizontal:5),child:Text(name,maxLines:1,overflow:TextOverflow.ellipsis,style:const TextStyle(fontSize:11,color:dreamLilac))),
+                          ]),
                         ),
-                      ),
+                      if(name==null || !order.collapsed(name))
+                        for(final space in group)entry(space),
+                      if(name!=null)const Divider(indent:15,endIndent:15,color:workspaceLine,height:10),
+                    ],
                     const SizedBox(height: 7),
                     Center(
                       child: PopupMenuButton<String>(
@@ -236,19 +273,6 @@ class ServerRail extends StatelessWidget {
                   ],
                 ),
               ),
-              if (box.maxHeight > 185)
-                Padding(
-                  padding: const EdgeInsets.only(bottom: 8),
-                  child: IconButton(
-                    onPressed: settings,
-                    tooltip: '设置与更新',
-                    icon: const Icon(
-                      Icons.settings_outlined,
-                      color: workspaceSubtle,
-                      size: 21,
-                    ),
-                  ),
-                ),
             ],
           ),
         ),

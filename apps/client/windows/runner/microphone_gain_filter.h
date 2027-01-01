@@ -1,13 +1,13 @@
 #ifndef RUNNER_MICROPHONE_GAIN_FILTER_H_
 #define RUNNER_MICROPHONE_GAIN_FILTER_H_
 
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 
 namespace tuomeng {
 
-// WebRTC m150 supplies 10 ms mono buffers in signed 16-bit PCM units, stored
-// as floats. Its capture post-processor exposes only the first channel.
+// WASAPI downmixes to mono PCM16 before the capture processor.
 class MicrophoneGainFilter {
  public:
   static constexpr bool Valid(int percent) {
@@ -17,7 +17,6 @@ class MicrophoneGainFilter {
   // Called from the platform thread. Never open or unmute an audio device.
   bool Set(int percent) {
     if (!Valid(percent)) return false;
-    if (percent != 100 && channels_.load() > 1) return false;
     percent_.store(percent);
     return true;
   }
@@ -29,10 +28,10 @@ class MicrophoneGainFilter {
     Reset();
   }
 
-  void Reset() { previous_ = -1.0f; }
+  void Reset() { previous_ = -1.0f; release_ = 2.0f; }
 
   void Process(int frames, int capacity, float* samples, bool far_only = false) {
-    if (channels_.load() != 1 || samples == nullptr || frames <= 0 ||
+    if (channels_.load() <= 0 || samples == nullptr || frames <= 0 ||
         frames > capacity) {
       return;
     }
@@ -60,11 +59,12 @@ class MicrophoneGainFilter {
         const float value = std::fabs(samples[i]);
         if (value > peak) peak = value;
       }
-      if (peak > 16383.5f) {
-        const float ceiling = 32767.0f / peak;
-        if (target > ceiling) target = ceiling;
-        if (start > ceiling) start = ceiling;
-      }
+      // Attack before the peak, then recover at most 0.6 dB per 10 ms.
+      // This prevents 50 Hz pumping on alternating loud and quiet blocks.
+      const float ceiling = peak > 16300.f ? 32600.f / peak : 2.f;
+      release_ = std::min(release_ * 1.07152f, ceiling);
+      if (target > release_) target = release_;
+      if (start > release_) start = release_;
     }
     const float step = (target - start) / static_cast<float>(frames);
     for (int i = 0; i < frames; ++i) {
@@ -83,6 +83,7 @@ class MicrophoneGainFilter {
   std::atomic<int> percent_{100};
   std::atomic<int> channels_{0};
   float previous_ = -1.0f;
+  float release_ = 2.0f;
 };
 
 }  // namespace tuomeng

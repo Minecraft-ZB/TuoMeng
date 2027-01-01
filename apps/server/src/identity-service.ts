@@ -247,8 +247,44 @@ export class IdentityService {
       JOIN identity_users u ON u.id = r.user_id
       WHERE r.code_hash = ? AND u.subject_hash IS NULL
     `).get(digest('recovery:' + code.slice(3)));
-    if (!row) throw Errors.unauthorized('恢复码无效或已更换，请检查后再试。');
-    return this.session({ id: String(row.id), nickname: String(row.nickname) });
+    if (!row) throw Errors.unauthorized('恢复码无效、已使用或已更换，请重新生成。');
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const consumed=this.db.prepare('DELETE FROM identity_recovery WHERE user_id=? AND code_hash=?').run(String(row.id),digest('recovery:' + code.slice(3)));
+      if(!consumed.changes)throw Errors.unauthorized('恢复码已使用');
+      const result=this.session({ id: String(row.id), nickname: String(row.nickname) });
+      this.db.exec('COMMIT');
+      return result;
+    } catch(e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+  }
+
+  sessions(token:string, remove?:unknown): {devices:{id:string,current:boolean,created:number}[]} {
+    const user=this.authenticate(token);
+    const current=digest(token);
+    const rows=this.db.prepare(`SELECT s.token_hash AS key,s.expires_at FROM identity_sessions s
+      WHERE user_id=? AND expires_at>? UNION ALL SELECT d.session_hash AS key,0 AS expires_at FROM identity_devices d
+      WHERE d.user_id=? AND NOT EXISTS (SELECT 1 FROM identity_sessions s WHERE s.token_hash=d.session_hash AND s.expires_at>?)`)
+      .all(user.id,this.now(),user.id,this.now());
+    const publicId=(key:string)=>digest('manage-device:'+key).slice(0,24);
+    if(remove!==undefined){
+      const revoke=rows.filter(r=>r.key!==current && (remove==='others'||publicId(String(r.key))===remove));
+      if(!revoke.length && remove!=='others')throw Errors.invalidInput('该设备的登录已变化，请刷新');
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        for(const row of revoke){
+          this.db.prepare('DELETE FROM identity_sessions WHERE user_id=? AND token_hash=?').run(user.id,row.key!);
+          this.db.prepare('DELETE FROM identity_devices WHERE user_id=? AND session_hash=?').run(user.id,row.key!);
+        }
+        this.db.prepare('DELETE FROM identity_recovery WHERE user_id=?').run(user.id);
+        this.db.exec('COMMIT');
+      }catch(e){this.db.exec('ROLLBACK');throw e;}
+      return this.sessions(token) as {devices:{id:string,current:boolean,created:number}[]};
+    }
+    return {devices: rows.map(r=>({id:publicId(String(r.key)),current:r.key===current,
+        created:r.expires_at?Number(r.expires_at)-SESSION_TTL_MS:0}))};
   }
 
   authenticate(token: string): UserIdentity {
@@ -267,7 +303,12 @@ export class IdentityService {
   }
 
   logout(token: string): void {
+    if (!/^(?:dk_)?[A-Za-z0-9_-]{43}$/.test(token)) return;
     const hash = digest(token);
+    if (!this.db.prepare(`
+      SELECT 1 FROM identity_sessions WHERE token_hash = ?
+      UNION ALL SELECT 1 FROM identity_devices WHERE device_hash = ? OR session_hash = ? LIMIT 1
+    `).get(hash, hash, hash)) return;
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const device = this.db.prepare(

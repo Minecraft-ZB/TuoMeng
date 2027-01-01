@@ -224,7 +224,14 @@ class PttKeyBinding {
     }
     return PttKeyBinding(
       virtualKeyCode: vkCode,
-      displayName: 'VK 0x${vkCode.toRadixString(16).toUpperCase()}',
+      displayName: switch (vkCode) {
+        >=0x41 && <=0x5A || >=0x30 && <=0x39 => '${String.fromCharCode(vkCode)} 键',
+        >=0x70 && <=0x87 => 'F${vkCode-0x6f}',
+        >=0x60 && <=0x69 => '小键盘 ${vkCode-0x60}',
+        0x20=>'空格', 0x04=>'鼠标中键',0xA3=>'右 Ctrl',0xA0=>'左 Shift',0xA1=>'右 Shift',
+        0x25=>'←',0x26=>'↑',0x27=>'→',0x28=>'↓',
+        _=>'VK 0x${vkCode.toRadixString(16).toUpperCase()}',
+      },
     );
   }
 }
@@ -321,6 +328,7 @@ String sanitizeProfileId(String? raw) {
 /// - `lib/platform/android_platform.dart`：`android-dev` 维护
 /// - `lib/platform/ios_platform.dart`：`ios-dev` 维护
 abstract class PlatformBridge {
+  Future<void> finishTrayQuit() async {}
   /// 平台标识：`windows` / `android` / `ios` / `other`。
   String get platformName;
 

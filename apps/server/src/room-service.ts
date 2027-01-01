@@ -1,3 +1,4 @@
+import { VoicePresence } from './voice-presence.js';
 import type { ServerConfig } from './config.js';
 import { Errors, isAppError } from './errors.js';
 import type { LiveKitGateway } from './livekit.js';
@@ -23,6 +24,7 @@ export interface RoomMember {
   role: RoomRole;
   isHostMuted: boolean;
   textMuted?: boolean;
+  deafened?: boolean;
   pendingChannelId?: string;
   sessionExp?: number;
   joinedAt: string;
@@ -35,6 +37,7 @@ interface SpaceVoiceOptions {
   owner: boolean;
   voiceMuted: boolean;
   textMuted: boolean;
+  deafened?: boolean;
 }
 
 interface SpaceVoicePresence {
@@ -117,6 +120,7 @@ export interface RenewSessionResult {
 }
 
 export interface RoomStateMemberView {
+  actorId?: string;
   deviceKind?: VoiceDevice;
   participantId: string;
   nickname: string;
@@ -209,6 +213,7 @@ export class RoomService {
   private readonly transfers = new Map<string, { completion: Promise<void>; leaveRequested: boolean }>();
   private readonly inviteCodeToRoomId = new Map<string, string>();
   private readonly nowProvider: () => number;
+  private readonly presence: VoicePresence;
 
   constructor(
     config: ServerConfig,
@@ -223,6 +228,13 @@ export class RoomService {
     );
     this.metrics = new AnonymousMetricsTracker(config.maxMembersPerRoom);
     this.nowProvider = options.nowProvider ?? (() => Date.now());
+    this.presence = new VoicePresence(livekit,this.nowProvider);
+  }
+
+  public close() { this.presence.close(); }
+  public async checkPresence() {
+    this.pruneExpiredSpaceVoices();
+    await this.presence.sweep(this.rooms.values(),id=>this.transfers.has(id));
   }
 
   public getMetricsSnapshot(): AnonymousMetricsSnapshot {
@@ -369,7 +381,21 @@ export class RoomService {
     const active = this.rooms.get(result.roomId)?.members.get(result.participantId);
     if (!active) throw Errors.roomNotFound();
     delete active.pendingChannelId;
-    this.leaveSpaceVoice(spaceId, clientId, result.roomId);
+    try {
+      for(const oldRoom of [...this.rooms.values()]){
+        if (!oldRoom.spaceId || oldRoom.roomId===result.roomId) continue;
+        const prior=this.findMemberByClientId(oldRoom,clientId);
+        if (!prior)continue;
+        // Complete the old media removal before giving out a fresh ticket.
+        this.markReplaced(prior);
+        await this.detachMember(oldRoom,prior,true);
+        this.presence.retryRemoval(oldRoom.roomId,prior.participantId,3000);
+      }
+    }catch(e){
+      const destination = this.rooms.get(result.roomId);
+      if (destination?.members.get(result.participantId) === active) await this.detachMember(destination,active);
+      throw e;
+    }
     this.onVoiceChange?.(this.rooms.values());
     return { ...result, channelId };
   }
@@ -386,7 +412,7 @@ export class RoomService {
   private pruneExpiredSpaceVoices(spaceId?: string): void {
     const cutoff = Math.floor(this.nowProvider() / 1000) - this.config.sessionRenewGraceSeconds;
     for (const room of this.rooms.values()) {
-      if (!room.spaceId || (spaceId && room.spaceId !== spaceId)) continue;
+      if (spaceId && room.spaceId !== spaceId) continue;
       for (const member of room.members.values()) {
         if (member.sessionExp !== undefined && member.sessionExp < cutoff) {
           void this.detachMember(room, member).catch(() => {});
@@ -395,12 +421,13 @@ export class RoomService {
     }
   }
 
-  public spaceVoices(spaceId: string): Map<string, SpaceVoicePresence> {
+  public spaceVoices(spaceId: string, includeInactive=false): Map<string, SpaceVoicePresence> {
     this.pruneExpiredSpaceVoices(spaceId);
     const result = new Map<string, SpaceVoicePresence>();
     for (const room of this.rooms.values()) {
       if (room.spaceId !== spaceId || !room.channelId) continue;
       for (const member of room.members.values()) {
+        if(!includeInactive && !this.presence.visible(member)) continue;
         result.set(member.clientId, {
           channelId: room.channelId,
           ...(member.deviceKind ? { deviceKind: member.deviceKind } : {}),
@@ -430,7 +457,7 @@ export class RoomService {
   }
 
   public requestMove(spaceId: string, clientId: string, channelId: string): void {
-    const presence = this.spaceVoices(spaceId).get(clientId);
+    const presence = this.spaceVoices(spaceId,true).get(clientId);
     if (!presence) throw Errors.invalidInput('成员当前不在语音频道');
     const source = this.findSpaceRoom(spaceId, presence.channelId)!;
     const member = source.members.get(presence.participantId)!;
@@ -449,17 +476,18 @@ export class RoomService {
   }
 
   public async updateSpaceMute(
-    spaceId: string, clientId: string, voiceMuted: boolean, textMuted: boolean,
+    spaceId: string, clientId: string, voiceMuted: boolean, textMuted: boolean, deafened = false,
   ): Promise<void> {
-    const presence = this.spaceVoices(spaceId).get(clientId);
+    const presence = this.spaceVoices(spaceId,true).get(clientId);
     if (!presence) return;
     const room = this.findSpaceRoom(spaceId, presence.channelId)!;
     const member = room.members.get(presence.participantId)!;
-    if (member.isHostMuted === voiceMuted && member.textMuted === textMuted) return;
+    if (member.isHostMuted === voiceMuted && member.textMuted === textMuted && !!member.deafened === deafened) return;
     member.isHostMuted = voiceMuted;
     member.textMuted = textMuted;
+    member.deafened = deafened;
     try {
-      await this.livekit.setParticipantHostMuted(room.roomId, member.participantId, voiceMuted, textMuted);
+      await this.livekit.setParticipantHostMuted(room.roomId, member.participantId, voiceMuted, textMuted, deafened);
     } catch (error) {
       // A partially applied media grant must not survive a failed change.
       if (room.members.get(member.participantId) === member) await this.detachMember(room, member);
@@ -495,6 +523,7 @@ export class RoomService {
       role: !options || options.owner ? 'host' : 'member',
       isHostMuted: options?.voiceMuted ?? false,
       textMuted: options?.textMuted,
+      deafened: options?.deafened,
       joinedAt: nowIso,
       joinedSeq: 1,
     };
@@ -527,10 +556,12 @@ export class RoomService {
       role: firstMember.role,
       isHostMuted: firstMember.isHostMuted,
       textMuted: firstMember.textMuted,
+      deafened: firstMember.deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
-    if (spaceId) firstMember.sessionExp = session.exp;
+    firstMember.sessionExp = session.exp;
+    this.presence.touch(firstMember);
     this.rooms.set(roomId, room);
     if (inviteCode) this.inviteCodeToRoomId.set(inviteCode, roomId);
     this.metrics.recordUserSeen(clientId);
@@ -617,6 +648,7 @@ export class RoomService {
         nickname,
         isHostMuted: options.voiceMuted,
         textMuted: options.textMuted,
+      deafened: options.deafened,
       };
     } else if (existingMember) {
       if (!room.members.has(existingMember.participantId)) throw Errors.roomNotFound();
@@ -631,6 +663,7 @@ export class RoomService {
         role: options?.owner ? 'host' : 'member',
         isHostMuted: options?.voiceMuted ?? false,
         textMuted: options?.textMuted,
+      deafened: options?.deafened,
         joinedAt: new Date(this.nowProvider()).toISOString(),
         joinedSeq: room.nextJoinSeq,
       };
@@ -653,6 +686,7 @@ export class RoomService {
       role: member.role,
       isHostMuted: member.isHostMuted,
       textMuted: member.textMuted,
+      deafened: member.deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
@@ -688,14 +722,13 @@ export class RoomService {
         room.members.delete(existingMember.participantId);
         // A previous join may still be completing the media handshake. Sweep
         // that old, unrepeatable identity once more after it settles.
-        const retry = setTimeout(() => {
-          void this.livekit.removeParticipant(room.roomId, existingMember.participantId).catch(() => {});
-        }, 3000);
-        retry.unref();
+        this.presence.retryRemoval(room.roomId,existingMember.participantId,3000);
       }
       member.sessionExp = session.exp;
       room.members.set(member.participantId, member);
     }
+    member.sessionExp=session.exp;
+    this.presence.touch(member);
     this.metrics.recordUserSeen(clientId);
     this.syncMetrics(!options);
 
@@ -745,7 +778,7 @@ export class RoomService {
     const pending = this.transfers.get(member.participantId);
     if (pending) await pending.completion.catch(() => {});
     recheck();
-    const { isHostMuted, textMuted } = member;
+    const { isHostMuted, textMuted, deafened } = member;
     const session = signSessionToken(
       { sub: member.participantId, roomId: room.roomId, clientId: member.clientId, role: member.role },
       this.config.sessionSigningSecret,
@@ -759,18 +792,19 @@ export class RoomService {
       nickname: member.nickname,
       role: member.role,
       isHostMuted,
-      textMuted,
+      textMuted, deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
 
     const current = this.transfers.get(member.participantId);
     if (current) await current.completion.catch(() => {});
     recheck();
-    if (isHostMuted !== member.isHostMuted || textMuted !== member.textMuted) {
+    if (isHostMuted !== member.isHostMuted || textMuted !== member.textMuted || deafened !== member.deafened) {
       throw Errors.livekitUnavailable('语音权限刚刚改变，请重新连接');
     }
+    member.sessionExp = session.exp;
+    this.presence.touch(member);
     if (room.spaceId) {
-      member.sessionExp = session.exp;
       this.onVoiceChange?.(this.rooms.values());
     }
     return {
@@ -807,10 +841,13 @@ export class RoomService {
     const { room, member } = this.authenticateRoomMember(bearerToken, roomId, 0);
     if (room.spaceId) this.pruneExpiredSpaceVoices(room.spaceId);
 
+    this.presence.touch(member);
     const members: RoomStateMemberView[] = Array.from(room.members.values())
+      .filter(m=>this.presence.visible(m))
       .sort((a, b) => a.joinedSeq - b.joinedSeq)
       .map((m) => ({
         participantId: m.participantId,
+        ...(room.spaceId ? {actorId: m.clientId} : {}),
         nickname: m.nickname,
         ...(m.deviceKind ? { deviceKind: m.deviceKind } : {}),
         role: m.role,
@@ -858,12 +895,19 @@ export class RoomService {
     this.replaced.set(member.participantId, (member.sessionExp ?? now) + this.config.sessionRenewGraceSeconds);
   }
 
+  public async revokeAccountVoice(actorId:string) {
+    for (const room of this.rooms.values()) if (room.spaceId) {
+      const member=this.findMemberByClientId(room,actorId);
+      if (member)await this.detachMember(room,member,true);
+    }
+  }
+
   public async blockSpaceVoice(spaceId: string, clientId: string): Promise<void> {
-    const presence = this.spaceVoices(spaceId).get(clientId);
-    if (!presence) return;
-    const room = this.findSpaceRoom(spaceId, presence.channelId)!;
-    const member = room.members.get(presence.participantId)!;
-    await this.detachMember(room, member, true);
+    for(const room of this.rooms.values()){
+      if(room.spaceId!==spaceId) continue;
+      const member=this.findMemberByClientId(room,clientId);
+      if(member) await this.detachMember(room,member,true);
+    }
   }
 
   private async detachMember(room: RoomRecord, member: RoomMember, blocking = false): Promise<void> {
@@ -891,10 +935,7 @@ export class RoomService {
       if (blocking) {
         // Membership is already revoked. Never report an unconfirmed media
         // disconnection as successful, and only retry the old participant ID.
-        const retry = setTimeout(() => {
-          void this.livekit.removeParticipant(room.roomId, member.participantId).catch(() => {});
-        }, 2000);
-        retry.unref();
+        this.presence.retryRemoval(room.roomId,member.participantId,2000);
         if (closed) void this.livekit.deleteRoom(room.roomId).catch(() => {});
         throw Errors.livekitUnavailable('已撤回此账号的频道权限，但还没确认语音断开，正在重试');
       }
@@ -909,6 +950,7 @@ export class RoomService {
     locked: unknown,
   ): { ok: true; isLocked: boolean } {
     const { room } = this.authenticateHost(bearerToken, roomId);
+    if (room.spaceId) throw Errors.invalidInput('请使用频道设置管理服务器频道');
     if (typeof locked !== 'boolean') {
       throw Errors.invalidInput('locked 字段必须为布尔值');
     }
@@ -960,6 +1002,7 @@ export class RoomService {
     targetParticipantId: unknown,
   ): Promise<{ ok: true }> {
     const { room, host } = this.authenticateHost(bearerToken, roomId);
+    if (room.spaceId) throw Errors.invalidInput('请使用服务器成员管理');
     if (typeof targetParticipantId !== 'string' || !targetParticipantId.trim()) {
       throw Errors.invalidInput('targetParticipantId 不能为空');
     }

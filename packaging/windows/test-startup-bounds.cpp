@@ -19,4 +19,21 @@ static_assert(small.width == 1024 && small.height == 688);
 constexpr auto fallback = CenteredWindowBounds(0, 0, 1200, 800, 1120, 740, 0);
 static_assert(fallback.x == 40 && fallback.y == 30);
 
+constexpr SavedPlacement previous{{-2240, 70, 1120, 740}, 96, 1};
+static_assert(ValidPlacement(previous));
+static_assert(OnWorkArea(previous.normal, -2560, 0, 0, 1400));
+static_assert(!OnWorkArea(previous.normal, 0, 0, 1920, 1040));
+static_assert(!ValidPlacement({{-32000, -32000, 800, 520}, 96, 0}));
+static_assert(!ValidPlacement({{0, 0, 800, 520}, 0, 1}));
+constexpr auto mixed = FitPlacement(previous, -2560, 0, 0, 1400, 144);
+static_assert(mixed.x == -2240 && mixed.y == 70 && mixed.width == 1680);
+constexpr auto scaled = FitPlacement({{100, 120, 770, 570}, 96, 0},
+                                     0, 0, 1920, 990, 192);
+static_assert(scaled.height == 990 && scaled.y == 0);
+static_assert(scaled.width == 1540 && scaled.x == 100);
+constexpr auto minimum = FitPlacement({{200, 150, 300, 220}, 96, 0},
+                                      0, 0, 1920, 990, 192);
+static_assert(minimum.width == 1360 && minimum.height == 920);
+static_assert(minimum.y == 70);
+
 int main() { return 0; }

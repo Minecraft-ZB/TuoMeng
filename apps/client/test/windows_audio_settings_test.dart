@@ -247,7 +247,7 @@ void main() {
     await tester.tap(find.text('开始测试'));
     await tester.pump();
     expect(calls.firstWhere((c) => c.method == 'startEchoTest').arguments,
-        {'input':'usb', 'output':'bt', 'mode':'auto'});
+        {'input':'usb', 'output':'bt', 'mode':'auto', 'flags':7, 'gain':100});
     expect(find.textContaining('现在跟着说'), findsOneWidget);
     stage = 'ready';
     await tester.pump(const Duration(milliseconds: 200));
@@ -377,6 +377,12 @@ void main() {
       );
       await tester.pump();
       expect(find.text('蓝牙音箱 · 已识别回声'), findsOneWidget);
+      expect(find.textContaining('回声延迟约 265 ms'), findsNothing);
+      final details = find.byKey(const Key('playback_details'));
+      await tester.ensureVisible(details);
+      await tester.pumpAndSettle();
+      await tester.tap(details);
+      await tester.pumpAndSettle();
       expect(find.textContaining('回声延迟约 265 ms'), findsOneWidget);
       expect(find.textContaining('整体压低 8 dB'), findsOneWidget);
       expect(find.textContaining('仅统计匹配时段的整体压低量'), findsOneWidget);

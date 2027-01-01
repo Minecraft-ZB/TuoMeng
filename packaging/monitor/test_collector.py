@@ -41,6 +41,11 @@ class ParseTests(unittest.TestCase):
             self.assertEqual(event["data"][key], expected)
         self.assertNotIn("raw-", json.dumps(event))
 
+    def test_same_warning_in_same_millisecond_is_once(self):
+        first = log()
+        self.assertEqual(collector.parse_event(first)['key'],
+                         collector.parse_event(first.replace('file.go:20', 'file.go:21'))['key'])
+
     def test_disconnect_and_unrecognized_messages(self):
         error = collector.parse_event(log(message="error reading data channel", level="ERROR"))
         self.assertEqual((error["kind"], error["level"]), ("media.disconnect", "error"))
@@ -94,7 +99,7 @@ class TailTests(unittest.TestCase):
         for i, command in enumerate(calls):
             args = command.args[0]
             self.assertEqual(args[0], "/usr/bin/docker")
-            self.assertEqual(args[-1], "tuomeng-gz-livekit-1")
+            self.assertEqual(args[-1], collector.CONTAINER)
             self.assertFalse(command.kwargs.get("shell", False))
             self.assertGreater(command.kwargs["timeout"], 0)
             if i % 2 == 0:

@@ -24,7 +24,11 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
     private val main = Handler(Looper.getMainLooper())
     // An old network's resolver may not observe Thread.interrupt immediately.
     private val worker = Executors.newFixedThreadPool(2)
-    private var job: Future<*>? = null
+    private val jobs = mutableListOf<Future<*>>()
+    private var prefix = ""
+    private var lastStatus = "system"
+    private var checking = false
+    private val resumeWaiters = mutableListOf<Runnable>()
     private var pending: MethodChannel.Result? = null
     private var service: String? = null
     private var generation = 0
@@ -53,13 +57,21 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
     }
 
     private fun configure(enabled: Boolean, host: String?, basePath: String?, result: MethodChannel.Result) {
-        stop()
-        if (!enabled) return result.success(mapOf("mode" to "system"))
-        // The Dart side supplies only its compiled release endpoint, never an invite.
         val name = host?.lowercase()
-        if (manager == null || name == null || !validHost(name) || basePath?.trimEnd('/') != BASE_PATH ||
-            (service != null && service != name)) return result.success(mapOf("mode" to "fallback"))
+        val path = basePath.orEmpty().trimEnd('/')
+        if (!enabled || manager == null || name == null || !validHost(name) ||
+            !validServicePath(path)) {
+            stop()
+            return result.success(mapOf("mode" to if (enabled) "fallback" else "system"))
+        }
+        if (service == name && prefix == path && observers.isNotEmpty()) {
+            // Keep working sockets and passive observers intact across joins.
+            resumed { result.success(report(if (checking) "checking" else lastStatus)) }
+            return
+        }
+        stop()
         service = name
+        prefix = path
         pending = result
         // Capability changes may reschedule individual probes, but must not
         // extend the initial Flutter startup wait.
@@ -90,7 +102,22 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
 
     // The process may survive a trip to VPN settings or a task restart.
     // Always check the live default; never infer a VPN from adapter names.
-    fun resumed() {
+    fun resumed(ready: () -> Unit) {
+        recheckDefault()
+        if (!checking) {
+            ready()
+            return
+        }
+        val once = object : Runnable {
+            override fun run() {
+                if (resumeWaiters.remove(this)) ready()
+            }
+        }
+        resumeWaiters += once
+        main.postDelayed(once, 1_500)
+    }
+
+    private fun recheckDefault() {
         val cm = manager ?: return
         if (observers.isEmpty()) return
         try {
@@ -181,6 +208,7 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
         }
         if (vpn == null) return finish("system")
         if (vpn in blocked) return finish("fallback")
+        checking = true
         if (bound == null && pending == null) {
             channel.invokeMethod("routeChanged", mapOf("mode" to "checking"))
         }
@@ -203,62 +231,86 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
             }
         }
         val ticket = attempt
-        job = worker.submit {
-            val selected = candidates.firstOrNull { !Thread.currentThread().isInterrupted && reachable(it, host) }
-            val gateway = try {
-                selected?.getAllByName(host)?.filterIsInstance<Inet4Address>()?.firstOrNull()?.hostAddress
-            } catch (_: Exception) {
-                null
-            }
-            main.post {
-                if (ticket != attempt) return@post
-                val active = vpn
-                if (selected == null || active == null || manager == null) {
-                    fallback()
-                    return@post
+        val path = prefix
+        val options = candidates.take(3)
+        var remaining = options.size
+        for ((index, selected) in options.withIndex()) {
+            jobs += worker.submit {
+                if (index > 0) Thread.sleep(index * 90L)
+                val ok = !Thread.currentThread().isInterrupted && reachable(selected, host, path)
+                val gateway = if (!ok) null else try {
+                    selected.getAllByName(host).filterIsInstance<Inet4Address>().firstOrNull()?.hostAddress
+                } catch (_: Exception) {
+                    null
                 }
-                // Revalidate across the asynchronous HTTPS request. Android's
-                // VPN policy and network permissions always have the final say.
-                try {
-                    val caps = manager.getNetworkCapabilities(selected)
-                    if (selected in blocked || active in blocked || selected !in routes ||
-                        caps == null || rank(caps) == null || manager.activeNetwork != active ||
-                        !manager.bindProcessToNetwork(selected)) {
-                        fallback()
-                    } else {
-                        bound = selected
-                        if (manager.boundNetworkForProcess != selected) return@post fallback()
-                        val local = manager.getLinkProperties(selected)?.linkAddresses
-                            ?.map { it.address }?.filterIsInstance<Inet4Address>()?.firstOrNull()?.hostAddress
-                        candidate = if (local != null && gateway != null) {
-                            mapOf("local" to local, "gateway" to gateway)
-                        } else null
-                        finish("physical")
+                main.post {
+                    if (ticket != attempt) return@post
+                    val active = vpn
+                    remaining--
+                    if (ok && active != null && manager != null) {
+                        try {
+                            val caps = manager.getNetworkCapabilities(selected)
+                            if (selected !in blocked && active !in blocked && selected in routes &&
+                                caps != null && rank(caps) != null && manager.activeNetwork == active &&
+                                manager.bindProcessToNetwork(selected)) {
+                                bound = selected
+                                if (manager.boundNetworkForProcess != selected) return@post fallback()
+                                val local = address(selected)
+                                candidate = if (local != null && gateway != null) {
+                                    mapOf("local" to local, "gateway" to gateway)
+                                } else null
+                                return@post finish("physical")
+                            }
+                        } catch (_: RuntimeException) {
+                            // A concurrent network change can invalidate one candidate.
+                        }
                     }
-                } catch (_: RuntimeException) {
-                    fallback()
+                    if (remaining == 0) fallback()
                 }
             }
         }
     }
 
+    private fun address(network: Network): String? = runCatching {
+        manager?.getLinkProperties(network)?.linkAddresses?.map { it.address }
+            ?.filterIsInstance<Inet4Address>()?.firstOrNull()?.hostAddress
+    }.getOrNull()
+
     private fun cancelProbe() {
         attempt++
         main.removeCallbacks(evaluate)
         main.removeCallbacks(timeout)
-        job?.cancel(true)
-        job = null
+        jobs.forEach { it.cancel(true) }
+        jobs.clear()
+    }
+
+    private fun report(status: String): Map<String, String> {
+        val report = mutableMapOf("mode" to status)
+        if (status == "physical") candidate?.let { report.putAll(it) }
+        if (status == "system" && vpn == null) {
+            val current = defaultNetwork
+            if (current != null && current !in blocked &&
+                runCatching { manager?.getNetworkCapabilities(current)?.let(::rank) }.getOrNull() != null) {
+                address(current)?.let { report["systemLocal"] = it }
+            }
+        }
+        return report
     }
 
     private fun finish(status: String) {
+        checking = false
+        lastStatus = status
         main.removeCallbacks(startupDeadline)
         cancelProbe()
         val result = pending
         pending = null
-        val report = mutableMapOf("mode" to status)
-        if (status == "physical") candidate?.let { report.putAll(it) }
+        val report = report(status)
         if (result != null) result.success(report)
         else if (observers.isNotEmpty()) channel.invokeMethod("routeChanged", report)
+        resumeWaiters.toList().forEach {
+            main.removeCallbacks(it)
+            it.run()
+        }
     }
 
     private fun unbind() {
@@ -299,7 +351,10 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
     }
 
     companion object {
-        private const val BASE_PATH = "/dreamlink"
+        internal fun validServicePath(path: String) = path.isEmpty() ||
+            (path.startsWith('/') && path.drop(1).split('/').all {
+                it.isNotEmpty() && it != "." && it != ".." && it.matches(Regex("[A-Za-z0-9._~-]+"))
+            })
         private val hostname = Regex("""(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}""")
         internal fun validHost(name: String) = name.length <= 253 && hostname.matches(name) &&
             !name.endsWith(".local") && !name.endsWith(".localhost")
@@ -320,14 +375,14 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
             }
         }
 
-        private fun reachable(network: Network, host: String): Boolean {
+        private fun reachable(network: Network, host: String, prefix: String): Boolean {
             var connection: HttpsURLConnection? = null
             return try {
-                val url = URL("https", host, 443, "$BASE_PATH/api/v1/auth/options")
+                val url = URL("https", host, 443, "$prefix/api/v1/auth/options")
                 val https = network.openConnection(url) as HttpsURLConnection
                 connection = https
-                https.connectTimeout = 800
-                https.readTimeout = 800
+                https.connectTimeout = 1150
+                https.readTimeout = 950
                 https.instanceFollowRedirects = false
                 https.useCaches = false
                 if (https.responseCode != 200) return false

@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { statfsSync } from 'node:fs';
 import type { DatabaseSync } from 'node:sqlite';
 import type { IncomingMessage } from 'node:http';
+import { AttachmentStorage } from './attachment-storage.js';
 import { Errors } from './errors.js';
 
 export const partBytes = 512 * 1024;
@@ -61,9 +62,9 @@ export interface Transfer {
   nonblank: number;
 }
 
-// Only a committed space_files row makes an upload readable. Parts stay in
-// the same SQLite backup and follow the file on message/channel deletion.
+// Old BLOBs and new block manifests can coexist in the same transfer.
 export class ChatParts {
+  readonly storage: AttachmentStorage;
   private lastSweep = 0;
   constructor(private db: DatabaseSync) {
     db.exec(`
@@ -81,6 +82,8 @@ export class ChatParts {
       CREATE TRIGGER IF NOT EXISTS remove_file_parts AFTER DELETE ON space_files
         BEGIN DELETE FROM space_transfers WHERE id = OLD.id; END;
     `);
+    this.storage = new AttachmentStorage(db);
+    db.exec(`CREATE TABLE IF NOT EXISTS space_upload_receipts (actor TEXT NOT NULL, key TEXT NOT NULL, transfer TEXT NOT NULL REFERENCES space_transfers(id) ON DELETE CASCADE, PRIMARY KEY(actor,key)) STRICT, WITHOUT ROWID`);
     this.sweep();
   }
 
@@ -114,7 +117,7 @@ export class ChatParts {
     };
   }
 
-  put(t: Transfer, data: Buffer) {
+  async put(t: Transfer, data: Buffer, check: () => unknown) {
     reserveSpace(this.db, data.length);
     const next = t.received + data.length;
     if (!data.length || (t.total && next > t.total)) throw Errors.invalidInput('文件长度发生变化');
@@ -129,13 +132,15 @@ export class ChatParts {
       if (text.trim()) t.nonblank = 1;
       if (!t.received) t.preview = text.slice(0, 512).replace(/[\uD800-\uDBFF]$/, '');
     }
+    const hash = await this.storage.stage(data);
+    check();
     this.db.exec('BEGIN IMMEDIATE');
     try {
       const change = this.db.prepare(`UPDATE space_transfers SET mime=?, received=?, preview=?, nonblank=?, touched=?
         WHERE id=? AND received=? AND touched IS NOT NULL`)
         .run(t.mime, next, t.preview, t.nonblank, Date.now(), t.id, t.received);
       if (!change.changes) throw Errors.invalidInput('上传进度已变化，请重新发送');
-      this.db.prepare('INSERT INTO space_file_parts VALUES (?,?,?)').run(t.id, t.received, data);
+      this.storage.record(t.id,t.received,data,hash);
       this.db.exec('COMMIT');
       t.received = next;
     } catch (e) {
@@ -158,7 +163,19 @@ export class ChatParts {
       .run(t.id, t.received);
   }
 
-  get(id: string, offset: number): Uint8Array {
+  status(actor:string,space:string,channel:string,id:string) {
+    const row=this.db.prepare('SELECT received,total,touched FROM space_transfers WHERE actor=? AND space=? AND channel=? AND id=?')
+      .get(actor,space,channel,id);
+    if(!row)throw Errors.roomNotFound('找不到上传');
+    return {uploadId:id,received:Number(row.received),size:Number(row.total),complete:row.touched===null};
+  }
+  cancel(actor:string,space:string,channel:string,id:string) {
+    this.db.prepare('DELETE FROM space_transfers WHERE actor=? AND space=? AND channel=? AND id=? AND touched IS NOT NULL').run(actor,space,channel,id);
+  }
+
+  async get(id: string, offset: number): Promise<Uint8Array> {
+    const ref = this.db.prepare('SELECT digest,size FROM space_file_blocks WHERE transfer=? AND pos=?').get(id,offset);
+    if (ref) return this.storage.read(String(ref.digest),Number(ref.size));
     const data = this.db.prepare('SELECT content FROM space_file_parts WHERE transfer=? AND pos=?').get(id, offset)?.content;
     if (!(data instanceof Uint8Array) || !data.length) throw Errors.roomNotFound('附件不完整');
     return data;

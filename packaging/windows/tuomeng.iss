@@ -60,13 +60,21 @@ OutputBaseFilename={#AppNameEn}-{#AppVersion}-windows-x64-setup
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+ChangesAssociations=yes
 UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Languages]
-; Built-in Default.isl guarantees portability across clean CI runners (windows-latest)
-; while Inno Setup 6 Unicode natively renders Chinese AppName ("托梦").
-Name: "english"; MessagesFile: "compiler:Default.isl"
+; Official Simplified Chinese messages ship with Inno Setup 6.5 and newer.
+Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\tuomeng"; ValueType: string; ValueData: "URL:托梦邀请"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\tuomeng"; ValueType: string; ValueName: "URL Protocol"; ValueData: ""
+Root: HKCU; Subkey: "Software\Classes\tuomeng\DefaultIcon"; ValueType: string; ValueData: """{app}\{#AppExeName}"",0"
+Root: HKCU; Subkey: "Software\Classes\tuomeng\shell\open\command"; ValueType: string; ValueData: """{app}\{#AppExeName}"" ""%1"""
+; Uninstall cleans the optional startup preference. Installation never enables it.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "TuoMeng"; Flags: uninsdeletevalue
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
@@ -85,7 +93,35 @@ Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(
 Filename: "{app}\{#AppExeName}"; Flags: nowait; Check: IsAppUpdate
 
 [Code]
+function OpenProcess(Access: Cardinal; Inherit: Integer; ProcessId: Cardinal): THandle;
+  external 'OpenProcess@kernel32.dll stdcall';
+function WaitForSingleObject(Handle: THandle; Milliseconds: Cardinal): Cardinal;
+  external 'WaitForSingleObject@kernel32.dll stdcall';
+function CloseHandle(Handle: THandle): Integer;
+  external 'CloseHandle@kernel32.dll stdcall';
+
 function IsAppUpdate: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:TUOMENGUPDATE|0}') = '1');
+end;
+
+function InitializeSetup: Boolean;
+var
+  Client: THandle;
+  ProcessId: Integer;
+begin
+  Result := True;
+  if not IsAppUpdate then Exit;
+  ProcessId := StrToIntDef(ExpandConstant('{param:TUOMENGPID|0}'), 0);
+  if ProcessId <= 0 then Exit;
+  { Wait for orderly shutdown. Never terminate a process or take its handles. }
+  Client := OpenProcess($00100000, 0, ProcessId);
+  if Client = 0 then Exit;
+  try
+    Result := WaitForSingleObject(Client, 12000) = 0;
+    if not Result then
+      MsgBox('托梦尚未完全退出，请稍后再次点击更新。', mbError, MB_OK);
+  finally
+    CloseHandle(Client);
+  end;
 end;

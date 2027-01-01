@@ -43,11 +43,15 @@ void Timeline(int rate) {
     const float expected = b < 2 || (b >= 55 && b < 110)
         ? 0.0f : static_cast<float>(b - 1);
     for (int j = 0; j < 480; ++j) {
-      // Linear interpolation spans one source sample (three render ticks
-      // at 16 kHz). Neither startup nor a real gap blends in old samples.
-      const float tail = expected != 0 && b != 2 && b != 110 && rate != 48000 ?
-          std::max(0.0f, 1.0f - static_cast<float>(j * rate) / 48000.0f) : 0.0f;
-      assert(std::abs(block[j] - (expected - tail)) < 0.001f);
+      // Only a transition within an uninterrupted stream may span the
+      // finite impulse response. A reset must not blend stale samples.
+      const bool transition = expected != 0 && b != 2 && b != 110 &&
+          rate != 48000 && j * rate < 128 * 48000;
+      if (transition) {
+        assert(block[j] >= expected - 1.15f && block[j] <= expected + .15f);
+      } else {
+        assert(std::abs(block[j] - expected) < 0.001f);
+      }
     }
   }
   // A long capture stall must not replay a stale packet.

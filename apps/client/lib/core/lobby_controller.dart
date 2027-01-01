@@ -1,3 +1,4 @@
+import 'chat_cache.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -38,7 +39,12 @@ String resolveService(
   String stored, {
   required String platform,
   String packaged = const String.fromEnvironment('TUOMENG_DEFAULT_SERVER'),
+  String? confirmedEndpoint,
 }) {
+  if (confirmedEndpoint != null) {
+    final chosen = InviteLinkParser.normalizeServerUrl(confirmedEndpoint);
+    if (chosen != null && Uri.parse(chosen).scheme == 'https') return chosen;
+  }
   if (packaged.trim().isNotEmpty) {
     return InviteLinkParser.normalizeServerUrl(packaged) ?? '';
   }
@@ -236,7 +242,11 @@ class LobbyController extends ChangeNotifier {
   bool _disposed = false;
 
   bool get waiting => _poll != null;
+  // Invitations must never replace the built-in endpoint by themselves.
   bool get fixedService => packaged.trim().isNotEmpty || _portable != null;
+  String? get defaultService => _portable ?? InviteLinkParser.normalizeServerUrl(packaged);
+  String get _overrideKey => 'tuomeng.service.${sha256.convert(utf8.encode('${room.bridge.profileId}\n$defaultService'))}';
+  bool get usingCustomService => endpoint.isNotEmpty && endpoint != defaultService;
   String get _key {
     final id = sha256.convert(
       utf8.encode('${room.bridge.profileId}\n$endpoint'),
@@ -278,20 +288,28 @@ class LobbyController extends ChangeNotifier {
     if (platform == 'windows' && packaged.trim().isEmpty) {
       _portable = _portableService(executable ?? Platform.resolvedExecutable);
     }
-    endpoint =
-        _portable ??
-        resolveService(
-          room.settings.serverUrl,
-          platform: platform,
-          packaged: packaged,
-        );
+    String? explicit;
+    if (fixedService) {
+      try {
+        explicit = await vault.read(_overrideKey);
+      } on Exception catch (e) {
+        Diagnostics.event('account.session',{'phase':'failed','code':Diagnostics.code(e)},level:'warn');
+      }
+    }
+    endpoint = resolveService(
+      room.settings.serverUrl,
+      platform: platform,
+      packaged: _portable ?? packaged,
+      confirmedEndpoint: explicit,
+    );
+    if (_portable == '' && explicit == null) endpoint = '';
     await _loadLogin();
   });
 
   // A newly selected service is only persisted after a successful handshake.
   // Keep the target and invitation when retrying a temporary network failure.
   Future<void> retryConnection() =>
-      fixedService || endpoint.isEmpty ? start() : _run(_loadLogin);
+      endpoint.isEmpty ? start() : _run(_loadLogin);
 
   Future<void> _loadLogin() async {
     Diagnostics.instance?.unbind();
@@ -359,9 +377,10 @@ class LobbyController extends ChangeNotifier {
     if (_token != null) await _rememberLocal();
   }
 
-  Future<void> selectService(String value, {String? code}) => _run(() async {
+  Future<void> selectService(String value, {String? code, bool confirmed = false}) => _run(() async {
     final normalized = InviteLinkParser.normalizeServerUrl(value);
-    if (normalized == null || signedIn || fixedService) {
+    if (normalized == null || signedIn || (fixedService && !confirmed) ||
+        (confirmed && normalized != defaultService && Uri.parse(normalized).scheme != 'https')) {
       throw const ApiException(
         code: ApiErrorCode.invalidInput,
         message: '无法切换服务，请检查邀请链接。',
@@ -370,6 +389,14 @@ class LobbyController extends ChangeNotifier {
     endpoint = normalized;
     pendingCode = code;
     await _loadLogin();
+    if (confirmed && fixedService && ready) {
+      try {
+        await vault.write(_overrideKey, usingCustomService ? endpoint : null);
+      } on Exception catch (e) {
+        warning = '未能记住服务地址，下次启动请核对当前服务。';
+        Diagnostics.event('account.session', {'phase':'failed','code':Diagnostics.code(e)},level:'warn');
+      }
+    }
   });
 
   void cancelLogin() {
@@ -510,6 +537,11 @@ class LobbyController extends ChangeNotifier {
       rethrow;
     }
     return request();
+  }
+
+  Future<List<Map<String,dynamic>>> devices({String? remove}) async {
+    final result = await _accountRequest('auth/sessions',body:remove==null?null:{'remove':remove});
+    return (result['devices'] as List).cast<Map<String,dynamic>>();
   }
 
   Future<String?> rotateRecovery() async {
@@ -674,6 +706,7 @@ class LobbyController extends ChangeNotifier {
   }
 
   Future<void> _forget() async {
+    if(_userId!=null)unawaited(ChatCache.clear(ChatCache.owner(endpoint,_userId!)));
     Diagnostics.instance?.unbind();
     activeSpace = null;
     activeChannel = 'default';

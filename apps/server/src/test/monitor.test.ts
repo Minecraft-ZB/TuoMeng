@@ -1,11 +1,27 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { day, readEvents } from '../diagnostic-events.js';
+import { cleanData, day, readEvents } from '../diagnostic-events.js';
 import { mediaEvents } from '../monitor.js';
 import { monitorData } from '../monitor-query.js';
 import { MonitorStore, type Sample } from '../monitor-store.js';
 
 const now = Date.now();
+test('diagnostics accept known labels only and thin routine legacy samples', t => {
+  const store = new MonitorStore(':memory:');
+  t.after(() => store.close());
+  assert.deepEqual(cleanData({ reason:'DLR-' + 'TEST-'.repeat(7), route:'dk_local', phase:'connected' }), { phase:'connected' });
+  const events = batch(now - 60000, 0, 60);
+  events.forEach((e,i) => { e.at += i * 1000; });
+  for(let i=0;i<100;i++) {
+    const device = String(i).padStart(8,'0');
+    const user = 'test'+i;
+    const values = events.map(e=>({...e,device,user,unique:device+e.unique}));
+    assert.equal(store.ingestClient(values),2);
+    assert.equal(store.ingestClient(values.map(e => ({
+      ...e,kind:'api.request',data:{method:'GET',status:200,durationMs:5}
+    }))),0);
+  }
+});
 const current: Sample = {
   at: now,
   apiOk: true,

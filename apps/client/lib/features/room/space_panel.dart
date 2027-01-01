@@ -7,22 +7,18 @@ import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
+import '../space_join_id.dart';
 import 'channel_chat.dart';
 import 'latency.dart';
 import 'voice_avatar.dart';
+import 'voice_dock.dart';
 
-part 'space_forms.dart';
-part 'space_people.dart';
-part 'space_voice.dart';
-
-const _caption = TextStyle(fontSize: 12, color: starlight);
-const _accent = Color(0xff213c3c);
-
-void _notify(BuildContext context, String message) {
-  ScaffoldMessenger.of(context)
-    ..hideCurrentSnackBar()
-    ..showSnackBar(SnackBar(content: Text(message)));
-}
+import 'space_forms.dart';
+import 'space_people.dart';
+import 'space_voice.dart';
+import 'space_shared.dart';
+import 'member_actions.dart';
+export 'space_forms.dart' show confirmDeleteSpace;
 
 VoiceChannel? _channel(SpaceDetail data, String? id) =>
     data.channels.where((item) => item.id == id).firstOrNull;
@@ -35,11 +31,11 @@ Future<bool> authorizeVoiceChannel(
   VoiceChannel channel,
 ) async {
   if (!channel.allowed || channel.isText) {
-    _notify(context, channel.isText ? '文字频道不能加入语音' : '你的身份不能进入这个频道。');
+    showSpaceNotice(context, channel.isText ? '文字频道不能加入语音' : '你的身份不能进入这个频道。');
     return false;
   }
   if (channel.unlocked) return true;
-  final result = await _unlockChannel(context, client, channel);
+  final result = await unlockSpaceChannel(context, client, channel);
   final granted = result == null ? null : _channel(result, channel.id);
   return granted != null &&
       granted.allowed &&
@@ -57,6 +53,7 @@ class SpacePanelView extends StatefulWidget {
     this.call,
     this.rail,
     this.dock,
+    this.notices = const [],
     this.personal,
     this.onJoin,
     this.onHome,
@@ -72,6 +69,7 @@ class SpacePanelView extends StatefulWidget {
   });
   final Widget Function(bool small, VoidCallback? close)? rail;
   final Widget Function(bool compact)? dock;
+  final List<Widget> notices;
   final Widget? personal;
   final Future<void> Function(String)? onJoin, onServerAction;
   final VoidCallback? onHome;
@@ -93,6 +91,35 @@ class _SpacePanelState extends State<SpacePanelView> {
   final _frame = GlobalKey<ScaffoldState>();
   SpaceDetail? _data;
   Timer? _poll;
+  SpaceEvents? _events;
+  StreamSubscription<String>? _signals;
+  int _failedPolls = 0;
+  void _watch(){
+    _signals?.cancel();
+    _events?.dispose();
+    _events = client.listen();
+    _signals = _events!.changes.listen((signal){
+      if(!mounted)return;
+      widget.call?.setSpaceUpdates(signal!='offline');
+      if(signal=='ready' || signal=='space'){
+        unawaited(_refresh());
+        if(widget.call!=null)unawaited(widget.call!.refreshRoomState());
+      }
+      if(signal=='offline'||signal=='ready')_schedule();
+    });
+    unawaited(_events!.start());
+  }
+
+  void _schedule(){
+    _poll?.cancel();
+    if(!mounted)return;
+    final delay=_failedPolls>0 ? 2 << _failedPolls.clamp(1,5)
+        : _events?.connected==true?60:4;
+    _poll=Timer(Duration(seconds:delay),(){
+      if(_busy||_refreshing){_schedule();return;}
+      unawaited(_refresh());
+    });
+  }
   String? _selected, _problem;
   bool _busy = false, _refreshing = false;
   int _revision = 0;
@@ -101,22 +128,26 @@ class _SpacePanelState extends State<SpacePanelView> {
   @override
   void initState() {
     super.initState();
+    HardwareKeyboard.instance.addHandler(_searchShortcut);
     _selected = widget.initialChannel;
     unawaited(_refresh());
-    _poll = Timer.periodic(
-      const Duration(seconds: 4),
-      (_) => unawaited(_refresh()),
-    );
+    _schedule();
   }
 
   @override
   void dispose() {
+    HardwareKeyboard.instance.removeHandler(_searchShortcut);
     _searchField.dispose();
+    if(_events!=null)widget.call?.setSpaceUpdates(false);
     _poll?.cancel();
+    _signals?.cancel();
+    _events?.dispose();
     super.dispose();
   }
 
   void _apply(SpaceDetail data, {String? preferred}) {
+    _failedPolls=0;
+    if(data.events && _events==null)_watch();
     final current =
         _channel(data, preferred ?? _selected) ??
         _channel(data, widget.current) ??
@@ -149,6 +180,7 @@ class _SpacePanelState extends State<SpacePanelView> {
       }
     } catch (e) {
       if (!mounted || revision != _revision) return;
+      _failedPolls++;
       setState(() {
         _problem = spaceError(e);
         if (e is ApiException && [401, 403, 404].contains(e.statusCode)) {
@@ -166,6 +198,7 @@ class _SpacePanelState extends State<SpacePanelView> {
       }
     } finally {
       _refreshing = false;
+      _schedule();
     }
   }
 
@@ -187,7 +220,7 @@ class _SpacePanelState extends State<SpacePanelView> {
           : null;
       _apply(data, preferred: newChannel?.id);
     } catch (e) {
-      if (mounted) _notify(context, spaceError(e));
+      if (mounted) showSpaceNotice(context, spaceError(e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -198,7 +231,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     widget.onChat?.call(c.id);
     setState(() => _selected = c.id);
     if (c.allowed && !c.unlocked) {
-      unawaited(_action(() => _unlockChannel(context, client, c)));
+      unawaited(_action(() => unlockSpaceChannel(context, client, c)));
     }
   }
 
@@ -214,7 +247,7 @@ class _SpacePanelState extends State<SpacePanelView> {
       _apply(data);
       final target = _channel(data, channel.id);
       if (target == null) {
-        _notify(context, '频道已经删除');
+        showSpaceNotice(context, '频道已经删除');
         return;
       }
       if (!await authorizeVoiceChannel(context, client, target)) return;
@@ -222,7 +255,7 @@ class _SpacePanelState extends State<SpacePanelView> {
       // Access checks and password entry can outlive a device takeover.
       if (previousCall != widget.call ||
           generation != widget.call?.callGeneration) {
-        _notify(context, '通话已改变，请重新选择频道。');
+        showSpaceNotice(context, '通话已改变，请重新选择频道。');
         return;
       }
       if (widget.onJoin != null) {
@@ -231,7 +264,7 @@ class _SpacePanelState extends State<SpacePanelView> {
         Navigator.of(context).pop(target.id);
       }
     } catch (e) {
-      if (mounted) _notify(context, spaceError(e));
+      if (mounted) showSpaceNotice(context, spaceError(e));
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -241,14 +274,14 @@ class _SpacePanelState extends State<SpacePanelView> {
     _frame.currentState?.closeDrawer();
     unawaited(
       _action(
-        () => _editChannel(context, client, _data!, channel, kind),
+        () => editSpaceChannel(context, client, _data!, channel, kind),
         creating: channel == null,
       ),
     );
   }
 
   Future<void> _removeChannel(VoiceChannel channel) async {
-    if (!await _confirm(
+    if (!await confirmSpaceAction(
       context,
       '删除「${channel.name}」？',
       '频道中的消息和附件会被永久删除。有人通话时不能删除。有历史消息时仅房主能删除。',
@@ -266,7 +299,7 @@ class _SpacePanelState extends State<SpacePanelView> {
   Future<void> _deleteSpace(SpaceDetail data) async {
     if (!data.owner || _busy) return;
     if (data.channels.any((c) => c.people > 0) || widget.current != null) {
-      _notify(context, '还有人在通话，请等所有人离开语音频道后再删除。');
+      showSpaceNotice(context, '还有人在通话，请等所有人离开语音频道后再删除。');
       return;
     }
     _revision++;
@@ -288,55 +321,14 @@ class _SpacePanelState extends State<SpacePanelView> {
   Future<void> _copyId(String id) async {
     try {
       await Clipboard.setData(ClipboardData(text: id));
-      if (mounted) _notify(context, '已复制服务器加入 ID');
+      if (mounted) showSpaceNotice(context, '已复制服务器加入 ID');
     } catch (_) {
-      if (mounted) _notify(context, '没能复制加入 ID，请稍后重试。');
+      if (mounted) showSpaceNotice(context, '没能复制加入 ID，请稍后重试。');
     }
   }
 
-  Widget _joinId(String id, {bool mobile = false}) {
-    return Tooltip(
-      message: '复制服务器加入 ID',
-      child: Material(
-        color: _accent,
-        borderRadius: BorderRadius.circular(10),
-        child: InkWell(
-          key: const Key('space_join_id'),
-          onTap: () => _copyId(id),
-          borderRadius: BorderRadius.circular(10),
-          child: Container(
-            constraints: BoxConstraints(minHeight: mobile ? 44 : 0),
-            padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 7),
-            child: Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                const Text(
-                  '加入 ID',
-                  style: TextStyle(fontSize: 12, color: dreamMint),
-                ),
-                const SizedBox(width: 9),
-                Flexible(
-                  child: Text(
-                    id,
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      fontSize: 12,
-                      fontWeight: FontWeight.w700,
-                      letterSpacing: .3,
-                      color: dreamMint,
-                    ),
-                  ),
-                ),
-                const SizedBox(width: 9),
-                const Icon(Icons.copy_rounded, color: dreamMint, size: 15),
-              ],
-            ),
-          ),
-        ),
-      ),
-    );
-  }
+  Widget _joinId(String id, {bool mobile = false}) => SpaceJoinIdChip(id,
+    actionKey:const Key('space_join_id'),onCopy:()=>_copyId(id),large:mobile);
 
   Widget _callControls(VoiceRoomController room) => AnimatedBuilder(
     animation: room,
@@ -392,6 +384,11 @@ class _SpacePanelState extends State<SpacePanelView> {
   @override
   void didUpdateWidget(SpacePanelView oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if(!identical(widget.client,oldWidget.client) && _events!=null)_watch();
+    if(widget.call!=oldWidget.call && _events!=null){
+      oldWidget.call?.setSpaceUpdates(false);
+      widget.call?.setSpaceUpdates(_events!.connected);
+    }
     if (widget.voiceRequest != oldWidget.voiceRequest &&
         widget.current != null) {
       _selected = widget.current;
@@ -423,9 +420,22 @@ class _SpacePanelState extends State<SpacePanelView> {
         await widget.onChanged?.call();
       case 'id':
         if (data?.inviteCode != null) await _copyId(data!.inviteCode!);
+      case 'audit':
+        if(data?.manages!=true) return;
+        try {
+          final events=await client.audit();
+          if(!mounted || _data?.manages!=true) return;
+          await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(
+            title:const Text('管理记录'),
+            content:SizedBox(width:460,height:320,child:events.isEmpty?const Center(child:Text('暂无管理记录')):ListView.separated(
+              itemCount:events.length,separatorBuilder:(_,_)=>const Divider(),
+              itemBuilder:(_,i)=>SelectableText(events[i],style:const TextStyle(fontSize:14,height:1.6)))),
+            actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('关闭'))],
+          ));
+        } on Exception catch(e) {if(mounted)showSpaceNotice(context,spaceError(e));}
       case 'settings':
         if (data != null) {
-          await _action(() => _editServer(context, client, data));
+          await _action(() => editSpaceServer(context, client, data));
           await widget.onChanged?.call();
         }
       case 'delete':
@@ -465,6 +475,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                       const PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
                   ],
                   const PopupMenuItem(value: 'refresh', child: Text('刷新服务器')),
+                  if(data?.manages == true) const PopupMenuItem(value:'audit',child:Text('管理记录')),
                   if (data?.owner == true) ...[
                     if (widget.onServerAction != null)
                       const PopupMenuItem(
@@ -624,7 +635,7 @@ class _SpacePanelState extends State<SpacePanelView> {
             if (channels.isEmpty)
               const Padding(
                 padding: EdgeInsets.fromLTRB(22, 6, 0, 6),
-                child: Text('还没有频道', style: _caption),
+                child: Text('还没有频道', style: spaceCaption),
               ),
             for (final c in channels) _channelRow(data, c, narrow: narrow),
           ],
@@ -640,7 +651,7 @@ class _SpacePanelState extends State<SpacePanelView> {
         if (data.inviteCode != null)
           Padding(
             padding: const EdgeInsets.fromLTRB(3, 2, 3, 6),
-            child: _joinId(data.inviteCode!),
+            child: _joinId(data.inviteCode!, mobile: narrow),
           ),
         section(true),
         const SizedBox(height: 10),
@@ -649,10 +660,25 @@ class _SpacePanelState extends State<SpacePanelView> {
             !data.channels.any((c) => c.name.toLowerCase().contains(_query)))
           const Padding(
             padding: EdgeInsets.all(14),
-            child: Text('没有匹配的频道', style: _caption),
+            child: Text('没有匹配的频道', style: spaceCaption),
           ),
       ],
     );
+  }
+
+  bool _narrow=false;
+  bool _searchShortcut(KeyEvent event) {
+    if(!mounted || event is! KeyDownEvent || ModalRoute.of(context)?.isCurrent!=true) return false;
+    final keyboard=HardwareKeyboard.instance;
+    final open=event.logicalKey==LogicalKeyboardKey.keyK && keyboard.isControlPressed &&
+        !keyboard.isAltPressed && !keyboard.isShiftPressed;
+    if(!open && !(event.logicalKey==LogicalKeyboardKey.escape && _search)) return false;
+    if(!open || !_search) {
+      _toggleSearch(_narrow);
+    } else {
+      _searchField.requestFocus();
+    }
+    return true;
   }
 
   void _toggleSearch(bool narrow) {
@@ -665,7 +691,12 @@ class _SpacePanelState extends State<SpacePanelView> {
     });
     if (_search) {
       if (narrow) _frame.currentState?.openDrawer();
-      _searchField.requestFocus();
+      WidgetsBinding.instance.addPostFrameCallback((_){
+        if(mounted && _search) _searchField.requestFocus();
+      });
+    } else {
+      _searchField.unfocus();
+      if (narrow) _closeLeft();
     }
   }
 
@@ -687,6 +718,14 @@ class _SpacePanelState extends State<SpacePanelView> {
                 height: 36,
                 child: TextField(
                   focusNode: _searchField,
+                  onSubmitted:(v){
+                    if (_busy || data == null) return;
+                    final matches=data.channels.where((c)=>c.name.toLowerCase().contains(v.trim().toLowerCase()));
+                    final target=matches.where((c)=>c.isText).firstOrNull ?? matches.firstOrNull;
+                    if(target==null) return;
+                    _toggleSearch(narrow);
+                    _select(target);
+                  },
                   key: const Key('channel_filter'),
                   onChanged: (v) =>
                       setState(() => _query = v.trim().toLowerCase()),
@@ -719,6 +758,32 @@ class _SpacePanelState extends State<SpacePanelView> {
         ],
       ),
     );
+  }
+
+  Future<void> _channelActions(Offset global, VoiceChannel channel, bool canEdit) async {
+    final overlay=Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final point=overlay.globalToLocal(global);
+    final result=await showMenu<String>(
+      context:context,position:RelativeRect.fromRect(point & Size.zero,Offset.zero & overlay.size),
+      items:[
+        PopupMenuItem(value:'show',child:Text(channel.isText?'查看文字频道':'查看语音频道')),
+        if(!channel.isText && channel.id != widget.current && widget.onJoin!=null)
+          PopupMenuItem(value:'join',enabled:channel.allowed,child:const Text('加入语音')),
+        if(canEdit)...[
+          const PopupMenuDivider(),
+          const PopupMenuItem(value:'edit',child:Text('名称、密码与权限')),
+          if(!channel.isDefault)
+            const PopupMenuItem(value:'delete',child:Text('删除频道',style:TextStyle(color:dreamCoral))),
+        ],
+      ],
+    );
+    if(!mounted || _busy || result == null) return;
+    switch(result) {
+      case 'show':_select(channel);
+      case 'join':await _join(channel);
+      case 'edit':_edit(channel:channel);
+      case 'delete':await _removeChannel(channel);
+    }
   }
 
   Widget _channelRow(SpaceDetail data, VoiceChannel c, {required bool narrow}) {
@@ -762,9 +827,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                       widget.onChat?.call(c.id);
                       if (!current) unawaited(_join(c));
                     },
-              onSecondaryTap: canEdit && !_busy
-                  ? () => _edit(channel: c)
-                  : null,
+              onSecondaryTapDown: _busy ? null : (details) => _channelActions(details.globalPosition, c, canEdit),
               onLongPress: canEdit && !_busy ? () => _edit(channel: c) : null,
               child: SizedBox(
                 height: narrow ? 50 : 38,
@@ -897,7 +960,11 @@ class _SpacePanelState extends State<SpacePanelView> {
       key: ValueKey('voice_peer_${m.participantId}'),
       borderRadius: BorderRadius.circular(7),
       onTap: openVolume,
-      onSecondaryTap: openVolume,
+      onSecondaryTapUp:(details){
+        final data=_data;
+        if(profile==null || m.isLocal || data==null) return openVolume();
+        if(!_busy) unawaited(SpaceMemberActions(context,client,data,room,_action).openMenu(profile,details.globalPosition,true));
+      },
       child: Padding(
         padding: EdgeInsets.fromLTRB(
           narrow ? 10 : 22,
@@ -981,7 +1048,7 @@ class _SpacePanelState extends State<SpacePanelView> {
               ),
               child: Row(
                 children: [
-                  if (narrow && short)
+                  if (narrow)
                     IconButton(
                       tooltip: '频道列表',
                       onPressed: () => _frame.currentState?.openDrawer(),
@@ -1008,16 +1075,20 @@ class _SpacePanelState extends State<SpacePanelView> {
                           maxLines: 1,
                           overflow: TextOverflow.ellipsis,
                         ),
+                        if (narrow && !short && (!canOpen || c.canWrite))
+                          Text(data.name.isEmpty ? client.name : data.name,style:spaceCaption,maxLines:1,overflow:TextOverflow.ellipsis),
                         if (!short && canOpen && !c.canWrite)
                           Text(
                             c.isText ? '只读 · 当前身份不能发言' : '仅收听 · 当前身份不能发言',
-                            style: _caption,
+                            style: spaceCaption,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
                       ],
                     ),
                   ),
+                  if (narrow && !short && data.inviteCode != null)
+                    IconButton(tooltip:'复制加入 ID',onPressed:()=>_copyId(data.inviteCode!),icon:const Icon(Icons.person_add_alt_1_rounded,size:22)),
                   if (canEdit)
                     PopupMenuButton<String>(
                       tooltip: '调整频道',
@@ -1071,8 +1142,9 @@ class _SpacePanelState extends State<SpacePanelView> {
           child: !canOpen
               ? _gate(c)
               : !c.isText
-              ? _VoiceStage(
+              ? VoiceStage(
                   key: ValueKey((client.id, c.id)),
+                  actions: _busy?null:SpaceMemberActions(context,client,data,widget.call,_action),
                   client: client,
                   data: data,
                   channel: c,
@@ -1083,6 +1155,8 @@ class _SpacePanelState extends State<SpacePanelView> {
                 )
               : ChannelChat(
                   key: ValueKey((client.id, c.id)),
+                  draftScope: client.imageScope(data.self, c.id),
+                  events: _events,
                   client: client,
                   channel: c.id,
                   self: data.self,
@@ -1122,12 +1196,12 @@ class _SpacePanelState extends State<SpacePanelView> {
             ),
             const SizedBox(height: 8),
             if (c != null && !eligible)
-              const Text('请联系房主分配身份。', style: _caption),
+              const Text('请联系房主分配身份。', style: spaceCaption),
             if (c != null && eligible)
               FilledButton(
                 onPressed: _busy
                     ? null
-                    : () => _action(() => _unlockChannel(context, client, c)),
+                    : () => _action(() => unlockSpaceChannel(context, client, c)),
                 child: const Text('输入密码'),
               ),
           ],
@@ -1141,17 +1215,18 @@ class _SpacePanelState extends State<SpacePanelView> {
     final landscapePhone =
         box.maxHeight < 420 && box.maxWidth >= 540 && box.maxWidth < 960;
     final narrow = box.maxWidth < 740 || landscapePhone;
+    _narrow=narrow;
     final hasRail = widget.rail != null;
     final drawerRoster = box.maxWidth < 980;
     final showRoster = !drawerRoster && !_hideRoster;
     final compact = narrow || box.maxHeight < 374;
     final short = box.maxHeight < 265 || landscapePhone;
     final tiny = box.maxHeight < 190;
-    final left = (box.maxWidth * .207).clamp(219.0, 252.0);
+    final left = (box.maxWidth * .207).clamp(240.0, 276.0);
     final right = (box.maxWidth * .202).clamp(219.0, 255.0);
     final roster = data == null
         ? null
-        : _SpacePeople(
+        : SpacePeople(
             data: data,
             client: client,
             busy: _busy,
@@ -1192,7 +1267,11 @@ class _SpacePanelState extends State<SpacePanelView> {
               Expanded(
                 child: Column(
                   children: [
-                    if (narrow && !short && data != null) _mobileHeader(data),
+                    if (widget.notices.isNotEmpty && !short && box.maxHeight > 350)
+                      ConstrainedBox(constraints:BoxConstraints(maxHeight:box.maxHeight*.23),
+                        child:SingleChildScrollView(primary:false,child:Padding(
+                          padding:const EdgeInsets.fromLTRB(12,8,12,0),child:Column(children:widget.notices),
+                        ))),
                     if (narrow &&
                         !short &&
                         widget.dock == null &&
@@ -1239,13 +1318,19 @@ class _SpacePanelState extends State<SpacePanelView> {
           ),
         ),
         if (compact && widget.dock != null && box.maxHeight >= 126)
-          widget.dock!(true),
+          CompactChatVoiceBar(active: data!=null && _channel(data,_selected)?.isText==true,child:widget.dock!(true)),
       ],
     );
     return CallbackShortcuts(
       bindings: {
-        const SingleActivator(LogicalKeyboardKey.keyK, control: true): () =>
-            _toggleSearch(narrow),
+        for (final (key,step) in [(LogicalKeyboardKey.arrowDown,1),(LogicalKeyboardKey.arrowUp,-1)])
+          SingleActivator(key, alt:true):(){
+            if(_busy || data==null) return;
+            final options = data.channels.where((c)=>c.allowed).toList();
+            if(options.isEmpty) return;
+            final index = options.indexWhere((c)=>c.id==_selected);
+            _select(options[(index + step) % options.length]);
+          },
       },
       child: Scaffold(
         key: _frame,
@@ -1280,7 +1365,7 @@ class _SpacePanelState extends State<SpacePanelView> {
                             style: FilledButton.styleFrom(
                               minimumSize: const Size.fromHeight(50),
                               foregroundColor: dreamMint,
-                              backgroundColor: _accent,
+                              backgroundColor: spaceAccent,
                             ),
                             onPressed: () {
                               _frame.currentState?.closeEndDrawer();
@@ -1300,49 +1385,6 @@ class _SpacePanelState extends State<SpacePanelView> {
               )
             : null,
         body: SafeArea(child: content),
-      ),
-    );
-  }
-
-  Widget _mobileHeader(SpaceDetail data) {
-    return Material(
-      color: channelBase,
-      child: SizedBox(
-        height: 52,
-        child: Row(
-          children: [
-            IconButton(
-              tooltip: '频道列表',
-              onPressed: () => _frame.currentState?.openDrawer(),
-              icon: const Icon(Icons.menu_rounded, size: 26),
-            ),
-            Expanded(
-              child: InkWell(
-                onTap: () => _frame.currentState?.openDrawer(),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    data.name.isEmpty ? client.name : data.name,
-                    overflow: TextOverflow.ellipsis,
-                    maxLines: 1,
-                    style: const TextStyle(
-                      fontSize: 16,
-                      fontWeight: FontWeight.w700,
-                    ),
-                  ),
-                ),
-              ),
-            ),
-            if (data.inviteCode != null)
-              Flexible(
-                flex: 2,
-                child: Padding(
-                  padding: const EdgeInsets.only(right: 10),
-                  child: _joinId(data.inviteCode!, mobile: true),
-                ),
-              ),
-          ],
-        ),
       ),
     );
   }

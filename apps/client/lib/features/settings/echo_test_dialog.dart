@@ -46,17 +46,13 @@ class EchoTestButton extends StatelessWidget {
   Widget build(BuildContext context) {
     final message = room.isInRoom
         ? '请先退出语音频道，回听只在本机进行。'
-        : !room.settings.playbackSuppressionEnabled
-        ? '请先打开「外放串音抑制」。'
-        : room.settings.playbackMode == PlaybackMode.headphones
-        ? '请先选择普通音箱或蓝牙音箱。'
         : null;
     return ListTile(
       key: const Key('local_echo_test'),
       contentPadding: EdgeInsets.zero,
       leading: const Icon(Icons.spatial_audio_outlined, color: dreamMint),
       title: const Text('单人回听测试'),
-      subtitle: Text(message ?? '用 10 秒对比外放回声和同时说话的效果。'),
+      subtitle: Text(message ?? '用 10 秒试听麦克风。外放时也可测试回声和同时说话。'),
       trailing: const Icon(Icons.chevron_right),
       enabled: message == null && !room.isBusy,
       onTap: () => _open(context),
@@ -77,6 +73,8 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
   String? _input;
   String? _output;
   int _elapsed = 0;
+  int _level = 0;
+  bool _micOnly = false;
   int _revision = 0;
   Timer? _timer;
   String _summary = '';
@@ -155,6 +153,10 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
           : '';
       _state = _devices.isEmpty ? 'device' : 'intro';
       _elapsed = 0;
+      _level = 0;
+      _micOnly = room.settings.playbackMode == PlaybackMode.headphones ||
+          !room.settings.playbackSuppressionEnabled ||
+          !room.settings.audioProcessing.echoCancellation;
     });
   }
 
@@ -163,10 +165,17 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
     final revision = ++_revision;
     setState(() => _state = 'preparing');
     try {
+      final settings = widget.room.settings;
+      final profile = settings.audioProcessing;
+      final flags = (profile.echoCancellation ? 1 : 0) |
+          (profile.noiseSuppression ? 2 : 0) |
+          (profile.autoGainControl ? 4 : 0);
       final ok = await _audio.invokeMethod<bool>('startEchoTest', {
         'input': _input,
         'output': _output,
-        'mode': widget.room.settings.playbackMode.name,
+        'mode': _micOnly ? 'headphones' : settings.playbackMode.name,
+        'flags': flags,
+        'gain': settings.microphoneGainPercent,
       });
       if (!_current(revision)) return;
       if (ok == true) {
@@ -232,12 +241,18 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
         setState(() {
           _state = state;
           _elapsed = elapsed;
-          _summary = info?['clipped'] == true
+          _micOnly = info?['micOnly'] == true || _micOnly;
+          _level = info?['level'] as int? ?? 0;
+          _summary = widget.room.settings.microphoneGainPercent == 0
+              ? '麦克风音量是 0%，处理后会是静音。请调高后再试。'
+              : info?['clipped'] == true
               ? '录音有爆音，请调低外放音量或把麦克风移远再测。'
               : info?['quiet'] == true
               ? '几乎没录到声音，请检查麦克风和音箱后再测。'
+              : _micOnly
+              ? '本次只试听麦克风。使用音箱时可手选对应的外放模式再测回声。'
               : info?['weakReference'] == true
-              ? '前 5 秒录到的声音太轻，无法判断消回声效果。请先听原声，确认音箱确实在响。'
+              ? '音箱声太轻或没有读到播放参照，无法判断消回声效果。先听原声，再核对输出设备。'
               : db < 0
               ? '没有稳定识别到回声。先听处理前，确认音箱声有没有被录进去。'
               : '$mode · 前 5 秒整体声音降低约 $db dB。$detail\n$tip';
@@ -266,8 +281,10 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
         _state == 'recording' || _state == 'raw' || _state == 'filtered';
     final title = switch (_state) {
       'check' => '正在确认设备…',
+      'intro' when _micOnly => '试麦时请正常说话',
       'intro' => '先听 5 秒，再一起说 5 秒',
       'preparing' => '正在准备测试人声，请先保持安静',
+      'recording' when _micOnly => '请按平时的音量说话',
       'recording' when _elapsed < 5000 => '先别说话，让音箱自己响',
       'recording' => '现在跟着说「一、二、三、四、五」',
       'processing' => '录音已停止，正在处理…',
@@ -312,6 +329,14 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
                 ),
               ),
               const SizedBox(height: 12),
+              if (_state == 'recording') ...[
+                Text('麦克风输入'),
+                LinearProgressIndicator(
+                  value: (_level / 6000).clamp(0.0, 1.0),
+                  color: _level > 22000 ? Colors.amber : dreamMint,
+                ),
+                const SizedBox(height: 12),
+              ],
               if (progress) ...[
                 LinearProgressIndicator(
                   value: (_elapsed / 10000).clamp(0.0, 1.0),
@@ -323,12 +348,13 @@ class _EchoDialogState extends State<_EchoDialog> with WidgetsBindingObserver {
               if (_state == 'intro') ...[
                 const Text('用平时的外放音量，暂停其他播放。点开始后会临时使用麦克风约 10 秒，频道里的闭麦选择不变。'),
                 const SizedBox(height: 12),
-                const Text('只测本机外放串音抑制，实际通话还会经过降噪和语音传输。'),
+                const Text('沿用通话的麦克风音量和声音处理设置。耳机只试麦克风，音箱还会测试回声。这里不测试网络和语音编码。'),
               ],
               if (_state == 'ready') ...[
                 Text(_summary),
                 const SizedBox(height: 12),
-                const Text('前半段听音箱声是否变轻，后半段听自己说话是否清晰、连贯。'),
+                if (!_micOnly)
+                  const Text('前半段听音箱声是否变轻，后半段听自己说话是否清晰、连贯。'),
                 const SizedBox(height: 16),
                 Wrap(
                   spacing: 12,

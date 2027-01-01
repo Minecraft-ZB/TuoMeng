@@ -132,6 +132,7 @@ test('device renewal survives session cleanup, restarts and account rename; logo
   const { deviceKey } = service.remember(first.token);
   const { recoveryCode } = service.rotateRecovery(first.token);
   const second = service.recover(recoveryCode.toLowerCase());
+  assert.throws(()=>service.recover(recoveryCode));
   const alternate = service.remember(second.token);
   assert.deepEqual(second.user, first.user);
   const user = service.rename(first.user.id, '新名');
@@ -173,4 +174,18 @@ test('expired attempts release capacity', (t) => {
   advance(300_000);
   start();
   assert.throws(() => service.poll(first.pollToken), { code: 'UNAUTHORIZED' });
+});
+test('revocation rejects remembered keys, consumes recovery and keeps this device',t=>{
+  const db=new DatabaseSync(':memory:'); t.after(()=>db.close());
+  const auth=new IdentityService(db,[]);
+  const first=auth.local('电脑');
+  const second=auth.recover(auth.rotateRecovery(first.token).recoveryCode);
+  const key=auth.remember(second.token).deviceKey;
+  const spare=auth.rotateRecovery(first.token).recoveryCode;
+  assert.equal(auth.sessions(first.token).devices.length,2);
+  assert.equal(auth.sessions(first.token,'others').devices.length,1);
+  assert.throws(()=>auth.authenticate(second.token));
+  assert.throws(()=>auth.renew(key));
+  assert.throws(()=>auth.recover(spare));
+  assert.equal(auth.authenticate(first.token).id,first.user.id);
 });

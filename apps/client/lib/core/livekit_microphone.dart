@@ -4,13 +4,16 @@ import 'dart:io';
 import 'package:flutter_webrtc/flutter_webrtc.dart' as rtc;
 import 'package:livekit_client/livekit_client.dart' as lk;
 
+import 'diagnostics.dart';
 import 'models.dart';
 
 lk.AudioPublishOptions microphonePublishOptions(VoiceQuality quality) =>
     lk.AudioPublishOptions(
       encoding: lk.AudioEncoding(maxBitrate: quality.bitsPerSecond),
       dtx: true,
-      red: true,
+      // Sending a full duplicate of the previous frame roughly doubles the
+      // selected Opus budget. Leave normal Opus packet-loss handling enabled.
+      red: false,
     );
 
 // flutter_webrtc 1.8.0 Windows merges the supplied fields into native
@@ -135,14 +138,10 @@ class LiveKitMicrophone {
       if (track != null) {
         final sender = track.sender;
         if (sender == null) throw StateError('没有可用的语音发送通道');
-        if (_windows) {
-          // A write can succeed even if the second native read fails. The
-          // user must be able to reapply the previous setting in that case.
-          _qualityUnconfirmed = true;
-          await _setWindowsBitrate(track, sender, quality.bitsPerSecond);
-        } else {
-          await _setMobileBitrate(sender, quality.bitsPerSecond);
-        }
+        // A native write may succeed even when the readback fails. Permit
+        // restoration of the old choice even if its value has not changed.
+        _qualityUnconfirmed = true;
+        await _setBitrate(track, sender, quality.bitsPerSecond);
         if (_closed ||
             !identical(track, _track) ||
             !identical(track.sender, sender)) {
@@ -157,14 +156,14 @@ class LiveKitMicrophone {
     return result;
   }
 
-  Future<void> _setWindowsBitrate(
+  Future<void> _setBitrate(
     lk.LocalAudioTrack track,
     rtc.RTCRtpSender sender,
     int bitrate,
   ) async {
     final pc = _publisher();
     if (pc == null) throw StateError('没有可用的语音连接');
-    // setParameters stores its argument locally before calling Windows, even
+    // setParameters stores its argument locally before the native write, even
     // on failure. Use disposable wrappers and read back from the native peer.
     Future<rtc.RTCRtpSender> readSender() async {
       final senders = await pc.getSenders();
@@ -184,11 +183,20 @@ class LiveKitMicrophone {
     }
 
     final active = await readSender();
-    if (!await active.setParameters(_WindowsBitratePatch(bitrate))) {
-      throw StateError('语音发送端没有接受新的码率');
+    if (_windows) {
+      if (!await active.setParameters(_WindowsBitratePatch(bitrate))) {
+        throw StateError('语音发送端没有接受新的码率');
+      }
+    } else {
+      await _setMobileBitrate(active, bitrate);
     }
     final verified = await readSender();
-    if (verified.parameters.encodings!.single.maxBitrate != bitrate) {
+    final actual = verified.parameters.encodings!.single.maxBitrate;
+    Diagnostics.event('voice.quality', {
+      'maxBitrate': ?actual,
+      'red': false,
+    }, level: actual == bitrate ? 'info' : 'warn');
+    if (actual != bitrate) {
       throw StateError('语音发送端的码率没有更新');
     }
     sender.parameters.encodings = verified.parameters.encodings;
@@ -230,7 +238,21 @@ class LiveKitMicrophone {
     final result = _tail.then((_) async {
       if (revision != _revision) return;
       if (!enabled) {
-        await _track?.mute(stopOnMute: false);
+        final pub = participant.getTrackPublicationBySource(lk.TrackSource.microphone);
+        if (forceRestart && !_windows && pub != null) {
+          // A hard system interruption must relinquish the recorder even
+          // when an already manually muted publication is still capturing.
+          // Recreate only on a later policy-approved enable.
+          final track = pub.track;
+          _detached = null;
+          try {
+            await participant.removePublishedTrack(pub.sid);
+          } finally {
+            if (track != null && track.isActive) await track.stop();
+          }
+        } else {
+          await _track?.mute(stopOnMute: false);
+        }
         return;
       }
       if (!_allowed) return;

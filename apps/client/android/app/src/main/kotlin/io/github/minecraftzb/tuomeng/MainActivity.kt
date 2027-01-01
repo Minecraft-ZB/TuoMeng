@@ -6,11 +6,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioAttributes
+import android.media.AudioManager
 import android.media.MediaDataSource
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.PowerManager
 import android.provider.Settings
 import android.util.Log
 import androidx.core.app.ActivityCompat
@@ -43,6 +45,8 @@ class MainActivity : FlutterActivity() {
     private var pendingDeepLink: String? = null
     private var channelCue: MediaPlayer? = null
     private var resumed = false
+    private var resumeGeneration = 0
+    private val sessionCleanup = CallSessionCleanup()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -58,12 +62,20 @@ class MainActivity : FlutterActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
-        network?.resumed()
-        if (::audioController.isInitialized) audioController.recheckCallMode()
-        TuoMengEventBridge.emitLifecycleEvent(
-            type = "appResumed",
-            reason = "activity_resumed",
-        )
+        val generation = ++resumeGeneration
+        if (::audioController.isInitialized) {
+            audioController.recheckCallMode()
+            if (audioController.isCallSessionActive) TuoMengVoiceService.refresh(this)
+        }
+        val ready = {
+            if (resumed && generation == resumeGeneration) {
+                TuoMengEventBridge.emitLifecycleEvent(
+                    type = "appResumed",
+                    reason = "activity_resumed",
+                )
+            }
+        }
+        network?.resumed(ready) ?: ready()
     }
 
     override fun onPause() {
@@ -82,8 +94,12 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
 
-        audioController = TuoMengAudioController(applicationContext)
+        audioController = TuoMengAudioController(applicationContext) { speaking ->
+            volumeControlStream = if (speaking) AudioManager.STREAM_VOICE_CALL
+                else AudioManager.USE_DEFAULT_STREAM_TYPE
+        }
         audioController.startMonitoring()
+        sessionCleanup.attach()
         apkInstaller = TuoMengApkInstaller(this)
 
         val messenger = flutterEngine.dartExecutor.binaryMessenger
@@ -99,6 +115,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        stopEngineCall()
         chatSave?.close()
         chatSave = null
         chatClipboard?.close()
@@ -118,6 +135,19 @@ class MainActivity : FlutterActivity() {
         pendingMicPermissionResult?.success(evaluateMicrophonePermissionState())
         pendingMicPermissionResult = null
         super.cleanUpFlutterEngine(flutterEngine)
+    }
+
+    override fun onDestroy() {
+        stopEngineCall()
+        super.onDestroy()
+    }
+
+    private fun stopEngineCall() {
+        ++resumeGeneration
+        sessionCleanup.close(
+            stopAudio = { if (::audioController.isInitialized) audioController.stopCallSession() },
+            stopService = { TuoMengVoiceService.stop(this) },
+        )
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -155,12 +185,16 @@ class MainActivity : FlutterActivity() {
                 } else {
                     "permanentlyDenied"
                 }
+                if (granted && resumed && audioController.isCallSessionActive) {
+                    TuoMengVoiceService.refresh(this)
+                }
                 pending?.success(state)
             }
 
             REQ_AUX_PERMISSIONS -> {
                 // 通知 / 蓝牙连接为可选增强权限，授权结果不阻断通话。
                 if (::audioController.isInitialized) {
+                    if (audioController.isCallSessionActive) TuoMengVoiceService.refresh(this)
                     TuoMengEventBridge.emitLifecycleEvent(
                         type = "audioRouteChanged",
                         reason = "auxiliary_permission_updated",
@@ -173,6 +207,20 @@ class MainActivity : FlutterActivity() {
 
     private fun handleMethodCall(call: MethodCall, result: MethodChannel.Result) {
         when (call.method) {
+            "moveCallToBackground" -> result.success(resumed && moveTaskToBack(true))
+            "batteryUnrestricted" -> result.success(
+                getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(packageName),
+            )
+            "openBackgroundSettings" -> {
+                val opened = try {
+                    startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    true
+                } catch (_: RuntimeException) {
+                    openAppSettingsPage()
+                }
+                result.success(opened)
+            }
+
             "playChannelSound" -> {
                 playChannelSound(call.arguments as? ByteArray)
                 result.success(null)
@@ -265,6 +313,13 @@ class MainActivity : FlutterActivity() {
             "selectAudioOutputDevice" -> {
                 val deviceId = call.argument<String>("deviceId").orEmpty()
                 result.success(audioController.selectAudioOutputDevice(deviceId))
+            }
+
+            "updateFreeBytes" -> result.success(filesDir.usableSpace)
+
+            "prepareApk" -> {
+                val apkPath = call.argument<String>("apkPath")
+                apkInstaller.prepareVerifiedApk(apkPath) { result.success(it) }
             }
 
             "installApk" -> {

@@ -3,8 +3,8 @@ part of 'api_client.dart';
 const _partSize = 512 * 1024;
 const _partTimeout = Duration(seconds: 60);
 
-// Independent HTTP requests keep timeouts and memory per part. Only a 429
-// (explicit rejection before writing) is safe to retry automatically.
+// Each draft upload has a stable key, including the first POST and the
+// final acknowledgement. Retrying a lost response cannot post twice.
 extension ChatTransfer on TuoMengApiClient {
   Future<Map<String, dynamic>> sendParts(
     String server,
@@ -65,12 +65,15 @@ extension ChatTransfer on TuoMengApiClient {
     if (length <= 0) throw const FormatException('不能发送空文件。');
     final uri = _buildUri(server, '/api/v1/$path/transfers');
     String? upload;
+    final key = const Uuid().v4().replaceAll('-', '');
     var sent = 0;
     void check() {
       if (active?.call() == false) throw const FormatException('发送已取消。');
     }
 
+    try {
     await for (final part in _parts(input, length, text: name == null)) {
+      var attempts = 0;
       while (true) {
         check();
         final req = http.Request('POST', uri)
@@ -78,6 +81,7 @@ extension ChatTransfer on TuoMengApiClient {
           ..headers.addAll({
             'Authorization': 'Bearer $token',
             'Content-Type': 'application/octet-stream',
+            'X-Transfer-Key': key,
             'X-Upload-Size': '$length',
             'X-Upload-Offset': '$sent',
             'X-Upload-Id': ?upload,
@@ -87,11 +91,21 @@ extension ChatTransfer on TuoMengApiClient {
               'X-File-Name': Uri.encodeComponent(name),
           })
           ..bodyBytes = part;
-        final response = await _http.send(req).timeout(_partTimeout);
-        final reply = await _chatReply(response);
-        if (response.statusCode == 429) {
-          final wait = int.tryParse(response.headers['retry-after'] ?? '') ?? 2;
-          await Future<void>.delayed(Duration(seconds: wait.clamp(1, 60)));
+        late http.StreamedResponse response;
+        late Map<String,dynamic> reply;
+        try {
+          response = await _http.send(req).timeout(_partTimeout);
+          reply = await _chatReply(response);
+        } catch (e) {
+          if ((e is! TimeoutException && e is! http.ClientException && e is! SocketException) ||
+              ++attempts > 4) rethrow;
+          await Future<void>.delayed(Duration(milliseconds: 160 << attempts));
+          continue;
+        }
+        if (const {429,502,503,504}.contains(response.statusCode) && ++attempts <= 4) {
+          final wait = int.tryParse(response.headers['retry-after'] ?? '');
+          await Future<void>.delayed(wait != null ? Duration(seconds: wait.clamp(1, 60)) :
+              Duration(milliseconds: 160 << attempts));
           continue;
         }
         if (response.statusCode != 201 && response.statusCode != 202) {
@@ -111,6 +125,20 @@ extension ChatTransfer on TuoMengApiClient {
       }
     }
     throw const FormatException('文件已变化，请重新选择。');
+    } finally {
+      if (upload != null && sent < length && active?.call() == false) {
+        try {
+          final req = http.Request('DELETE',uri.replace(pathSegments: [...uri.pathSegments,upload]))
+            ..followRedirects=false
+            ..headers['Authorization']='Bearer $token';
+          final res = await _http.send(req).timeout(const Duration(seconds:5));
+          await res.stream.drain<void>().timeout(const Duration(seconds:3));
+        } catch (e) {
+          // The server also expires unfinished, unreachable uploads.
+          Diagnostics.event('chat.transfer',{'phase':'cancelled','code': Diagnostics.code(e)},level:'warn');
+        }
+      }
+    }
   }
 
   Stream<List<int>> chatBytes(

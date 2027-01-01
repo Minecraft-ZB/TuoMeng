@@ -20,14 +20,25 @@ import 'package:tuomeng/features/home/home_page.dart';
 import 'package:tuomeng/features/settings/settings_page.dart';
 import 'package:tuomeng/features/update/startup_update.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
+import 'package:tuomeng/platform/update_preflight.dart';
 
-class _TestUpdateBridge extends FallbackPlatformBridge {
+class _TestUpdateBridge extends FallbackPlatformBridge implements UpdatePreflight {
   _TestUpdateBridge(this.storageDir) : super(profileId: 'update-test');
 
   final String storageDir;
   PlatformUpdateRequest? triggeredRequest;
   int triggers = 0;
   bool launchSucceeds = true;
+  String? permissionError;
+  int? freeSpace;
+  Future<void> Function(String path)? beforeInstall;
+  @override
+  Future<int?> updateFreeBytes(String directory) async => freeSpace;
+  @override
+  Future<String?> prepareVerifiedInstaller(String path) async {
+    await beforeInstall?.call(path);
+    return permissionError;
+  }
   PlatformUpdateKind kind = PlatformUpdateKind.windowsInnoInstaller;
 
   @override
@@ -203,6 +214,51 @@ void main() {
       manifestBytes = Uint8List.fromList(utf8.encode(jsonEncode(manifestObj)));
       final mSig = await ed.sign(manifestBytes, keyPair: keyPair);
       manifestSigBase64 = base64Encode(mSig.bytes);
+    });
+
+    test('mandatory and unsupported clients cannot dismiss a signed release', () async {
+      for (final (mandatory, minimum) in [(false,1), (true,1), (false,2)]) {
+        final entry = jsonDecode(utf8.decode(manifestBytes))['platforms']['windows-x64'];
+        await signPlatform({...Map<String,Object?>.from(entry), 'mandatory':mandatory, 'minSupportedBuild':minimum});
+        final snapshot = await updates().checkForUpdates(serverUrl:endpoint);
+        expect(snapshot.requiresUpdate, mandatory || minimum > 1);
+        expect(snapshot.shouldPrompt(2), mandatory || minimum > 1);
+        expect(snapshot.shouldPrompt(1), isTrue);
+      }
+    });
+
+    test('Android preflight keeps the call, reuses a signed APK, checks again after permission', () async {
+      busy = true;
+      bridge.kind = PlatformUpdateKind.androidApk;
+      await signPlatform({
+        'version': '0.1.1', 'buildNumber': 2, 'url':'/example.apk',
+        'sha256':installerSha256, 'sizeBytes':installerBytes.length, 'fileSignatureEd25519':installerSigBase64,
+      });
+      final service = updates();
+      await service.checkForUpdates(serverUrl:endpoint);
+      var leaves = 0;
+      Future<UpdateStateSnapshot> install() => service.downloadAndInstallUpdate(
+        serverUrl:endpoint,
+        leaveCallAfterVerification: () async { ++leaves; busy = false; },
+      );
+      bridge.freeSpace = 1;
+      expect((await install()).phase, UpdateCheckPhase.error);
+      expect(requests, hasLength(1));
+      bridge.freeSpace = 100000;
+      bridge.permissionError = '未授权';
+      expect((await install()).message, '未授权');
+      expect(leaves, 0);
+      expect(requests, hasLength(2));
+      bridge.permissionError = null;
+      bridge.beforeInstall = (path) async {await File(path).writeAsString('damaged');};
+      expect((await install()).phase, UpdateCheckPhase.error);
+      expect(leaves, 0);
+      expect(requests, hasLength(2));
+      bridge.beforeInstall = null;
+      await install();
+      expect(requests, hasLength(3));
+      expect(leaves, 1);
+      expect(bridge.triggers, 1);
     });
 
     test(

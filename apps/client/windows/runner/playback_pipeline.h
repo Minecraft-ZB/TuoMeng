@@ -1,6 +1,9 @@
 #ifndef RUNNER_PLAYBACK_PIPELINE_H_
 #define RUNNER_PLAYBACK_PIPELINE_H_
 
+#ifdef TUOMENG_USE_APM
+#include "acoustic_pipeline.h"
+#else
 #include "echo_canceller.h"
 #include "playback_timing.h"
 #include "room_echo_guard.h"
@@ -83,5 +86,7 @@ struct PlaybackPipeline {
 };
 
 }  // namespace tuomeng
+
+#endif  // TUOMENG_USE_APM
 
 #endif  // RUNNER_PLAYBACK_PIPELINE_H_

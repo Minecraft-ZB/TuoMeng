@@ -1,4 +1,5 @@
 import type http from 'node:http';
+import { isIP } from 'node:net';
 import type { TLSSocket } from 'node:tls';
 import type { ServerConfig } from './config.js';
 import { Errors } from './errors.js';
@@ -103,10 +104,10 @@ function parseHostnameAndAuthority(rawHost: string): { hostname: string; authori
   return { hostname: trimmed, authority: trimmed };
 }
 
-export function resolveClientIp(req: http.IncomingMessage, trustProxy: boolean): string {
+export function resolveClientIp(req: http.IncomingMessage, trustProxy: boolean, hops = 1): string {
   if (trustProxy) {
-    const forwardedFor = firstHeaderValue(req.headers['x-forwarded-for']);
-    if (forwardedFor) {
+    const forwardedFor = [req.headers['x-forwarded-for']].flat().join(',').split(',').at(-hops)?.trim();
+    if (forwardedFor && isIP(forwardedFor)) {
       return forwardedFor;
     }
   }
@@ -121,10 +122,11 @@ export function resolveRequestEndpoints(
   const forwardedProto = config.trustProxy
     ? firstHeaderValue(req.headers['x-forwarded-proto']).toLowerCase()
     : '';
-  const isHttps = forwardedProto === 'https' || socketIsTls;
+  const publicUrl = config.publicBaseUrl ? new URL(config.publicBaseUrl) : null;
+  const isHttps = publicUrl ? publicUrl.protocol === 'https:' : forwardedProto === 'https' || socketIsTls;
 
   const rawHost =
-    (config.trustProxy ? firstHeaderValue(req.headers['x-forwarded-host']) : '') ||
+    publicUrl?.host ||
     firstHeaderValue(req.headers.host) ||
     `127.0.0.1:${config.port}`;
 
@@ -149,6 +151,6 @@ export function resolveRequestEndpoints(
   return {
     baseUrl,
     livekitUrl,
-    clientIp: resolveClientIp(req, config.trustProxy),
+    clientIp: resolveClientIp(req, config.trustProxy, config.trustProxyHops),
   };
 }

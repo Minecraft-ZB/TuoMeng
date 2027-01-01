@@ -9,8 +9,10 @@
 #include "echo_test.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "microphone_gain.h"
+#include "windows_cue.h"
 #include "playback_suppression.h"
 #include "physical_interfaces.h"
+#include "windows_shell.h"
 
 namespace {
 using Value = flutter::EncodableValue;
@@ -28,6 +30,11 @@ void HandleNetworkMethod(const flutter::MethodCall<Value>& call,
 
 void HandleAudioMethod(const flutter::MethodCall<Value>& call,
                        std::unique_ptr<flutter::MethodResult<Value>> result) {
+  if (call.method_name() == "playChannelSound") {
+    const auto* wav = std::get_if<std::vector<uint8_t>>(call.arguments());
+    result->Success(Value(wav && tuomeng::PlayCue(*wav)));
+    return;
+  }
   if (call.method_name() == "startEchoTest") {
     const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
     const auto get = [args](const char* name) -> std::string {
@@ -37,8 +44,16 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
           std::get_if<std::string>(&item->second);
       return value ? *value : std::string{};
     };
+    const auto number = [args](const char* name, int fallback) {
+      if (!args) return fallback;
+      const auto item = args->find(Value(name));
+      const auto* value = item == args->end() ? nullptr :
+          std::get_if<int32_t>(&item->second);
+      return value ? *value : fallback;
+    };
     result->Success(Value(tuomeng::selftest::Start(
-        get("input"), get("output"), get("mode"))));
+        get("input"), get("output"), get("mode"),
+        number("flags", 7), number("gain", 100))));
     return;
   }
   if (call.method_name() == "echoTestInfo") {
@@ -46,6 +61,8 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     result->Success(Value(flutter::EncodableMap{
         {Value("state"), Value(std::string(test.state))},
         {Value("elapsed"), Value(test.elapsed)},
+        {Value("micOnly"), Value(test.mic_only)},
+        {Value("level"), Value(test.level)},
         {Value("quiet"), Value(test.quiet)},
         {Value("clipped"), Value(test.clipped)},
         {Value("matchedMs"), Value(test.matched_ms)},
@@ -166,6 +183,36 @@ bool FlutterWindow::OnCreate() {
     return false;
   }
   RegisterPlugins(flutter_controller_->engine());
+  shell_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
+      flutter_controller_->engine()->messenger(), "tuomeng/windows_shell",
+      &flutter::StandardMethodCodec::GetInstance());
+  shell_channel_->SetMethodCallHandler([this](const flutter::MethodCall<Value>& call,
+      std::unique_ptr<flutter::MethodResult<Value>> reply) {
+    const auto& method = call.method_name();
+    if (method == "ready") {
+      shell_ready_ = true;
+      reply->Success(Value(pending_invite_));
+      pending_invite_.clear();
+    } else if (method == "getStartup") {
+      reply->Success(Value(tuomeng::shell::Startup()));
+    } else if (method == "setStartup") {
+      const auto* value = std::get_if<bool>(call.arguments());
+      bool enabled = value && *value;
+      reply->Success(Value(value && tuomeng::shell::Startup(&enabled)));
+    } else if (method == "trayHint") {
+      reply->Success(Value(tuomeng::shell::TrayHint(GetHandle())));
+    } else if (method == "freeBytes") {
+      const auto* path = std::get_if<std::string>(call.arguments());
+      const auto bytes = path ? tuomeng::shell::AvailableBytes(*path) : std::nullopt;
+      if (bytes) reply->Success(Value(*bytes)); else reply->Success();
+    } else {
+      reply->NotImplemented();
+    }
+  });
+#ifdef TUOMENG_USE_APM
+  // Register callbacks only. No endpoint opens until a track is requested.
+  AttachMicrophoneProcessing();
+#endif
   audio_channel_ = std::make_unique<flutter::MethodChannel<Value>>(
       flutter_controller_->engine()->messenger(), "tuomeng/windows_audio",
       &flutter::StandardMethodCodec::GetInstance());
@@ -180,6 +227,13 @@ bool FlutterWindow::OnCreate() {
   clipboard_channel_->SetMethodCallHandler(
       [this](const flutter::MethodCall<Value>& call,
              std::unique_ptr<flutter::MethodResult<Value>> result) {
+        if (call.method_name() == "setDropTarget") {
+          const auto* session = std::get_if<int32_t>(call.arguments());
+          drop_session_ = session && *session > 0 ? *session : 0;
+          ::DragAcceptFiles(GetHandle(), drop_session_ != 0);
+          result->Success();
+          return;
+        }
         if (call.method_name() == "release") {
           const auto* id = std::get_if<std::string>(call.arguments());
           if (id) draft_files_.erase(*id);
@@ -232,6 +286,7 @@ bool FlutterWindow::OnCreate() {
         }
         paste_result_ = std::move(result);
       });
+  game_tools_.Start(GetHandle(), flutter_controller_->engine()->messenger());
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -247,9 +302,17 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  game_tools_.Stop();
   tuomeng::selftest::Stop(true);
   if (flutter_controller_) {
+    if (shell_channel_) {
+      shell_channel_->SetMethodCallHandler(nullptr);
+      shell_channel_.reset();
+    }
     if (clipboard_channel_) {
+      ::DragAcceptFiles(GetHandle(), FALSE);
+      drop_session_ = 0;
+      drop_requests_.clear();
       clipboard_channel_->SetMethodCallHandler(nullptr);
       clipboard_channel_.reset();
       draft_files_.clear();
@@ -265,16 +328,60 @@ void FlutterWindow::OnDestroy() {
       audio_channel_.reset();
     }
     ShutdownMicrophoneGain();
+    tuomeng::StopCues();
     flutter_controller_ = nullptr;
   }
 
   Win32Window::OnDestroy();
 }
 
+flutter::EncodableList FlutterWindow::AddDrafts(tuomeng::paste::Request& request) {
+  flutter::EncodableList files;
+  for (auto& item : request.files) {
+    flutter::EncodableMap entry;
+    entry.emplace(Value("name"), Value(std::move(item.name)));
+    if (item.handle) {
+      const std::string id = std::to_string(++next_file_);
+      entry.emplace(Value("native"), Value(id));
+      entry.emplace(Value("size"), Value(item.size));
+      draft_files_.emplace(id, std::move(item));
+    } else {
+      entry.emplace(Value("bytes"), Value(std::move(item.bytes)));
+    }
+    files.emplace_back(std::move(entry));
+  }
+  return files;
+}
+
 LRESULT
 FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               WPARAM const wparam,
                               LPARAM const lparam) noexcept {
+  if (message == WM_HOTKEY && game_tools_.Handle(wparam)) return 0;
+  if (message == WM_DROPFILES) {
+    auto request = tuomeng::paste::Drop(hwnd, reinterpret_cast<HDROP>(wparam),
+                                        drop_session_);
+    if (request) {
+      drop_requests_.push_back(std::move(request));
+    } else if (drop_session_ && clipboard_channel_) {
+      clipboard_channel_->InvokeMethod("drop", std::make_unique<Value>(
+          flutter::EncodableMap{{Value("session"), Value(drop_session_)}}));
+    }
+    return 0;
+  }
+  if (message == WM_COPYDATA && lparam && shell_channel_) {
+    const auto* data = reinterpret_cast<const COPYDATASTRUCT*>(lparam);
+    if (data->dwData != tuomeng::shell::kInvite || !data->lpData ||
+        data->cbData > tuomeng::shell::kMaxInvite) return FALSE;
+    const std::string link(static_cast<const char*>(data->lpData), data->cbData);
+    if (!tuomeng::shell::ValidLink(link)) return FALSE;
+    if (shell_ready_) {
+      shell_channel_->InvokeMethod("invite", std::make_unique<Value>(link));
+    } else {
+      pending_invite_ = link;
+    }
+    return TRUE;
+  }
   if ((message == WM_SHOWWINDOW && !wparam) ||
       (message == WM_SIZE && wparam == SIZE_MINIMIZED)) {
     tuomeng::selftest::Stop();
@@ -282,6 +389,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   // File I/O and PNG encoding finish on a worker. Only the owning platform
   // thread can deliver a MethodResult. A window message carries no pointers.
   if (message == tuomeng::paste::kComplete) {
+    for (auto it = drop_requests_.begin(); it != drop_requests_.end();) {
+      if (!(*it)->ready.load()) { ++it; continue; }
+      auto request = std::move(*it);
+      it = drop_requests_.erase(it);
+      // A drop belongs to precisely one editable composer. A late result
+      // must never follow the user to another channel.
+      if (!clipboard_channel_ || request->drop_session != drop_session_) continue;
+      flutter::EncodableMap drop{{Value("session"), Value(drop_session_)}};
+      if (!request->error) drop.emplace(Value("files"), Value(AddDrafts(*request)));
+      clipboard_channel_->InvokeMethod("drop", std::make_unique<Value>(std::move(drop)));
+    }
     if (paste_request_ && paste_result_ && paste_request_->ready.load()) {
       auto request = std::move(paste_request_);
       auto reply = std::move(paste_result_);
@@ -290,21 +408,7 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       } else if (request->files.empty()) {
         reply->Success();
       } else {
-        flutter::EncodableList files;
-        for (auto& item : request->files) {
-          flutter::EncodableMap entry;
-          entry.emplace(Value("name"), Value(std::move(item.name)));
-          if (item.handle) {
-            const std::string id = std::to_string(++next_file_);
-            entry.emplace(Value("native"), Value(id));
-            entry.emplace(Value("size"), Value(item.size));
-            draft_files_.emplace(id, std::move(item));
-          } else {
-            entry.emplace(Value("bytes"), Value(std::move(item.bytes)));
-          }
-          files.emplace_back(std::move(entry));
-        }
-        reply->Success(Value(std::move(files)));
+        reply->Success(Value(AddDrafts(*request)));
       }
     }
     return 0;

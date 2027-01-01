@@ -234,14 +234,14 @@ void main() {
       final journals = await files();
       expect(journals, hasLength(2));
       expect(journals.every((f) => f.lengthSync() <= 768 * 1024), isTrue);
-      for (int i = 0; i < 52; i++) {
+      for (int i = 0; i < (3000 / 32).ceil(); i++) {
         await log.flush();
       }
       expect(
         batches.every(
           (b) =>
               _events(b).isNotEmpty &&
-              _events(b).length <= 80 &&
+              _events(b).length <= 32 &&
               utf8.encode(jsonEncode(b)).length <= 96 * 1024,
         ),
         isTrue,

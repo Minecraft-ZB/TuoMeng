@@ -28,11 +28,16 @@ class LocalVoiceActivity {
     required this.windows,
     required this.readSender,
     required this.onChanged,
+    this.onLevel,
+    this.sensitivity,
   });
 
   final bool windows;
   final Future<double?> Function() readSender;
   final void Function() onChanged;
+  final void Function(double level)? onLevel;
+  final int Function()? sensitivity;
+  double _floor=.0008;
   static const _audio = MethodChannel('tuomeng/windows_audio');
   Timer? _poll, _release;
   int _epoch = 0;
@@ -49,6 +54,8 @@ class LocalVoiceActivity {
     _poll?.cancel();
     _release?.cancel();
     _speaking = null;
+    _floor=.0008;
+    onLevel?.call(0);
     _misses = 0;
     _native = false;
     if (windows) {
@@ -76,7 +83,7 @@ class LocalVoiceActivity {
 
   void _schedule(int epoch) {
     // One request at a time. Back off if a platform lacks level reports.
-    final ms = _native ? 40 : (_misses >= 5 ? 1000 : 85);
+    final ms = _native ? 40 : (_misses >= 5 ? 1000 : 48);
     _poll = Timer(Duration(milliseconds: ms), () => unawaited(_sample(epoch)));
   }
 
@@ -96,6 +103,7 @@ class LocalVoiceActivity {
     }
     if (epoch != _epoch) return;
     if (level == null || !level.isFinite || level < 0 || level > 1) {
+      onLevel?.call(0);
       if (++_misses >= 5) {
         _release?.cancel();
         _set(null);
@@ -109,7 +117,16 @@ class LocalVoiceActivity {
       _misses = 0;
       // Light on the first clear syllable. Hysteresis keeps the outline
       // steady through quiet syllables and brief pauses between words.
-      if (level >= (_speaking == true ? 0.007 : 0.014)) {
+      onLevel?.call(level);
+      // Use the post-processed microphone level. Adapt only to quiet samples
+      // so a sustained vowel never teaches the meter to ignore the speaker.
+      final amount=(sensitivity?.call()??50).clamp(0,100)/100;
+      final base=.003+.018*(1-amount)*(1-amount);
+      if(_speaking!=true && level<base){
+        _floor = .90*_floor+.10*level;
+      }
+      final threshold = (2.25*_floor).clamp(base,base*2);
+      if (level >= (_speaking == true ? threshold*.52 : threshold)) {
         _release?.cancel();
         _release = Timer(const Duration(milliseconds: 175), () {
           if (epoch == _epoch) _set(false);

@@ -4,10 +4,10 @@ import io.github.minecraftzb.tuomeng.CallAudioFocus.Change.*
 import io.github.minecraftzb.tuomeng.CallAudioFocus.Event.*
 import io.github.minecraftzb.tuomeng.CallAudioFocus.MediaDecision
 
-// Host JVM, no Android device or microphone required:
-// kotlinc CallAudioFocus.kt CallAudioFocusTest.kt -include-runtime -d focus.jar
-// java -jar focus.jar
-fun main() {
+import org.junit.Test
+
+class CallAudioFocusTest {
+    @Test fun focusAndModeOrdering() {
     // A video acquired permanent focus. Neither app resume nor a queued
     // gain callback may silently resume the user's microphone.
     CallAudioFocus().run {
@@ -94,5 +94,64 @@ fun main() {
         check(mediaDecision(true, false, false) == MediaDecision.PAUSE)
         check(paused && needsUserResume)
     }
-    println("11 audio-focus scenarios passed")
+    }
+
+    @Test fun previouslySilencedMicIsNotPermanentLoss() {
+        val focus = CallAudioFocus()
+        check(focus.observe(LOSS, false) == PAUSE)
+        check(!focus.canRetry(true, true))
+        check(!focus.canRetry(false, false))
+        check(focus.canRetry(true, false))
+        val silent = CallInputs.Input(true, false, true)
+        val competitor = CallInputs.Input(false, false, false)
+        check(CallInputs.blocked(listOf(silent), false))
+        check(!CallInputs.blocked(listOf(silent), true))
+        check(CallInputs.blocked(listOf(silent, competitor), true))
+        check(CallInputs.blocked(listOf(competitor), true))
+        check(focus.observe(RETRY_GRANTED, false) == RESUME)
+        check(!focus.canRetry(true, false))
+    }
+
+    @Test fun coldMediaAndPassiveAssistantDoNotPauseCall() {
+        check(CallAudioFocus.PLAYBACK_GRACE_MS in 1500L..2000L)
+        val focus = CallAudioFocus()
+        val capture = CallInputs.Input(true, false, false)
+        val assistant = CallInputs.Input(false, true, false)
+        check(!CallInputs.blocked(listOf(capture, assistant), false))
+        check(focus.mediaDecision(false, false, false) == MediaDecision.WAIT)
+        check(focus.mediaDecision(true, false, false) == MediaDecision.MIX)
+        check(focus.mediaDecision(true, true, false) == MediaDecision.PAUSE)
+    }
+
+    @Test fun onlyActiveHeadsetLossMutes() {
+        val selected = CallRoute()
+        selected.update("speaker", 1)
+        check(!selected.lost("bluetooth", 2))
+        check(!selected.lost("wiredHeadset"))
+        selected.update("bluetooth", 3)
+        check(!selected.lost("bluetooth", 2))
+        check(selected.lost("bluetooth", 3))
+        check(!selected.lost("bluetooth", 3))
+    }
+
+    @Test fun engineAndActivityCleanupReleaseBothOnce() {
+        val session = CallSessionCleanup()
+        var audio = 0
+        var service = 0
+        session.attach()
+        repeat(2) { session.close({ audio++ }, { service++ }) }
+        check(audio == 1 && service == 1)
+        session.attach()
+        runCatching { session.close({ error("audio cleanup") }, { service++ }) }
+        check(service == 2)
+    }
+
+    @Test fun configuredServicePrefixes() {
+        for (prefix in listOf("", "/dreamlink", "/chat/server-2", "/private_voice")) {
+            check(TuoMengNetwork.validServicePath(prefix))
+        }
+        for (prefix in listOf("//other", "/../private", "/%2e%2e", "/app?override", "path")) {
+            check(!TuoMengNetwork.validServicePath(prefix))
+        }
+    }
 }

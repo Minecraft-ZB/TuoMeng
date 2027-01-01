@@ -12,6 +12,7 @@ permissions:
   contents: read
 
 env:
+  TUOMENG_GATEWAY_IPV4: ${{ vars.TUOMENG_GATEWAY_IPV4 }}
   TUOMENG_DEFAULT_SERVER: ${{ vars.TUOMENG_DEFAULT_SERVER }}
   TUOMENG_ALLOW_EMPTY_SERVER: ${{ github.event_name == 'pull_request' || github.repository != 'Minecraft-ZB/TuoMeng' }}
 
@@ -120,7 +121,7 @@ jobs:
 
   build-windows:
     name: Build Windows x64 (CI Test Artifact)
-    needs: [detect-components, hygiene-and-tests]
+    needs: [detect-components, hygiene-and-tests, flutter-analyze-test]
     if: needs.detect-components.outputs.has_client == 'true'
     runs-on: windows-latest
     steps:
@@ -137,7 +138,7 @@ jobs:
           $source = Join-Path $env:GITHUB_WORKSPACE 'packaging\windows'
           $native = Join-Path $env:GITHUB_WORKSPACE 'apps\client\windows\runner'
           Set-Location -LiteralPath $env:RUNNER_TEMP
-          cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /DNOMINMAX /DUNICODE /D_UNICODE /DTM_TEST_VOICE "$source\test-playback-timing.cpp" "$native\playback_suppression.cpp" "$native\echo_test.cpp" ole32.lib cfgmgr32.lib sapi.lib /Fe:timing.exe
+          cl /nologo /std:c++17 /EHsc /W4 /WX /O2 /DNOMINMAX /DUNICODE /D_UNICODE /DTM_TEST_VOICE "$source\test-playback-timing.cpp" "$native\playback_suppression.cpp" "$native\echo_test.cpp" ole32.lib cfgmgr32.lib sapi.lib bthprops.lib /Fe:timing.exe
           if ($LASTEXITCODE) { throw 'Windows audio compilation failed' }
           .\timing.exe
           if ($LASTEXITCODE) { throw 'Windows audio timing test failed' }
@@ -178,15 +179,12 @@ jobs:
             "--dart-define=TUOMENG_DEFAULT_SERVER=$env:TUOMENG_DEFAULT_SERVER",
             "--dart-define=TUOMENG_UPDATE_CHANNEL=test"
           )
-          # A public IPv4 hint keeps the service reachable with local synthetic DNS.
-          # The client still verifies the original hostname during TLS negotiation.
-          if ($env:TUOMENG_DEFAULT_SERVER) {
-            $service = [Uri]$env:TUOMENG_DEFAULT_SERVER
-            $ipv4 = [Net.Dns]::GetHostAddresses($service.Host) |
-              Where-Object { $_.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork } |
-              Select-Object -First 1
-            if (!$ipv4) { throw 'No IPv4 address for the configured voice gateway' }
-            $argsList += "--dart-define=TUOMENG_GATEWAY_IPV4=$($ipv4.IPAddressToString)"
+          # The deployment operator may supply a stable route hint. Never pin
+          # an address obtained from the build runner's DNS resolver.
+          if ($env:TUOMENG_GATEWAY_IPV4) {
+            $ip = [Net.IPAddress]::Parse($env:TUOMENG_GATEWAY_IPV4)
+            if ($ip.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) { throw 'Expected IPv4' }
+            $argsList += "--dart-define=TUOMENG_GATEWAY_IPV4=$($ip.IPAddressToString)"
           }
           if (-not [string]::IsNullOrWhiteSpace($env:TUOMENG_TEST_UPDATE_PUBKEY)) {
             $cleanPubkey = ($env:TUOMENG_TEST_UPDATE_PUBKEY -replace '[\r\n\s]+', '')
@@ -203,8 +201,9 @@ jobs:
         run: |
           $hasIscc = (Get-Command iscc -ErrorAction SilentlyContinue) -or
             (Test-Path (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"))
-          if (-not $hasIscc) {
-            choco install innosetup -y --no-progress
+          $lang = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\Languages\ChineseSimplified.isl"
+          if (-not $hasIscc -or !(Test-Path -LiteralPath $lang)) {
+            choco upgrade innosetup -y --no-progress
           }
 
       - name: Test Windows installer packaging
@@ -240,7 +239,7 @@ jobs:
 
   build-android:
     name: Build Android APK (CI Test Signing Isolated)
-    needs: [detect-components, hygiene-and-tests]
+    needs: [detect-components, hygiene-and-tests, flutter-analyze-test]
     if: needs.detect-components.outputs.has_client == 'true'
     runs-on: ubuntu-latest
     steps:
@@ -302,6 +301,8 @@ jobs:
             EXTRA_DEFINES+=("--dart-define=TUOMENG_UPDATE_PUBKEY=${TUOMENG_TEST_UPDATE_PUBKEY}")
           fi
           flutter build apk --release "${EXTRA_DEFINES[@]}"
+          # Flutter installs the wrapper on first build in a clean checkout.
+          (cd android && bash gradlew :app:testDebugUnitTest)
 
       - name: Verify the service inside every APK architecture
         run: node packaging/updates/verify-service.mjs android
@@ -331,7 +332,7 @@ jobs:
 
   build-ios-unsigned:
     name: Build iOS (Release No-Codesign + Simulator Debug)
-    needs: [detect-components, hygiene-and-tests]
+    needs: [detect-components, hygiene-and-tests, flutter-analyze-test]
     if: needs.detect-components.outputs.has_client == 'true'
     runs-on: macos-latest
     steps:

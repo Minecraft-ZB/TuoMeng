@@ -248,7 +248,7 @@ test('HTTP renames synchronize across devices and live calls without changing sp
   assert.equal((await get(space, other.token)).body.members[0].deviceKind, 'mobile');
   assert.equal((await post(messages, owner.token, { text: '新消息' })).body.nickname, '新名字');
   const history = (await get(messages, other.token)).body.messages;
-  assert.deepEqual(history.map((m: { nickname: string }) => m.nickname), ['原名', '新名字']);
+  assert.deepEqual(history.map((m: { nickname: string }) => m.nickname), ['新名字', '新名字']);
 });
 
 test('HTTP avatars persist, require current membership, reject stale versions and enforce owner-only writes', async t => {
@@ -316,8 +316,8 @@ test('HTTP avatars persist, require current membership, reject stale versions an
   assert.equal((await post(icon + '/clear', member.token)).status, 403);
   await post(space + '/members', owner.token, { action: 'block', enabled: true, userId: member.user.id });
   assert.equal((await get(icon, member.token)).status, 403);
-  assert.equal((await get(byId, owner.token)).status, 403);
-  assert.equal((await get(space, owner.token)).body.members[1].avatarVersion, undefined);
+  assert.equal((await read(byId, owner.token)).status, 200);
+  assert.equal((await get(space, owner.token)).body.members[1].avatarVersion, version);
   assert.deepEqual((await post(profile + '/clear', member.token)).body, { avatarVersion: null });
   assert.equal((await get(profile, member.token)).status, 404);
   assert.equal((await get('spaces', member.token)).body.user.avatarVersion, undefined);
@@ -595,6 +595,7 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
     await server.close();
     await fsp.unlink(identityDb);
     await fsp.rm(identityDb + '.monitor.sqlite', {force:true});
+    await fsp.rm(identityDb + '.blocks', {recursive:true,force:true});
     await fsp.rmdir(directory);
   });
   const post = (route: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -640,11 +641,11 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   }
   assert.equal((await post(history, { text: '含控制符\x00' }, member.headers)).status, 400);
   assert.equal((await post(history, { text: '  ' }, member.headers)).status, 400);
-  assert.equal((await get(lobby, member.headers)).status, 400);
+  assert.equal((await get(lobby, member.headers)).status, 404);
   assert.equal((await post(lobby, { text: '误发' }, owner.headers)).status, 400);
   const voice = await post(base + '/channels', { action: 'create', name: '语音 2', kind: 'voice' }, mod.headers);
   const voiceId = voice.body.channels.find((c: {name: string}) => c.name === '语音 2').id;
-  assert.equal((await get(base + '/channels/' + voiceId + '/messages', owner.headers)).status, 400);
+  assert.equal((await get(base + '/channels/' + voiceId + '/messages', owner.headers)).status, 404);
   const wrong = await fetch(server.baseUrl + '/api/v1/' + base + '/channels/' + voiceId + '/files', {
     method: 'POST', headers: { ...owner.headers, 'X-File-Name': 'forbidden.txt' }, body: 'old client',
   });
@@ -667,7 +668,7 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   const long = await post(history, { text: longText }, member.headers);
   assert.equal(long.status, 201);
   assert.equal((await get(history + '?after=5', owner.headers)).body.messages[0].text, longText);
-  const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=', 'base64');
+  const png = await sharp({create:{width:1,height:1,channels:4,background:'red'}}).png().toBuffer();
   const upload = (name: string, data: Buffer, headers = member.headers) =>
     fetch(server.baseUrl + '/api/v1/' + scope + '/files', {
       method: 'POST', headers: { ...headers, 'X-File-Name': encodeURIComponent(name), 'Content-Type': 'image/png' },
@@ -687,6 +688,9 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   assert.equal(image.attachment.name, '夏夜 (1).png');
   assert.equal(image.attachment.sizeBytes, png.length);
   const file = scope + '/files/' + image.attachment.id;
+  const preview=await fetch(server.baseUrl+'/api/v1/'+file+'?preview=1',{headers:owner.headers});
+  assert.equal(preview.headers.get('content-type'),'image/webp');
+  assert.equal((await sharp(Buffer.from(await preview.arrayBuffer())).metadata()).width,1);
   assert.equal((await get(file, {})).status, 401);
   assert.equal((await get(file, outside.headers)).status, 404);
   assert.equal((await get(base + '/channels/default/files/' + image.attachment.id, owner.headers)).status, 400);
@@ -758,6 +762,8 @@ test('HTTP persistent chat: isolated history, download, channel deletion and blo
   assert.equal((await post('spaces/join', { inviteCode }, member.headers)).status, 403);
   assert.equal((await post(base + '/voice', {}, member.headers)).status, 403);
   assert.equal((await toggle('block', false)).status, 200);
+  assert.equal((await get(history, member.headers)).status, 404);
+  assert.equal((await post('spaces/join', { inviteCode }, member.headers)).status, 200);
   assert.equal((await get(history, member.headers)).status, 200);
   const remove = { action: 'delete', channelId, confirmHistory: true };
   assert.equal((await post(base + '/channels', remove, mod.headers)).status, 403);
@@ -1005,6 +1011,7 @@ test('healthz, private room-list denial, create secret, and auto livekitUrl reso
   const harness = await startTestServer({
     roomCreateSecret: 'squad-secret-42',
     trustProxy: true,
+    publicBaseUrl: 'https://voice.example.com',
     livekitPublicUrl: 'auto',
     livekitPublicPort: 7880,
   });
@@ -1033,7 +1040,7 @@ test('healthz, private room-list denial, create secret, and auto livekitUrl reso
       headers: {
         'X-Create-Secret': 'squad-secret-42',
         'X-Forwarded-Proto': 'https',
-        'X-Forwarded-Host': 'voice.example.com',
+        'X-Forwarded-Host': 'different.example.com',
       },
       body: { nickname: '房主甲', clientId: 'client-host-1', roomName: '周五开黑' },
     });
@@ -1047,14 +1054,14 @@ test('healthz, private room-list denial, create secret, and auto livekitUrl reso
       `tuomeng://join?server=${encodeURIComponent('https://voice.example.com')}&code=${encodeURIComponent(created.body.inviteCode)}`,
     );
 
-    // Local HTTP request resolves ws://127.0.0.1:7880
+    // Configured public address stays canonical without forwarded headers.
     const createdLocal = await jsonRequest(harness.baseUrl, 'POST', '/api/v1/rooms', {
       headers: { 'X-Create-Secret': 'squad-secret-42' },
       body: { nickname: '房主乙', clientId: 'client-host-2' },
     });
     assert.equal(createdLocal.status, 201);
     assert.equal(createdLocal.body.roomName, '托梦小队');
-    assert.equal(createdLocal.body.livekitUrl, 'ws://127.0.0.1:7880');
+    assert.equal(createdLocal.body.livekitUrl, 'wss://voice.example.com:7880');
   } finally {
     await harness.close();
   }

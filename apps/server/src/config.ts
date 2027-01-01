@@ -47,6 +47,7 @@ export interface ServerConfig {
   joinRateLimitWindowMs: number;
   joinRateLimitMaxAttempts: number;
   trustProxy: boolean;
+  trustProxyHops?: number;
   updatesDir: string;
   logRequests: boolean;
 }
@@ -61,7 +62,7 @@ function parsePositiveInt(
   if (raw === undefined || raw.trim() === '') {
     return fallback;
   }
-  const value = Number.parseInt(raw.trim(), 10);
+  const value = /^\d+$/.test(raw.trim()) ? Number(raw) : NaN;
   if (!Number.isFinite(value) || value < min || value > max) {
     throw new ConfigError(`环境变量 ${name} 必须是 ${min}~${max} 之间的整数`);
   }
@@ -118,6 +119,12 @@ function isInsecureProdSecret(value: string): boolean {
 }
 
 export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
+  for (const [oldName, preferred] of Object.entries({
+    ACCOUNT_DATA_DIR:'TUOMENG_IDENTITY_DB', BETA_INVITE_CODES:'TUOMENG_BETA_PASSCODE',
+    TUOMENG_PUBLIC_BASE_URL:'PUBLIC_BASE_URL',TUOMENG_SESSION_TTL:'SESSION_TTL_SECONDS'
+  })){
+    if(env[oldName]?.trim() && !env[preferred]?.trim())throw new ConfigError(oldName+' is unsupported. Configure '+preferred+' explicitly.');
+  }
   const allowDevDefaults = env.TUOMENG_ALLOW_DEV_DEFAULTS?.trim().toLowerCase() === 'true';
 
   const rawLivekitKey = env.LIVEKIT_API_KEY?.trim() ?? '';
@@ -243,6 +250,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     10_000,
   );
   const trustProxy = parseBool(env.TRUST_PROXY, false);
+  const trustProxyHops = parsePositiveInt(env.TRUST_PROXY_HOPS, 1, 'TRUST_PROXY_HOPS', 1, 10);
+  if (trustProxy && !allowDevDefaults && !publicBaseUrl) {
+    throw new ConfigError('生产环境开启 TRUST_PROXY 时必须配置 PUBLIC_BASE_URL');
+  }
   const updatesDir = path.resolve(env.UPDATES_DIR?.trim() || 'updates-data');
   const logRequests = parseBool(env.LOG_REQUESTS, true);
 
@@ -255,7 +266,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   return {
     host,
     port,
-    serverVersion: env.SERVER_VERSION?.trim() || '0.2.7',
+    serverVersion: env.SERVER_VERSION?.trim() || '0.4.0',
     identityDb: env.TUOMENG_IDENTITY_DB?.trim() || path.resolve('data/identity.sqlite'),
     providers: configuredProviders(env, publicBaseUrl),
     betaPasscode,
@@ -277,6 +288,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
     joinRateLimitWindowMs,
     joinRateLimitMaxAttempts,
     trustProxy,
+    trustProxyHops,
     updatesDir,
     logRequests,
   };

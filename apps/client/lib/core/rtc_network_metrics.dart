@@ -24,6 +24,11 @@ class RtcNetworkMonitor {
   final void Function(List<rtc.StatsReport> stats, int? pulse)?
   onPublisherStats;
   final _sampler = RtcMetricsSampler();
+  final _window = <double>[];
+  int? _lastSummary, _lastAlert;
+  String? _lastRoute;
+  double? _previousRtt;
+  String? _transport, _candidate;
   Timer? _timer;
   bool _polling = false;
   int _micRevision = 0;
@@ -50,6 +55,10 @@ class RtcNetworkMonitor {
     _timer?.cancel();
     _timer = null;
     _lastPoll = null;
+    _lastSummary = _lastAlert = null;
+    _previousRtt = null;
+    _lastRoute = null;
+    _window.clear();
     _empty = 0;
     _sampler.resetReceiver();
     resetSender();
@@ -87,6 +96,18 @@ class RtcNetworkMonitor {
         frames,
       );
       final sample = _sampler.sample(reports, sending: sending);
+      _transport = _candidate = null;
+      for (final list in reports) {
+        final ids = {for (final entry in list) entry.id:entry.values};
+        final selected = list.where((r) => r.type == 'transport')
+            .map((r) => r.values['selectedCandidatePairId']).nonNulls.toSet();
+        for (final r in list.where((r) => r.type == 'candidate-pair')) {
+          if (!selected.contains(r.id) && !(selected.isEmpty && _yes(r.values['selected']))) continue;
+          final local = ids[r.values['localCandidateId']];
+          _transport ??= local?['protocol']?.toString().toLowerCase();
+          _candidate ??= local?['candidateType']?.toString().toLowerCase();
+        }
+      }
       onSample(sample);
       _report(sample, reports.every((s) => s.isEmpty));
     } catch (e) {
@@ -129,10 +150,30 @@ class RtcNetworkMonitor {
     num? round(double? n) =>
         n == null || !n.isFinite ? null : (n * 100).round() / 100;
     final loss = _sampler.intervalLossPct;
+    final rtt = s.rttMs;
+    if (rtt != null) _window.add(rtt);
+    final alert = (loss ?? 0) >= 3 || (rtt ?? 0) >= 500 ||
+        (rtt != null && _previousRtt != null && (rtt - _previousRtt!).abs() >= 150);
+    final changed = log.route != _lastRoute;
+    _previousRtt = rtt;
+    _lastRoute = log.route;
+    final summary = _lastSummary == null || time - _lastSummary! >= 60000;
+    final urgent = alert && (_lastAlert == null || time - _lastAlert! >= 5000);
+    if (!summary && !changed && !urgent && !(wasMissing && !empty)) return;
+    if (urgent) _lastAlert = time;
+    final sorted = _window.toList()..sort();
+    if (summary || changed) {
+      _lastSummary = time;
+      _window.clear();
+    }
     Diagnostics.event(
       'voice.quality',
       {
         'rttMs': ?round(s.rttMs),
+        if (sorted.isNotEmpty) 'p50Ms': round(sorted[(sorted.length-1) ~/ 2]),
+        if (sorted.isNotEmpty) 'p95Ms': round(sorted[((sorted.length-1)*.95).round()]),
+        'transport': ?_transport,
+        'candidate': ?_candidate,
         'lossPct': ?round(loss),
         'jitterMs': ?round(s.jitterMs),
         'sendKbps': ?round(s.sendKbps),
@@ -143,7 +184,7 @@ class RtcNetworkMonitor {
         if (empty) 'missing': _empty,
         'code': ?_failure,
       },
-      level: (loss ?? 0) >= 10 || (s.rttMs ?? 0) >= 500 ? 'warn' : 'info',
+      level: alert ? 'warn' : 'info',
     );
   }
 }
@@ -328,7 +369,8 @@ class RtcMetricsSampler {
     return NetworkMetricsSnapshot(
       rttMs: rtt == null ? null : rtt * 1000,
       jitterMs: jitterSec == null ? null : jitterSec * 1000,
-      packetLossPercent: total > 0 ? lost / total * 100 : remoteLoss,
+      packetLossPercent: intervalLossPct ?? remoteLoss ??
+          (total > 0 && _incoming.isNotEmpty ? lost / total * 100 : null),
       sendKbps: kbps,
       updatedAt: DateTime.now(),
     );

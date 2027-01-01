@@ -12,6 +12,7 @@ import 'diagnostics.dart';
 import 'livekit_adapter.dart';
 import 'local_voice_activity.dart';
 import 'member_latency.dart';
+import 'listening_levels.dart';
 import 'mic_policy.dart';
 import 'microphone_flow.dart';
 import 'models.dart';
@@ -52,6 +53,7 @@ class VoiceRoomController extends ChangeNotifier {
       const UserProfileSettings(clientId: 'initializing');
   bool _initialized = false;
   bool _busy = false;
+  int _admission = 0;
   String? _statusMessage;
   String? _errorMessage;
   String? _microphoneError;
@@ -64,7 +66,12 @@ class VoiceRoomController extends ChangeNotifier {
   bool _background = false;
   bool _androidMediaInterrupted = false;
   bool _playingOtherMedia = false;
+  final microphoneLevel=ValueNotifier<double>(0);
   late final _activity = LocalVoiceActivity(
+    sensitivity:()=>_settings.voiceSensitivity,
+    onLevel:(value){
+      if(!_disposed)microphoneLevel.value=_liveInput?value.clamp(0,1).toDouble():0;
+    },
     windows: _bridge.platformName == 'windows',
     readSender: () => _liveKit is RealLiveKitAdapter
         ? _liveKit.localMicrophoneLevel()
@@ -86,13 +93,17 @@ class VoiceRoomController extends ChangeNotifier {
 
   void _syncMicFeedback() {
     final live = _liveInput;
+    if(!live && !_disposed)microphoneLevel.value=0;
     if (!live) _activeSpeakers.remove(_session?.participantId);
     _activity.request(live && !_background && _liveKit is RealLiveKitAdapter);
     if (_bridge.platformName == 'windows') {
       // Follow the endpoint WebRTC actually selected, including any fallback
       // after a pinned speaker disconnects. Do not guess from the saved ID.
       _playback.request(
-        _settings.playbackSuppressionEnabled && live,
+        _settings.playbackSuppressionEnabled &&
+            (live || (_readyForAudioFeedback && _micRunning &&
+                isMicActivelyPublishing && _policy.pttTransmitting &&
+                (_pttReleaseTimer?.isActive ?? false))),
         outputDeviceId: _activeOutput,
         mode: _settings.playbackMode,
       );
@@ -103,14 +114,17 @@ class VoiceRoomController extends ChangeNotifier {
     _micRunning = false;
     _pttDown = false;
     _activity.request(false);
+    if(!_disposed)microphoneLevel.value=0;
     _activeSpeakers.remove(_session?.participantId);
     _playback.request(false);
   }
 
   Future<void> setPlaybackSuppression(bool enabled, {PlaybackMode? mode}) async {
     if (_disposed || _bridge.platformName != 'windows') return;
+    final device=_activeOutput??_settings.selectedOutputDeviceId;
     _settings = _settings.copyWith(
       playbackSuppressionEnabled: enabled,
+      speakerModes:device==null||mode==null?null:{..._settings.speakerModes,device:mode},
       playbackMode: mode,
     );
     _syncMicFeedback();
@@ -184,7 +198,11 @@ class VoiceRoomController extends ChangeNotifier {
   int? _remoteRosterSession;
   final Map<String, MemberStateSyncPayload> _remotePeerStates =
       <String, MemberStateSyncPayload>{};
-  final Map<String, double> _memberVolumes = <String, double>{};
+  final _levels = ListeningLevels();
+  Map<String,double> get _memberVolumes => _levels.current;
+  bool get _listeningOnly => _bridge.platformName == 'android' &&
+      _micPermission != MicPermissionState.granted && _micPermission != MicPermissionState.unsupported;
+  static const _permissionNotice = '正在旁听。点开麦允许使用麦克风后才能说话。';
   final List<ChatMessage> _chatMessages = <ChatMessage>[];
 
   Timer? _pttReleaseTimer;
@@ -223,7 +241,7 @@ class VoiceRoomController extends ChangeNotifier {
   UserProfileSettings get settings => _settings;
   bool get initialized => _initialized;
   bool _localTest = false;
-  bool get isBusy => _busy || _localTest;
+  bool get isBusy => _busy || _localTest || _leaving != null;
 
   // Acquire before opening the dialog. Admission, tray joins and invite links
   // must not start a call while a local recording or replay is in progress.
@@ -411,6 +429,16 @@ class VoiceRoomController extends ChangeNotifier {
       return;
     }
     await _bridge.initialize();
+    if (_liveKit case RealLiveKitAdapter media) {
+      media.currentTicket = () => _session?.livekitToken;
+      media.renewTicket = _performBackgroundSessionRenew;
+      media.preferDirect = () {
+        if (!_readyForAudioFeedback || _openingMedia || _reconnectingSession) return;
+        unawaited(_handleUnexpectedLiveKitDisconnect(
+          const LiveKitDisconnectInfo(reasonName: 'directRestored'),
+        ));
+      };
+    }
     await _bridge.initializeDesktopWindow(title: '托梦');
 
     _settings = await _profileStore.load();
@@ -485,9 +513,7 @@ class VoiceRoomController extends ChangeNotifier {
         if (_disposed || _session == null) return;
         // Speaking and mute changes also emit rosters. Only fetch roles
         // immediately when a new participant ID appears after initial sync.
-        final joined = _spaceCall &&
-            _remoteRosterSession == _audioSession &&
-            list.any((p) => !_liveKitRemotes.containsKey(p.identity));
+        final joined = list.any((p) => !_liveKitRemotes.containsKey(p.identity));
         _remoteRosterSession = _audioSession;
         _liveKitRemotes
           ..clear()
@@ -500,8 +526,9 @@ class VoiceRoomController extends ChangeNotifier {
         if (!_reconnectingSession &&
             _connectionPhase == RoomConnectionPhase.connected) {
           if (joined) {
-            unawaited(refreshRoomState());
-            if (_playingOtherMedia) unawaited(_applyRemoteVolumesToLiveKit());
+            if (_spaceCall) unawaited(refreshRoomState());
+            unawaited(_broadcastLocalState());
+            unawaited(_applyRemoteVolumesToLiveKit());
           }
           _channelSounds.roster(_liveKitRemotes.keys,
               audible: _canPlayChannelSounds);
@@ -607,7 +634,7 @@ class VoiceRoomController extends ChangeNotifier {
     if (_disposed || _windowsAudio == null) return;
     _settingsVisible = visible;
     _watchDevices();
-    if (visible && _devicesLoaded) unawaited(refreshAudioDevices());
+    if (visible) unawaited(refreshAudioDevices());
   }
 
   void _watchDevices() {
@@ -707,6 +734,9 @@ class VoiceRoomController extends ChangeNotifier {
             await _bridge.selectAudioOutputDevice(fallback);
         if (_disposed || session != _audioSession) return;
         _activeOutput = ok ? fallback : null;
+        if(ok && _settings.speakerModes.isNotEmpty) {
+          _settings=_settings.copyWith(playbackMode:_settings.speakerModes[_activeOutput]??PlaybackMode.auto);
+        }
         if (!prepare) _syncMicFeedback();
         if (!ok && fallback != null) warnings.add('输出切换失败，请刷新设备后重试。');
       }
@@ -823,6 +853,10 @@ class VoiceRoomController extends ChangeNotifier {
     _micPermission = state;
     if (state == MicPermissionState.granted ||
         state == MicPermissionState.unsupported) {
+      return true;
+    }
+    if (_listeningOnly) {
+      _statusMessage = _permissionNotice;
       return true;
     }
     _errorMessage = state == MicPermissionState.permanentlyDenied
@@ -968,6 +1002,7 @@ class VoiceRoomController extends ChangeNotifier {
     if (_leaving != null) await _leaving;
     if (_disposed || isBusy || isInRoom) return;
     _busy = true;
+    final admission = ++_admission;
     clearMessages();
     try {
       if (!await _ensureMicPermissionBeforeJoin()) return;
@@ -977,8 +1012,10 @@ class VoiceRoomController extends ChangeNotifier {
       _spaceInviteCode = inviteCode;
       await _enterRoomWithSession(session, muted: firstVisit || startMuted, deafened: startDeafened);
     } finally {
-      if (!isInRoom) _spaceCall = false;
-      _busy = false;
+      if (admission == _admission) {
+        if (!isInRoom) _spaceCall = false;
+        _busy = false;
+      }
       _safeNotify();
     }
   }
@@ -1018,6 +1055,11 @@ class VoiceRoomController extends ChangeNotifier {
     final audioSession = ++_audioSession;
     _voiceReplaced = false;
     _session = session;
+    _levels.clear();
+    if (_liveKit is RealLiveKitAdapter) {
+      _liveKit.waitForMemberIdentity = _spaceCall && _settings.listeningLevels.containsValue(0);
+    }
+    _connectionPhase = RoomConnectionPhase.connecting;
     _openingMedia = true;
     _serverSnapshot = null;
     _chatMessages.clear();
@@ -1028,12 +1070,14 @@ class VoiceRoomController extends ChangeNotifier {
     _memberLatency.clear();
 
     _policy.enterRoom(
-      muted: muted || _settings.manualMuted || _needsMobileUnmute,
+      muted: muted || _settings.manualMuted || _needsMobileUnmute || _listeningOnly,
       deafened: deafened || _settings.deafened,
       hostMuted: session.isHostMuted,
     );
     if (_needsMobileUnmute) _statusMessage = _mobileMuteNotice;
     _policy.setInputMode(_settings.inputMode);
+    _safeNotify();
+    if (!_currentCall(audioSession)) return;
     if (_bridge.platformName == 'android') {
       // Start while the activity is visible, before the media handshake.
       await _bridge.startCallBackgroundSession(_buildNotificationConfig());
@@ -1096,6 +1140,7 @@ class VoiceRoomController extends ChangeNotifier {
     // service may otherwise reuse the same participant for a rapid rejoin.
     return _leaving ??= _leaveCurrentRoom(notice, keepForMove).whenComplete(() {
       _leaving = null;
+      _safeNotify();
     });
   }
 
@@ -1112,6 +1157,10 @@ class VoiceRoomController extends ChangeNotifier {
     final audible = _canPlayChannelSounds;
     _channelSounds.suspend();
     _cancelTimers();
+    if (_spaceCall) {
+      ++_admission;
+      _busy = false;
+    }
     _session = null;
     ++_audioSession;
     _androidMediaInterrupted = false;
@@ -1132,6 +1181,7 @@ class VoiceRoomController extends ChangeNotifier {
     _spaceCall = false;
     _firstVoiceNotice = false;
     _spaceInviteCode = null;
+    _levels.clear();
     _serverSnapshot = null;
     _connectionPhase = RoomConnectionPhase.idle;
     _activeSpeakers.clear();
@@ -1213,6 +1263,17 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> setManualMuted(bool muted) async {
     if (_disposed || !isInRoom || (!muted && (_firstVoiceNotice || isHostMuted))) return;
     if (_policy.manualMuted == muted) return;
+    if (!muted && _listeningOnly) {
+      final generation = _audioSession;
+      await _ensureMicPermissionBeforeJoin();
+      if (!_currentCall(generation) || isHostMuted || _firstVoiceNotice || _listeningOnly) {
+        _safeNotify();
+        return;
+      }
+      if (_statusMessage == _permissionNotice) _statusMessage = null;
+      await _bridge.updateCallBackgroundSession(_buildNotificationConfig());
+      if (!_currentCall(generation) || isHostMuted) return;
+    }
     _pttReleaseTimer?.cancel();
     final wasOpen = isMicActivelyPublishing;
     final manual = _readyForAudioFeedback && inputMode == VoiceInputMode.vad;
@@ -1300,6 +1361,21 @@ class VoiceRoomController extends ChangeNotifier {
     _safeNotify();
   }
 
+  Future<void> setGameTools({bool? hud,bool? passthrough,bool? hotkeys,int? releaseMs}) async {
+    if(_disposed || _bridge.platformName!='windows')return;
+    _settings=_settings.copyWith(gameHud:hud,gameHudPassthrough:passthrough,callHotkeys:hotkeys,
+      pttReleaseDelayMs:releaseMs?.clamp(0,1000));
+    _safeNotify();
+    await _profileStore.save(_settings);
+  }
+
+  Future<void> setVoiceSensitivity(int sensitivity) async {
+    if (_disposed) return;
+    _settings = _settings.copyWith(voiceSensitivity:sensitivity);
+    _safeNotify();
+    await _profileStore.save(_settings);
+  }
+
   Future<void> _prepareVoiceQuality() async {
     await _qualityQueue;
     if (_disposed || !isInRoom) return;
@@ -1357,9 +1433,18 @@ class VoiceRoomController extends ChangeNotifier {
   /// 调节单个远端成员的收听音量（0% ~ 200%）。
   Future<void> setMemberVolume(String participantId, double volume) async {
     final clamped = RoomMemberView.listeningVolume(volume);
-    _memberVolumes[participantId] = clamped;
+    final levels = _levels.persist(participantId,clamped,_settings.listeningLevels);
+    if (levels != null) _settings = _settings.copyWith(listeningLevels:levels);
     _safeNotify();
     await _applyRemoteVolumesToLiveKit();
+    if (levels != null && identical(_settings.listeningLevels,levels)) {
+      try {
+        await _profileStore.save(_settings);
+      } catch (_) {
+        _statusMessage='本次音量已调整，重进后可能需要重新设置';
+        _safeNotify();
+      }
+    }
   }
 
   /// 切换桌面音频输入设备（严禁破坏手动静音状态）。
@@ -1627,6 +1712,7 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> _refreshRoomState({
     bool probeVoice = false,
     bool confirmRecovery = false,
+    bool retryRenewal = true,
   }) async {
     final current = _session;
     if (current == null || _settings.serverUrl.isEmpty ||
@@ -1661,6 +1747,13 @@ class VoiceRoomController extends ChangeNotifier {
         throw const ApiException(code: ApiErrorCode.unauthorized, message: '');
       }
       _serverSnapshot = snapshot;
+      if (_spaceCall && selfInServer != null) {
+        _levels.refresh(_settings.serverUrl,current.participantId,snapshot.members,_settings.listeningLevels);
+        if (_liveKit is RealLiveKitAdapter) {
+          _liveKit.waitForMemberIdentity = selfInServer.actorId != null && _settings.listeningLevels.containsValue(0);
+        }
+        unawaited(_applyRemoteVolumesToLiveKit());
+      }
       if (checkVoice && _readyForAudioFeedback && !_openingMedia) {
         if (_resumeChecks > 0) _resumeChecks--;
         final confirmedMissing = _missingVoice && snapshot.voiceConnected == false;
@@ -1715,12 +1808,15 @@ class VoiceRoomController extends ChangeNotifier {
           _session?.roomId != current.roomId) {
         return;
       }
-      if (checkVoice) _missingVoice = false;
       // Android can defer timers while another app is playing. The state
       // endpoint has no grace period; renewal can still validate this seat.
-      if (e.code == ApiErrorCode.unauthorized && !_openingMedia &&
+      if (retryRenewal && e.code == ApiErrorCode.unauthorized && !_openingMedia &&
           !_reconnectingSession) {
         await _performBackgroundSessionRenew();
+        if (checkVoice && _currentCall(generation) &&
+            _session?.sessionToken != current.sessionToken) {
+          await _refreshRoomState(probeVoice: true, retryRenewal: false);
+        }
         return;
       }
       if (_terminalSessionFailure(e)) {
@@ -1730,7 +1826,6 @@ class VoiceRoomController extends ChangeNotifier {
       }
     } catch (_) {
       if (confirmRecovery) rethrow;
-      if (!stale() && checkVoice) _missingVoice = false;
       // 轮询瞬时失败不中断通话。
     }
   }
@@ -1758,19 +1853,19 @@ class VoiceRoomController extends ChangeNotifier {
       if (!_policy.pttTransmitting) {
         _policy.setPttTransmitting(true);
         await _applyMicPolicyToLiveKit();
+        await _broadcastLocalState();
         _safeNotify();
       } else {
         _syncMicFeedback();
       }
     } else {
-      // Do not keep the playback reference open during the PTT audio tail.
       _pttDown = false;
-      _syncMicFeedback();
       _pttReleaseTimer?.cancel();
       final delayMs = _settings.pttReleaseDelayMs;
       if (delayMs <= 0) {
         _policy.setPttTransmitting(false);
         await _applyMicPolicyToLiveKit();
+        await _broadcastLocalState();
         _safeNotify();
       } else {
         _pttReleaseTimer = Timer(Duration(milliseconds: delayMs), () {
@@ -1779,8 +1874,10 @@ class VoiceRoomController extends ChangeNotifier {
           }
           _policy.setPttTransmitting(false);
           unawaited(_applyMicPolicyToLiveKit());
+          unawaited(_broadcastLocalState());
           _safeNotify();
         });
+        _syncMicFeedback();
       }
     }
   }
@@ -1834,6 +1931,9 @@ class VoiceRoomController extends ChangeNotifier {
         await refreshAudioDevices();
         if (isInRoom) {
           if (_windowsAudio == null) await _applyMicPolicyToLiveKit();
+          if (_liveKit case RealLiveKitAdapter media) {
+            media.invalidateRemoteLevels();
+          }
           await _applyRemoteVolumesToLiveKit();
         }
         _safeNotify();
@@ -1900,8 +2000,15 @@ class VoiceRoomController extends ChangeNotifier {
       case TrayActionType.toggleDeafen:
         await toggleDeafen();
       case TrayActionType.showWindow:
-      case TrayActionType.quitApp:
         break;
+      case TrayActionType.quitApp:
+        try {
+          await leaveRoom().timeout(const Duration(milliseconds: 1500));
+        } catch (e) {
+          Diagnostics.event('voice.leave', {'phase':'failed','code':Diagnostics.code(e)}, level:'warn');
+        } finally {
+          await _bridge.finishTrayQuit();
+        }
     }
   }
 
@@ -2017,6 +2124,7 @@ class VoiceRoomController extends ChangeNotifier {
       'mediaAbsent' => 'media_absent',
       'sdkTimeout' => 'sdk_timeout',
       'micStalled' => 'mic_stalled',
+      'directRestored' => 'route',
       'serverShutdown' || 'serverRestart' || 'migration' => 'server_restart',
       'signal' || 'signalClose' || 'signalLoss' || 'signalDisconnected' ||
       'stateMismatch' => 'signal',
@@ -2066,7 +2174,7 @@ class VoiceRoomController extends ChangeNotifier {
     _safeNotify();
     if (!_currentCall(generation)) return;
     unawaited(_syncRecoveryNotification());
-    if (reason == 'sdk_timeout' || reason == 'media_absent' || reason == 'mic_stalled') {
+    if (reason == 'sdk_timeout' || reason == 'media_absent' || reason == 'mic_stalled' || reason == 'route') {
       // We took over a transport that the SDK still thinks is alive. Stop
       // that retry loop before it can publish a stale microphone track.
       await _closeLostTransport();
@@ -2265,7 +2373,7 @@ class VoiceRoomController extends ChangeNotifier {
         _currentCall(generation) &&
         _readyForAudioFeedback &&
         !_openingMedia &&
-        inputMode == VoiceInputMode.vad &&
+        (inputMode == VoiceInputMode.vad || (request.issue != null && _pttDown)) &&
         isMicActivelyPublishing &&
         (_micPermission == MicPermissionState.granted ||
             _micPermission == MicPermissionState.unsupported);
@@ -2328,7 +2436,7 @@ class VoiceRoomController extends ChangeNotifier {
         enabled,
         audioProcessing: _settings.audioProcessing,
         inputDeviceId: _inputId,
-        forceRestartTrack: forceRestartTrack,
+        forceRestartTrack: forceRestartTrack || (!enabled && _bridge.platformName == 'android' && _policy.interruptedBySystem),
       );
       if (!_disposed && revision == _micRevision && isInRoom) {
         _microphoneError = null;
@@ -2367,7 +2475,7 @@ class VoiceRoomController extends ChangeNotifier {
     final payload = MemberStateSyncPayload(
       senderId: current.participantId,
       micChangedByUser: micChangedByUser,
-      muted: _blockedInput || _policy.manualMuted || _policy.deafened || _policy.hostMuted,
+      muted: !isMicActivelyPublishing,
       deafened: _policy.deafened,
       inputMode: _policy.inputMode,
     );
@@ -2485,9 +2593,15 @@ class VoiceRoomController extends ChangeNotifier {
     });
   }
 
+  bool _spaceUpdatesActive=false;
+  void setSpaceUpdates(bool active){
+    if (_spaceUpdatesActive==active || _disposed) return;
+    _spaceUpdatesActive=active;
+    if(isSpaceCall && _statePollTimer!=null)_startRoomStatePolling();
+  }
   void _startRoomStatePolling() {
     _statePollTimer?.cancel();
-    _statePollTimer = Timer.periodic(const Duration(seconds: 8), (_) {
+    _statePollTimer = Timer.periodic(Duration(seconds: _spaceUpdatesActive && _spaceCall?60:8), (_) {
       if (!_disposed && isInRoom) {
         unawaited(_refreshRoomState(probeVoice: true));
       }
@@ -2537,6 +2651,7 @@ class VoiceRoomController extends ChangeNotifier {
       unawaited(_profileStore.save(_settings));
     }
     _channelSounds.dispose();
+    microphoneLevel.dispose();
     _cancelTimers();
     for (final sub in _subscriptions) {
       unawaited(sub.cancel());

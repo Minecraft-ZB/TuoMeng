@@ -484,6 +484,7 @@ class RoomSessionData {
 /// 服务端成员快照条目。
 class ServerRoomMember {
   const ServerRoomMember({
+    this.actorId,
     required this.participantId,
     required this.nickname,
     required this.role,
@@ -492,6 +493,7 @@ class ServerRoomMember {
     this.deviceKind,
   });
 
+  final String? actorId;
   final String participantId;
   final String nickname;
   final String role;
@@ -504,6 +506,7 @@ class ServerRoomMember {
   factory ServerRoomMember.fromJson(Map<String, dynamic> json) {
     final joinedRaw = json['joinedAt']?.toString();
     return ServerRoomMember(
+      actorId: json['actorId'] as String?,
       participantId: (json['participantId'] ?? '').toString(),
       nickname: (json['nickname'] ?? '玩家').toString(),
       role: (json['role'] ?? 'member').toString(),

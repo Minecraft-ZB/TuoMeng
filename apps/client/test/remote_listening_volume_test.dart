@@ -12,6 +12,8 @@ class _AudioSource extends Fake implements rtc.MediaStreamTrack {
   final String id;
   @override
   String get kind => 'audio';
+  @override
+  bool enabled = true;
 }
 
 class _Remote extends Fake implements lk.RemoteAudioTrack {
@@ -78,6 +80,36 @@ void main() {
       ]);
     },
   );
+
+  test('zero closes the remote track even if the first native gain fails',
+      () async {
+    const channel = MethodChannel('FlutterWebRTC.Method');
+    final media = RealLiveKitAdapter();
+    final remote = _Remote('changing-track');
+    var calls = 0;
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      if (call.method == 'setVolume' && calls++ == 0) {
+        throw PlatformException(code: 'lost device');
+      }
+      return null;
+    });
+    addTearDown(() async {
+      await media.dispose();
+      messenger.setMockMethodCallHandler(channel, null);
+    });
+    Future<void> set(double v, {bool deafen = false}) async {
+      await media.applyRemoteVolumes(
+          participantVolumes: {'peer': v}, deafened: deafen);
+      await media.applySingleRemoteTrackVolume('peer', remote);
+    }
+    await set(0);
+    expect(remote.mediaStreamTrack.enabled, false);
+    expect(calls, 2);
+    await set(1, deafen: true);
+    expect(remote.mediaStreamTrack.enabled, false);
+    await set(0.4);
+    expect(remote.mediaStreamTrack.enabled, true);
+  });
 
   test('room member copies keep a boosted listening volume in range', () {
     const peer = RoomMemberView(

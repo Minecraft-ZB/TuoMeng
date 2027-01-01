@@ -5,7 +5,7 @@ import '../../core/portraits.dart';
 import '../../core/room_controller.dart';
 import '../dream_ui.dart';
 
-const _missingPing = '暂时没有延迟数据，灰色不代表掉线。互看延迟需要双方都使用托梦 0.3.1 或更新版本。';
+const _missingPing = '暂未收到延迟数据，仍可正常通话。';
 
 /// Room-only RTT, never a guess based on a different listener's connection.
 class VoicePing extends StatelessWidget {
@@ -193,7 +193,7 @@ class RoomVolume extends StatelessWidget {
 
     return Container(
       decoration: BoxDecoration(
-        color: const Color(0x66091427),
+        color: channelBase,
         borderRadius: BorderRadius.circular(12),
       ),
       padding: const EdgeInsets.symmetric(horizontal: 3),

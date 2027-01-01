@@ -207,11 +207,25 @@ test('text, empty, oversized and over-budget datagrams never reach the target', 
   }
   const f = await fixture(t, { packetsPerSecond: 1 });
   const ws = await f.connect();
-  const ended = once(f.sockets[0], 'close');
+  const pong = once(ws, 'pong');
   ws.send(Buffer.alloc(16));
   ws.send(Buffer.alloc(16));
-  await ended;
+  ws.ping();
+  await pong;
+  assert.equal(f.route.droppedUpstream, 1);
+  assert.equal(f.route.size, 1);
   assert.equal(f.sockets[0].sends.length, 1);
+});
+
+test('a 700 packet voice burst does not close an authorized connection', async t => {
+  const f = await fixture(t);
+  const ws = await f.connect();
+  for (let i = 0; i < 700; ++i) ws.send(Buffer.alloc(20));
+  const pong = once(ws, 'pong');
+  ws.ping();
+  await pong;
+  assert.equal(f.route.size, 1);
+  assert.equal(f.route.droppedUpstream, 0);
 });
 
 test('bounded backpressure drops late packets and resumes once drained', async t => {

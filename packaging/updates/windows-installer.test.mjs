@@ -41,6 +41,16 @@ function workspace(t) {
   return tmp.path;
 }
 
+test('Windows installer localizes, registers invites and waits for the verified in-app updater to exit', () => {
+  const script = fs.readFileSync(path.join(repo, 'packaging/windows/tuomeng.iss'), 'utf8');
+  assert.match(script, /MessagesFile: "compiler:Languages\\ChineseSimplified\.isl"/);
+  assert.match(script, /Software\\Classes\\tuomeng\\shell\\open\\command.*""%1""/);
+  assert.match(script, /ValueName: "URL Protocol"/);
+  assert.match(script, /CurrentVersion\\Run"; ValueType: none; ValueName: "TuoMeng"; Flags: uninsdeletevalue/);
+  assert.match(script, /if not IsAppUpdate then Exit;[\s\S]*TUOMENGPID[\s\S]*WaitForSingleObject\(Client, 12000\)[\s\S]*CloseHandle\(Client\)/);
+  assert.doesNotMatch(script, /TerminateProcess|taskkill/i);
+});
+
 test('Windows publishing rejects archive paths, renames, wrong versions and installer types before copying', async t => {
   const dir = workspace(t);
   const { privateKey, publicKey } = crypto.generateKeyPairSync('ed25519');
@@ -149,6 +159,9 @@ test('Windows packager requires ISCC and a clean output, then hashes only the se
   assert.match(missing.stderr, /Inno Setup compiler/);
   assert.deepEqual(fs.readdirSync(output), []);
   fs.writeFileSync(compiler, '@exit /b 9\r\n');
+  assert.match(run().stderr, /ChineseSimplified\.isl/);
+  fs.mkdirSync(path.join(dir, 'Languages'));
+  fs.writeFileSync(path.join(dir, 'Languages', 'ChineseSimplified.isl'), 'mock');
   assert.match(run().stderr, /ISCC failed/);
   assert.deepEqual(fs.readdirSync(output), []);
   fs.writeFileSync(compiler, '@echo MZ mock installer>"%TM_SETUP%"\r\n@exit /b 0\r\n');

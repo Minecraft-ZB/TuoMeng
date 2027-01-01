@@ -6,6 +6,34 @@ import 'package:tuomeng/core/direct_network.dart';
 import 'package:tuomeng/core/direct_voice.dart';
 
 void main() {
+  test('one lost first attempt is retried, authorization errors are not', () async {
+    var attempts = 0;
+    final result = await retryVoiceConnect(() async {
+      if (++attempts == 1) throw const SocketException('lost');
+      return 1;
+    });
+    expect(result, 1);
+    expect(attempts, 2);
+    await expectLater(retryVoiceConnect(() async {
+      ++attempts;
+      throw const WebSocketException('401');
+    }), throwsA(isA<WebSocketException>()));
+    expect(attempts, 3);
+  });
+
+  test('an unusable first interface cannot hide the healthy second route', () async {
+    final options = [
+      for (final i in [1, 2])
+        (index:i,local:InternetAddress('192.168.1.$i'),gateway:InternetAddress('203.0.113.24')),
+    ];
+    final route = await chooseVoiceRoute(options, (option) async {
+      if (option.index == 1) throw const SocketException('down');
+      return true;
+    });
+    expect(route, options[1]);
+    expect(await chooseVoiceRoute(options, (_) async => false), isNull);
+    expect(await chooseVoiceRoute([options.first], (_) async => throw StateError('unnecessary')), options.first);
+  });
   test(
     'WebSocket handshakes resolve default ports before either socket path',
     () async {

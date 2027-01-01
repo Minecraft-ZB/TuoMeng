@@ -12,6 +12,8 @@ import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.net.wifi.WifiManager
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
@@ -31,6 +33,12 @@ class TuoMengVoiceService : Service() {
 
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
+    private var currentNotification: Notification? = null
+    private var usesMicrophone = false
+    private val handler = Handler(Looper.getMainLooper())
+    private val renewal = Runnable {
+        if (foreground === this) acquireLocks()
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -83,12 +91,6 @@ class TuoMengVoiceService : Service() {
                 val isDeafened = intent?.getBooleanExtra(EXTRA_IS_DEAFENED, false) ?: false
                 val memberCount = intent?.getIntExtra(EXTRA_MEMBER_COUNT, 1) ?: 1
 
-                if (!hasRecordAudioPermission(this)) {
-                    Log.w(TAG, "RECORD_AUDIO permission missing; skipping microphone foreground service")
-                    stopAndCleanup()
-                    return START_NOT_STICKY
-                }
-
                 val notification = buildCallNotification(
                     roomName = roomName,
                     statusText = statusText,
@@ -132,6 +134,7 @@ class TuoMengVoiceService : Service() {
     }
 
     private fun refreshNotification(notification: Notification): Boolean {
+        currentNotification = notification
         return try {
             val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return false
@@ -146,12 +149,17 @@ class TuoMengVoiceService : Service() {
 
     private fun promoteToForeground(notification: Notification): Boolean {
         return try {
-            val fgsType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            } else {
-                0
+            val canRecord = hasRecordAudioPermission(this)
+            val fgsType = when {
+                canRecord && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q ->
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                else -> 0
             }
             ServiceCompat.startForeground(this, NOTIFICATION_ID, notification, fgsType)
+            usesMicrophone = canRecord
+            currentNotification = notification
             true
         } catch (sec: SecurityException) {
             Log.e(TAG, "Failed to start microphone foreground service", sec)
@@ -174,6 +182,8 @@ class TuoMengVoiceService : Service() {
     }
 
     private fun acquireLocks() {
+        handler.removeCallbacks(renewal)
+        handler.postDelayed(renewal, 8 * 60_000L)
         try {
             if (wakeLock == null) {
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -184,9 +194,8 @@ class TuoMengVoiceService : Service() {
                     setReferenceCounted(false)
                 }
             }
-            if (wakeLock?.isHeld == false) {
-                wakeLock?.acquire()
-            }
+            // Renew only while this service owns the live call.
+            wakeLock?.acquire(10 * 60_000L)
         } catch (e: RuntimeException) {
             Log.w(TAG, "Failed to acquire PARTIAL_WAKE_LOCK", e)
         }
@@ -213,6 +222,7 @@ class TuoMengVoiceService : Service() {
     }
 
     private fun releaseLocks() {
+        handler.removeCallbacks(renewal)
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
@@ -243,7 +253,7 @@ class TuoMengVoiceService : Service() {
         val channel = NotificationChannel(
             CHANNEL_ID,
             getString(R.string.tuomeng_voice_channel_name),
-            NotificationManager.IMPORTANCE_LOW,
+            NotificationManager.IMPORTANCE_DEFAULT,
         ).apply {
             description = getString(R.string.tuomeng_voice_channel_description)
             setShowBadge(false)
@@ -291,7 +301,8 @@ class TuoMengVoiceService : Service() {
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setCategory(NotificationCompat.CATEGORY_CALL)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
             .addAction(0, if (isMuted) "取消静音" else "静音", muteActionIntent)
             .addAction(0, if (isDeafened) "取消闭耳" else "闭耳", deafenActionIntent)
@@ -340,6 +351,16 @@ class TuoMengVoiceService : Service() {
         @Volatile private var foreground: TuoMengVoiceService? = null
         val isRunning: Boolean get() = foreground != null
 
+        fun refresh(context: Context) {
+            val service = foreground ?: return
+            val notification = service.currentNotification ?: return
+            if (service.usesMicrophone != hasRecordAudioPermission(context)) {
+                service.promoteToForeground(notification)
+            } else {
+                service.refreshNotification(notification)
+            }
+        }
+
         fun hasRecordAudioPermission(context: Context): Boolean {
             return ContextCompat.checkSelfPermission(
                 context,
@@ -356,9 +377,6 @@ class TuoMengVoiceService : Service() {
             isDeafened: Boolean,
             memberCount: Int,
         ): Boolean {
-            if (!hasRecordAudioPermission(context)) {
-                return false
-            }
             foreground?.let { service ->
                 return service.refreshNotification(
                     service.buildCallNotification(roomName, statusText, isMuted, isDeafened, memberCount),

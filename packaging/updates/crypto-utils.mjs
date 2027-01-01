@@ -22,8 +22,9 @@ export const VALID_CHANNEL_RE = /^[a-z0-9][a-z0-9-]{0,31}$/;
 export const VALID_FILENAME_RE = /^[A-Za-z0-9._-]+$/;
 
 export function assertValidChannel(channel) {
-  if (typeof channel !== 'string' || !VALID_CHANNEL_RE.test(channel)) {
-    throw new Error(`Invalid channel "${channel}"; expected lowercase [a-z0-9-]`);
+  if (typeof channel !== 'string' || !VALID_CHANNEL_RE.test(channel) ||
+      !['stable', 'beta', 'test', 'friends-beta'].includes(channel)) {
+    throw new Error(`Invalid channel "${channel}"; expected stable, beta, test or friends-beta`);
   }
 }
 

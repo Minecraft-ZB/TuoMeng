@@ -12,6 +12,7 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:livekit_client/src/core/engine.dart';
 
 import 'direct_network.dart';
+import 'voice_route_recovery.dart';
 import 'diagnostics.dart';
 
 void _reportRoute(String route, {Object? failure}) {
@@ -26,8 +27,10 @@ void _reportRoute(String route, {Object? failure}) {
 
 Future<lk.Room> createVoiceRoom(
   String url,
-  String token,
-  lk.RoomOptions options,
+  VoiceTicket ticket,
+  lk.RoomOptions options, {
+  required void Function() fallback,
+  }
 ) async {
   final service = Uri.tryParse(url);
   if (!directNetwork.canPreferVoice ||
@@ -45,6 +48,8 @@ Future<lk.Room> createVoiceRoom(
       final route = await directNetwork.forVoice(url);
       if (route == null) {
         _reportRoute('system');
+        // A network switch can make a physical route available later.
+        fallback();
         return rtc.createPeerConnection(config, constraints);
       }
       _reportRoute('physical');
@@ -63,7 +68,9 @@ Future<lk.Room> createVoiceRoom(
         response['peerConnectionId'] as String,
         config,
         route,
-        () => connectVoiceStream(directNetwork.endpoint!, route, token),
+        () => ticket.connect((grant) =>
+            connectVoiceStream(directNetwork.endpoint!, route, grant)),
+        fallback,
       );
     },
   );
@@ -214,7 +221,7 @@ class VoiceDatagramPath {
               if (stream.readyState == WebSocket.open) stream.add(data.data);
             } else if (!_udpBlocked) {
               _compatibility ??= Timer(
-                const Duration(milliseconds: 145),
+                const Duration(milliseconds: 400),
                 _tryStream,
               );
               try {
@@ -267,6 +274,7 @@ class VoiceDatagramPath {
 /// starting makes the winner depend on the order of packets after rejoining.
 class VoiceCandidateGate {
   VoiceCandidateGate({
+    this.onFallback,
     required this.route,
     required this.open,
     required this.connected,
@@ -276,6 +284,7 @@ class VoiceCandidateGate {
 
   final VoiceRoute route;
   final Future<VoiceDatagramPath> Function() open;
+  final void Function()? onFallback;
   final bool Function() connected;
   final Future<void> Function(rtc.RTCIceCandidate) send;
   final Future<void> Function(rtc.RTCSessionDescription) apply;
@@ -308,9 +317,9 @@ class VoiceCandidateGate {
     if (!_direct && isGatewayCandidate(item.candidate ?? '', route)) {
       _direct = true;
       _deadline?.cancel();
-      // Silent UDP starts the authenticated stream after 145 ms. Its
-      // connection timeout is 2400 ms; allow a further ICE exchange.
-      _deadline = Timer(const Duration(milliseconds: 3200), () {
+      // Silent UDP starts the authenticated stream after 400 ms. Its
+      // first dial can be retried. Native ICE remains available at 3.9 s.
+      _deadline = Timer(const Duration(milliseconds: 3900), () {
         if (!connected()) disconnected();
       });
     } else if (!_direct) {
@@ -322,6 +331,7 @@ class VoiceCandidateGate {
   void disconnected() {
     if (_ended || _released || _pending.isEmpty) return;
     _reportRoute('fallback');
+    onFallback?.call();
     _released = true;
     _deadline?.cancel();
     final candidates = _pending.values.toList();
@@ -470,10 +480,13 @@ class VoiceCandidateGate {
 }
 
 class _PhysicalPeer extends RTCPeerConnectionNative {
-  _PhysicalPeer(super.id, super.configuration, this.route, this.connectStream);
+  _PhysicalPeer(super.id, super.configuration, this.route, this.connectStream,
+      this.fallback);
+  final void Function() fallback;
   final VoiceRoute route;
   final Future<WebSocket> Function() connectStream;
   late final _gate = VoiceCandidateGate(
+    onFallback: fallback,
     route: route,
     open: () => VoiceDatagramPath.open(route, connect: connectStream),
     connected: () =>

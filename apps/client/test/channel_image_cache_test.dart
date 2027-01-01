@@ -13,6 +13,8 @@ class _Chat extends Fake implements SpaceClient {
   @override
   final String id = 'space';
   @override
+  String get service => 'example';
+  @override
   String imageScope(String account, String channel) =>
       (account == 'account' ? 'a' : 'b') * 64;
   int downloads = 0;

@@ -1,6 +1,10 @@
-part of 'space_panel.dart';
+import 'package:flutter/material.dart';
+import '../../core/space_client.dart';
+import '../dream_ui.dart';
+import '../secret_toggle.dart';
+import 'space_shared.dart';
 
-Future<bool> _confirm(
+Future<bool> confirmSpaceAction(
   BuildContext context,
   String title,
   String body,
@@ -35,7 +39,7 @@ Future<bool> _confirm(
 
 /// Keep form state and a failed save in the same window; a rejected password,
 /// duplicate channel name or changed permission must not pop the panel.
-Future<T?> _editor<T extends Object>(
+Future<T?> showSpaceEditor<T extends Object>(
   BuildContext context, {
   required String title,
   String submitLabel = '保存',
@@ -167,18 +171,18 @@ Future<bool> confirmDeleteSpace(
   try {
     data = await client.detail();
   } catch (e) {
-    if (context.mounted) _notify(context, spaceError(e));
+    if (context.mounted) showSpaceNotice(context, spaceError(e));
     return false;
   }
   if (!context.mounted || ModalRoute.of(context)?.isCurrent != true) {
     return false;
   }
   if (!data.owner) {
-    _notify(context, '只有房主可以删除服务器。');
+    showSpaceNotice(context, '只有房主可以删除服务器。');
     return false;
   }
   if (data.channels.any((c) => c.people > 0)) {
-    _notify(context, '请等所有人离开语音频道后再删除。');
+    showSpaceNotice(context, '请等所有人离开语音频道后再删除。');
     return false;
   }
   final name = data.name.isEmpty ? client.name : data.name;
@@ -188,7 +192,7 @@ Future<bool> confirmDeleteSpace(
     '${data.channels.length} 个频道',
   ].join('  ·  ');
   String typed = '';
-  final result = await _editor<bool>(
+  final result = await showSpaceEditor<bool>(
     context,
     title: '永久删除「$name」？',
     submitLabel: '永久删除',
@@ -202,7 +206,7 @@ Future<bool> confirmDeleteSpace(
       const SizedBox(height: 10),
       const Text('所有成员都会失去访问权限。频道、聊天记录、附件和成员记录都会被删除，无法恢复。'),
       const SizedBox(height: 16),
-      Text('请完整输入服务器名称「$name」确认。', style: _caption),
+      Text('请完整输入服务器名称「$name」确认。', style: spaceCaption),
       const SizedBox(height: 8),
       TextField(
         key: const Key('space_delete_name'),
@@ -219,39 +223,52 @@ Future<bool> confirmDeleteSpace(
     },
   );
   if (result == true && context.mounted) {
-    _notify(context, '已删除「$name」');
+    showSpaceNotice(context, '已删除「$name」');
   }
   return result ?? false;
 }
 
-TextField _passwordInput({
+Widget _passwordInput({
   required String label,
   required ValueChanged<String> change,
   VoidCallback? submit,
-}) => TextField(
+}) => _SpacePassword(label:label,onChanged:change,onSubmit:submit);
+
+class _SpacePassword extends StatefulWidget{
+  const _SpacePassword({required this.label,required this.onChanged,this.onSubmit});
+  final String label;
+  final ValueChanged<String> onChanged;
+  final VoidCallback? onSubmit;
+  @override State<_SpacePassword> createState()=>_SpacePasswordState();
+}
+class _SpacePasswordState extends State<_SpacePassword> {
+ bool hidden=true;
+ @override Widget build(BuildContext context)=>TextField(
   key: const Key('space_password'),
-  autofocus: submit != null,
-  obscureText: true,
+  autofocus: widget.onSubmit != null,
+  obscureText: hidden,
   enableSuggestions: false,
   autocorrect: false,
   enableIMEPersonalizedLearning: false,
   maxLength: 64,
-  onChanged: change,
-  onSubmitted: submit == null ? null : (_) => submit(),
+  onChanged: widget.onChanged,
+  onSubmitted: widget.onSubmit == null ? null : (_) => widget.onSubmit!(),
   decoration: InputDecoration(
     prefixIcon: const Icon(Icons.lock_outline_rounded),
-    labelText: label,
+    labelText: widget.label,
+    suffixIcon:SecretToggle(hidden:hidden,toggle:()=>setState(()=>hidden=!hidden)),
     counterText: '',
   ),
 );
+}
 
-Future<SpaceDetail?> _unlockChannel(
+Future<SpaceDetail?> unlockSpaceChannel(
   BuildContext context,
   SpaceClient client,
   VoiceChannel c,
 ) {
   String password = '';
-  return _editor<SpaceDetail>(
+  return showSpaceEditor<SpaceDetail>(
     context,
     title: '进入「${c.name}」',
     submitLabel: '解锁频道',
@@ -262,7 +279,7 @@ Future<SpaceDetail?> _unlockChannel(
         submit: submit,
       ),
       const SizedBox(height: 10),
-      const Text('此密码只用于解锁该频道。解锁后可直接查看历史消息。', style: _caption),
+      const Text('此密码只用于解锁该频道。解锁后可直接查看历史消息。', style: spaceCaption),
     ],
     save: () {
       if (password.trim().isEmpty) throw const FormatException('请输入频道密码');
@@ -305,7 +322,7 @@ class _PasswordEdit {
     const SizedBox(height: 6),
     Text(
       server ? '仅新加入时验证，现有成员不受影响。' : '单独验证频道密码。更换后其他成员需重新解锁。',
-      style: _caption,
+      style: spaceCaption,
     ),
     const SizedBox(height: 20),
   ];
@@ -370,7 +387,7 @@ Widget _identityChips(
   );
 }
 
-Future<SpaceDetail?> _editServer(
+Future<SpaceDetail?> editSpaceServer(
   BuildContext context,
   SpaceClient client,
   SpaceDetail data,
@@ -380,8 +397,14 @@ Future<SpaceDetail?> _editServer(
   final roles = data.roles.toSet();
   String name = '';
   String? error;
-  int created = 0;
-  return _editor<SpaceDetail>(
+  final roleInput= TextEditingController();
+  final roleFocus = FocusNode();
+  void releaseFields() {
+    WidgetsBinding.instance.addPostFrameCallback((_){
+      roleInput.dispose(); roleFocus.dispose();
+    });
+  }
+  return showSpaceEditor<SpaceDetail>(
     context,
     title: '服务器设置与身份',
     fields: (change, submit) {
@@ -402,13 +425,14 @@ Future<SpaceDetail?> _editServer(
         error = null;
         roles.add(role);
         name = '';
-        created++;
+        roleInput.clear();
+        roleFocus.requestFocus();
       });
       return [
         ...password.fields(change, server: true),
         _rule('谁可以查看并分享加入 ID', invite, (v) => change(() => invite = v)),
         const SizedBox(height: 8),
-        const Text('缩小邀请范围时会更换加入 ID，原邀请将失效。', style: _caption),
+        const Text('缩小邀请范围时会更换加入 ID，原邀请将失效。', style: spaceCaption),
         const Divider(height: 30, color: nightLine),
         const Text(
           '自定义身份',
@@ -417,7 +441,7 @@ Future<SpaceDetail?> _editServer(
         const SizedBox(height: 6),
         const Text(
           '保存后，在成员菜单分配身份。移除身份会取消所有人的该身份，仍被频道使用的身份无法移除。',
-          style: _caption,
+          style: spaceCaption,
         ),
         const SizedBox(height: 10),
         Wrap(
@@ -437,7 +461,9 @@ Future<SpaceDetail?> _editServer(
           children: [
             Expanded(
               child: TextField(
-                key: ValueKey('role-name-$created'),
+                key: const ValueKey('role-name-0'),
+                controller:roleInput,
+                focusNode:roleFocus,
                 maxLength: 24,
                 decoration: InputDecoration(
                   labelText: '新身份名称',
@@ -446,7 +472,8 @@ Future<SpaceDetail?> _editServer(
                   counterText: '',
                 ),
                 onChanged: (s) => name = s,
-                onSubmitted: (_) => add(),
+                onEditingComplete: () {},
+                onSubmitted: (_) { if (roleInput.value.composing.isCollapsed) add(); },
               ),
             ),
             TextButton(onPressed: add, child: const Text('添加')),
@@ -467,10 +494,10 @@ Future<SpaceDetail?> _editServer(
             : null,
       );
     },
-  );
+  ).whenComplete(releaseFields);
 }
 
-Future<SpaceDetail?> _editChannel(
+Future<SpaceDetail?> editSpaceChannel(
   BuildContext context,
   SpaceClient client,
   SpaceDetail data,
@@ -486,7 +513,7 @@ Future<SpaceDetail?> _editChannel(
       write = channel?.writeAccess ?? 'member';
   final roles = channel?.roles.toSet() ?? <String>{};
   final writers = channel?.writeRoles.toSet() ?? <String>{};
-  return _editor<SpaceDetail>(
+  return showSpaceEditor<SpaceDetail>(
     context,
     title: creating ? '新建$type' : '$type设置',
     submitLabel: creating ? '创建频道' : '保存',
@@ -497,6 +524,7 @@ Future<SpaceDetail?> _editChannel(
         autofocus: creating,
         maxLength: 40,
         onChanged: (value) => name = value,
+        onFieldSubmitted: (_) => submit(),
         decoration: InputDecoration(
           labelText: '频道名称',
           prefixIcon: Icon(text ? Icons.tag_rounded : Icons.volume_up_rounded),
@@ -526,7 +554,7 @@ Future<SpaceDetail?> _editChannel(
         data.roles.isEmpty
             ? '只有能进入频道的成员才可以发言。房主可在服务器设置中添加自定义身份。'
             : '指定身份时，满足其中一个身份即可。只有能进入频道的成员才可以发言。',
-        style: _caption,
+        style: spaceCaption,
       ),
     ],
     save: () {
@@ -550,18 +578,18 @@ Future<SpaceDetail?> _editChannel(
   );
 }
 
-Future<SpaceDetail?> _assignRoles(
+Future<SpaceDetail?> assignSpaceRoles(
   BuildContext context,
   SpaceClient client,
   SpaceDetail data,
   SpaceMember person,
 ) {
   final selected = person.roles.toSet();
-  return _editor<SpaceDetail>(
+  return showSpaceEditor<SpaceDetail>(
     context,
     title: '为 ${person.name} 分配身份',
     fields: (change, submit) => [
-      const Text('可以同时拥有多个身份。取消勾选后，该成员会失去该身份赋予的权限。', style: _caption),
+      const Text('可以同时拥有多个身份。取消勾选后，该成员会失去该身份赋予的权限。', style: spaceCaption),
       const SizedBox(height: 12),
       _identityChips(data.roles, selected, change),
     ],

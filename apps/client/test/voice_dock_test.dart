@@ -185,6 +185,28 @@ Future<void> _render(
 Finder _key(String value) => find.byKey(Key(value));
 
 void main() {
+  testWidgets('mobile hangup requires confirmation, cancellation never opens the mic', (tester) async {
+    final room = _fixture(tester,'android')..isDeafened=true;
+    await _render(tester,room,360,compact:true);
+    await tester.tap(_key('mute_toggle_button'));
+    await tester.pumpAndSettle();
+    expect(find.text('已闭耳，请先取消闭耳'),findsOneWidget);
+    await tester.tap(_key('leave_room_button'));
+    await tester.pumpAndSettle();
+    expect(room.actions,isEmpty);
+    await tester.tap(find.text('继续通话'));
+    await tester.pumpAndSettle();
+    expect(room.actions,isEmpty);
+    await tester.tap(_key('leave_room_button'));
+    await tester.pumpAndSettle();
+    await tester.tap(_key('confirm_leave_room'));
+    await tester.pumpAndSettle();
+    expect(room.actions,['leave']);
+    room..isBusy = true..connectionPhase=RoomConnectionPhase.connecting..refresh();
+    await tester.pumpAndSettle();
+    await tester.tap(_key('leave_room_button'));
+    expect(room.actions,['leave','leave']);
+  });
   testWidgets(
     'Android audio recovery keeps mute and hangup across phone layouts',
     (tester) async {
@@ -402,10 +424,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.textContaining('24 ms'), findsNothing);
       expect(find.text('正在重连'), findsOneWidget);
+      expect(tester.widget<IconButton>(_key('leave_room_button')).onPressed, isNotNull);
       for (final key in [
         'mute_toggle_button',
         'deafen_toggle_button',
-        'leave_room_button',
       ]) {
         expect(tester.widget<IconButton>(_key(key)).onPressed, isNull);
       }

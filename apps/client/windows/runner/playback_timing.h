@@ -19,6 +19,7 @@ class PlaybackTimeline {
   // Coalesce adjacent packets on the render clock. A real pause in the
   // mixer leaves a hole in the timeline, not a shortened Bluetooth delay.
   void Begin(int64_t timestamp, int rate, bool discontinuity) {
+    if (rate != rate_ && rate != 48000) BuildKernel(rate);
     if (!started_ || rate_ != rate || timestamp - write_at_ > 960 ||
         timestamp - write_at_ < -960 ||
         (discontinuity && std::abs(timestamp - write_at_) > 96)) {
@@ -33,14 +34,21 @@ class PlaybackTimeline {
   void Sample(float value) {
     if (!std::isfinite(value)) value = 0.0f;
     if (fresh_) {
-      previous_ = value;
+      history_.fill(value);
       fresh_ = false;
     }
+    cursor_ = (cursor_ + 1) % kTaps;
+    history_[cursor_] = value;
     // Fractional source position is carried between packets. 44.1 kHz and
     // non-integral packet sizes do not accumulate a timing error.
     while (phase_ < 48000) {
-      const float sample = rate_ == 48000 ? value :
-          previous_ + (value - previous_) * (static_cast<float>(phase_) / 48000.0f);
+      float sample = value;
+      if (rate_ != 48000) {
+        sample = 0.f;
+        const auto& taps = kernel_[phase_ * kPhases / 48000];
+        for (int j = 0; j < kTaps; ++j)
+          sample += taps[j] * history_[(cursor_ + kTaps - j) % kTaps];
+      }
       if (current_.count == 0) current_.first = write_at_;
       current_.data[current_.count++] = sample;
       ++write_at_;
@@ -48,7 +56,6 @@ class PlaybackTimeline {
       phase_ += rate_;
     }
     phase_ -= 48000;
-    previous_ = value;
   }
 
   void End() {
@@ -109,7 +116,29 @@ class PlaybackTimeline {
   int64_t next_ = 0;
   int phase_ = 0;
   int rate_ = 0;
-  float previous_ = 0.0f;
+  // A short, causal Blackman-windowed sinc. The render thread creates this
+  // table only on a format change. AEC measures the constant group delay.
+  static constexpr int kTaps = 128, kPhases = 64;
+  std::array<std::array<float, kTaps>, kPhases> kernel_{};
+  std::array<float, kTaps> history_{};
+  int cursor_ = 0;
+  void BuildKernel(int rate) {
+    constexpr double pi = 3.141592653589793;
+    const double cutoff = 0.447 * std::min(1., 48000. / rate);
+    for (int p = 0; p < kPhases; ++p) {
+      auto& taps = kernel_[p];
+      double sum = 0;
+      for (int i = 0; i < kTaps; ++i) {
+        const double x = i - kTaps / 2 + static_cast<double>(p) / kPhases;
+        const double sinc = x == 0 ? 2 * cutoff :
+            std::sin(2 * pi * cutoff * x) / (pi * x);
+        const double a = 2 * pi * i / (kTaps - 1);
+        taps[i] = static_cast<float>(sinc * (.42 - .5 * std::cos(a) + .08 * std::cos(2 * a)));
+        sum += taps[i];
+      }
+      for (auto& tap : taps) tap = static_cast<float>(tap / sum);
+    }
+  }
   bool started_ = false;
   bool reading_ = false;
   bool fresh_ = true;

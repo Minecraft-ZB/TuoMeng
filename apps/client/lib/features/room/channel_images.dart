@@ -28,12 +28,22 @@ class ChannelImages {
     try {
       final scope = client.imageScope(user, channel);
       if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(scope)) return null;
-      final root = await getApplicationSupportDirectory();
-      return File(path.join(root.path, 'channel-images-v1', scope, '$key.png'));
+      final root = await ChatCache.root(ChatCache.owner(_service,user));
+      final dest = File(path.join(root.path,scope,'$key.png'));
+      if(!await dest.exists()){
+        final previous=File(path.join((await getApplicationSupportDirectory()).path,'channel-images-v1',scope,'$key.png'));
+        if(await previous.exists()){
+          await dest.parent.create(recursive:true);
+          await previous.rename(dest.path);
+        }
+      }
+      return dest;
     } catch (_) {
       return null;
     }
   }
+
+  String get _service => client.service;
 
   ui.Image? lookup(SharedFile file) {
     final k = _key(file);
@@ -80,7 +90,7 @@ class ChannelImages {
           }
         }
         if (image == null && valid() && !_disposed) {
-          final data = await client.download(channel, file);
+          final data = file.preview ? await client.preview(channel,file) : await client.download(channel, file);
           if (!valid()) return;
           image = (await _firstFrame(data, 768)).image;
           if (valid() && dest != null) {
@@ -152,7 +162,12 @@ class ChannelImages {
     try {
       var total = 0;
       final files = <({File file, FileStat stat})>[];
+      final folders=<Directory>[];
       await for (final item in root.list(recursive: true, followLinks: false)) {
+        if(item is Directory)folders.add(item);
+        if(item is File && item.path.endsWith('.tmp') && now.difference(await item.lastModified())>const Duration(hours:1)){
+          await item.delete();
+        }
         if (item is! File ||
             !RegExp(r'^[0-9a-f]{64}\.png$').hasMatch(path.basename(item.path))) {
           continue;
@@ -163,9 +178,12 @@ class ChannelImages {
       }
       files.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
       for (final entry in files) {
-        if (total <= 512 * 1024 * 1024) break;
+        if (total <= (Platform.isAndroid||Platform.isIOS?128:512) * 1024 * 1024) break;
         await entry.file.delete();
         total -= entry.stat.size;
+      }
+      for(final d in folders.reversed) {
+        if(await d.exists() && await d.list().isEmpty)await d.delete();
       }
     } catch (_) {}
   }
@@ -197,6 +215,8 @@ class ChannelImages {
     _memory.clear();
     _dimensions.clear();
     if (denied) {
+      final user=account;
+      if(user!=null)unawaited(ChatCache.clear(ChatCache.owner(_service,user),scope:client.imageScope(user,channel)));
       _pending.clear();
       _saving.clear();
     }

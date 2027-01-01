@@ -23,10 +23,16 @@ const _kinds = {
   'app.update',
 };
 const _numbers = {
+  'maxBitrate',
   'attempt',
   'durationMs',
   'delayMs',
   'rttMs',
+  'p50Ms',
+  'p95Ms',
+  'captureFrames',
+  'referenceFrames',
+  'echoDelayMs',
   'lossPct',
   'jitterMs',
   'sendKbps',
@@ -46,6 +52,7 @@ const _numbers = {
   'skipped',
 };
 const _flags = {
+  'red',
   'muted',
   'deafened',
   'hostMuted',
@@ -108,6 +115,8 @@ const _operations = {
 final _enums = <String, Set<String>>{
   'method': {'GET', 'POST'},
   'route': _routes,
+  'transport': {'udp','tcp','tls','other'},
+  'candidate': {'host','relay','srflx','prflx','unknown'},
   'operation': _operations,
   'phase': {
     'start',

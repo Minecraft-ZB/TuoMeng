@@ -31,7 +31,10 @@ import io.github.minecraftzb.tuomeng.CallAudioFocus.MediaDecision
  * - 隐私最小化：通过 AudioFocusRequest 与 AudioManager.mode 识别系统来电打断，不索要 READ_PHONE_STATE；
  * - 安全约束：恢复音频焦点或设备热插拔后，仅上报生命周期事件，绝不绕过 Dart 层手动静音锁。
  */
-class TuoMengAudioController(private val appContext: Context) {
+class TuoMengAudioController(
+    private val appContext: Context,
+    private val onCallStream: (Boolean) -> Unit,
+) {
 
     private val audioManager = appContext.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -51,6 +54,17 @@ class TuoMengAudioController(private val appContext: Context) {
     private var preferredRoute: String? = null
     private var scoStartedByUs: Boolean = false
     private var lastReportedRoute: String? = null
+    private val selectedOutput = CallRoute()
+    private fun lostOutput(route: String, id: Int? = null) {
+        if (!isCallSessionActive || !selectedOutput.lost(route, id)) return
+        preferredRoute = null
+        TuoMengEventBridge.emitLifecycleEvent(
+            type = "audioDeviceLost",
+            reason = "当前通话耳机已断开，已自动安全静音",
+            shouldResumeAudio = true,
+            activeRoute = getCurrentAudioOutputRoute(),
+        )
+    }
     private var monitoringStarted: Boolean = false
 
     private var commDeviceListenerApi31: AudioManager.OnCommunicationDeviceChangedListener? = null
@@ -72,13 +86,9 @@ class TuoMengAudioController(private val appContext: Context) {
                 ) {
                     stopLegacyBluetoothSco()
                 }
-                val currentRoute = getCurrentAudioOutputRoute()
-                TuoMengEventBridge.emitLifecycleEvent(
-                    type = "audioDeviceLost",
-                    reason = "检测到外接耳机或蓝牙麦克风断开，已自动安全静音",
-                    shouldResumeAudio = true,
-                    activeRoute = currentRoute,
-                )
+                for (device in removedExternal) {
+                    if (device.isSink) lostOutput(mapDeviceTypeToRoute(device.type), device.id)
+                }
                 notifyRouteChanged("audio_device_removed", force = true)
             }
         }
@@ -91,12 +101,7 @@ class TuoMengAudioController(private val appContext: Context) {
                 Intent.ACTION_HEADSET_PLUG -> {
                     val state = intent.getIntExtra("state", -1)
                     if (state == 0) {
-                        TuoMengEventBridge.emitLifecycleEvent(
-                            type = "audioDeviceLost",
-                            reason = "有线耳机已拔出，已自动安全静音",
-                            shouldResumeAudio = true,
-                            activeRoute = getCurrentAudioOutputRoute(),
-                        )
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) lostOutput(ROUTE_WIRED_HEADSET)
                     }
                     notifyRouteChanged(
                         if (state == 1) "wired_headset_plugged" else "wired_headset_unplugged",
@@ -105,12 +110,10 @@ class TuoMengAudioController(private val appContext: Context) {
                 }
 
                 AudioManager.ACTION_AUDIO_BECOMING_NOISY -> {
-                    TuoMengEventBridge.emitLifecycleEvent(
-                        type = "audioDeviceLost",
-                        reason = "音频输出设备已断开，已自动安全静音",
-                        shouldResumeAudio = true,
-                        activeRoute = getCurrentAudioOutputRoute(),
-                    )
+                    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
+                        lostOutput(ROUTE_WIRED_HEADSET)
+                        lostOutput(ROUTE_BLUETOOTH)
+                    }
                     notifyRouteChanged("audio_becoming_noisy", force = true)
                 }
 
@@ -121,12 +124,7 @@ class TuoMengAudioController(private val appContext: Context) {
                     )
                     if (state == AudioManager.SCO_AUDIO_STATE_DISCONNECTED && scoStartedByUs) {
                         scoStartedByUs = false
-                        TuoMengEventBridge.emitLifecycleEvent(
-                            type = "audioDeviceLost",
-                            reason = "蓝牙通话链路已断开，已自动安全静音",
-                            shouldResumeAudio = true,
-                            activeRoute = getCurrentAudioOutputRoute(),
-                        )
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) lostOutput(ROUTE_BLUETOOTH)
                     }
                     notifyRouteChanged("bluetooth_sco_state_$state", force = true)
                 }
@@ -140,12 +138,7 @@ class TuoMengAudioController(private val appContext: Context) {
                         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && scoStartedByUs) {
                             stopLegacyBluetoothSco()
                         }
-                        TuoMengEventBridge.emitLifecycleEvent(
-                            type = "audioDeviceLost",
-                            reason = "蓝牙耳机已断开，已自动安全静音",
-                            shouldResumeAudio = true,
-                            activeRoute = getCurrentAudioOutputRoute(),
-                        )
+                        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) lostOutput(ROUTE_BLUETOOTH)
                     }
                     notifyRouteChanged("bluetooth_connection_state_$state", force = true)
                 }
@@ -273,7 +266,10 @@ class TuoMengAudioController(private val appContext: Context) {
     }
 
     fun resumeCallAudio(): Boolean {
-        if (!isCallSessionActive || !focus.paused || systemBusy() || media.signal().blocked) return false
+        if (!focus.canRetry(isCallSessionActive, systemBusy())) {
+            Log.i(TAG, "audio_resume_rejected: phone_or_inactive")
+            return false
+        }
         abandonVoiceAudioFocus()
         if (requestVoiceAudioFocus(acceptDelayed = false) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
             observeFocus(Change.LOSS, "audio_focus_denied")
@@ -282,6 +278,15 @@ class TuoMengAudioController(private val appContext: Context) {
         if (systemBusy()) {
             abandonVoiceAudioFocus()
             observeFocus(Change.LOSS, "system_phone_call", true)
+            return false
+        }
+        enterCommunicationMode()
+        val signal = media.signal(retrying = true)
+        if (systemBusy() || signal.blocked) {
+            Log.i(TAG, "audio_resume_rejected: busy, silenced=${signal.silenced}")
+            releaseCommunicationMode()
+            abandonVoiceAudioFocus()
+            observeFocus(Change.LOSS, "audio_focus_loss")
             return false
         }
         observeFocus(Change.RETRY_GRANTED, "audio_focus_regained", false)
@@ -293,6 +298,15 @@ class TuoMengAudioController(private val appContext: Context) {
         isCallSessionActive = false
         stopPlaybackChecks()
         preferredRoute = null
+        selectedOutput.update(null, null)
+        releaseCommunicationMode()
+        abandonVoiceAudioFocus()
+        if (activeSharedInstance === this) activeSharedInstance = null
+    }
+
+    private fun releaseCommunicationMode() {
+        onCallStream(false)
+        if (!ownsMode && !scoStartedByUs) return
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             try {
@@ -310,8 +324,6 @@ class TuoMengAudioController(private val appContext: Context) {
             }
         }
 
-        abandonVoiceAudioFocus()
-
         try {
             // Release our own communication-mode request, never request a
             // system-owned mode saved during an incoming call.
@@ -322,9 +334,6 @@ class TuoMengAudioController(private val appContext: Context) {
             ownsMode = false
         }
 
-        if (activeSharedInstance === this) {
-            activeSharedInstance = null
-        }
     }
 
     fun listAudioDevices(): List<Map<String, Any?>> {
@@ -604,7 +613,7 @@ class TuoMengAudioController(private val appContext: Context) {
                     .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
-                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK)
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
                     .setAudioAttributes(attrs)
                     .setAcceptsDelayedFocusGain(acceptDelayed)
                     .setWillPauseWhenDucked(false)
@@ -617,7 +626,7 @@ class TuoMengAudioController(private val appContext: Context) {
                 audioManager.requestAudioFocus(
                     listener,
                     AudioManager.STREAM_VOICE_CALL,
-                    AudioManager.AUDIOFOCUS_GAIN_TRANSIENT_MAY_DUCK,
+                    AudioManager.AUDIOFOCUS_GAIN,
                 )
             }
         } catch (e: RuntimeException) {
@@ -658,6 +667,7 @@ class TuoMengAudioController(private val appContext: Context) {
         try {
             audioManager.mode = AudioManager.MODE_IN_COMMUNICATION
             ownsMode = true
+            onCallStream(true)
         } catch (e: RuntimeException) {
             Log.w(TAG, "Failed to enter MODE_IN_COMMUNICATION", e)
         }
@@ -686,7 +696,7 @@ class TuoMengAudioController(private val appContext: Context) {
             awaitingPlayback = true
             // A player commonly requests focus before the first output frame.
             // Repeated requests must not keep extending the decision window.
-            mainHandler.postDelayed(playbackDeadline, 400)
+            mainHandler.postDelayed(playbackDeadline, CallAudioFocus.PLAYBACK_GRACE_MS)
         }
         media.start()
         checkPlayback()
@@ -761,6 +771,8 @@ class TuoMengAudioController(private val appContext: Context) {
         if (event.resume) {
             enterCommunicationMode()
             restoreRouteAfterInterruption()
+        } else {
+            releaseCommunicationMode()
         }
         val eventReason = when {
             event == Event.PHONE_START && reason != "audio_mode_in_call" &&
@@ -781,7 +793,7 @@ class TuoMengAudioController(private val appContext: Context) {
         val route = preferredRoute ?: return
         // A headset may have been connected while focus belonged to a call.
         if (route == ROUTE_SPEAKER &&
-            getCurrentAudioOutputRoute() != ROUTE_SPEAKER
+            getCurrentAudioOutputRoute() in setOf(ROUTE_BLUETOOTH, ROUTE_WIRED_HEADSET)
         ) {
             preferredRoute = null
             return
@@ -795,6 +807,22 @@ class TuoMengAudioController(private val appContext: Context) {
         force: Boolean = false,
     ) {
         val route = explicitRoute ?: getCurrentAudioOutputRoute()
+        if (isCallSessionActive && !focus.paused) {
+            val currentId = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                runCatching { audioManager.communicationDevice?.id }.getOrNull()
+            } else null
+            // Some OEMs report the changed communication device before the
+            // physical removal. Preserve the safety signal in that order too.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && route != lastReportedRoute) {
+                val available = runCatching { audioManager.availableCommunicationDevices }.getOrNull()
+                for (kind in listOf(ROUTE_WIRED_HEADSET, ROUTE_BLUETOOTH)) {
+                    if (available != null && available.none { mapDeviceTypeToRoute(it.type) == kind }) {
+                        lostOutput(kind)
+                    }
+                }
+            }
+            selectedOutput.update(route, currentId)
+        }
         if (!force && route == lastReportedRoute) return
         lastReportedRoute = route
         TuoMengEventBridge.emitLifecycleEvent(

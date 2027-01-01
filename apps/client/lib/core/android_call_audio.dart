@@ -11,6 +11,11 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 /// time when a remote track starts. Preserve the previous transport defaults.
 Future<void> prepareAndroidCallAudio() async {
   if (!Platform.isAndroid) return;
+  // Set this before creating the first remote track. AudioSwitch would
+  // otherwise switch a deliberately chosen speaker back to a headset.
+  await lk.AudioManager.instance.setAudioSessionManagementMode(
+    lk.AudioSessionManagementMode.manual,
+  );
   await lk.LiveKitClient.initialize(
     enableWARP: false,
     zeroPlayoutDelay: false,

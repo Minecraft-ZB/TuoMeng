@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include "startup_bounds.h"
 
 // A class abstraction for a high DPI-aware Win32 Window. Intended to be
 // inherited from by classes that wish to specialize with custom
@@ -31,7 +32,8 @@ class Win32Window {
   // Center the requested logical size inside the cursor monitor's work area.
   // Use |origin| to choose a fallback monitor when the cursor is unavailable.
   // The window is invisible until |Show| is called.
-  bool Create(const std::wstring& title, const Point& origin, const Size& size);
+  bool Create(const std::wstring& title, const Point& origin, const Size& size,
+              const std::wstring& profile);
 
   // Show the current window. Returns true if the window was successfully shown.
   bool Show();
@@ -88,6 +90,10 @@ class Win32Window {
   static void UpdateTheme(HWND const window);
 
   bool quit_on_close_ = false;
+  std::wstring placement_key_;
+  SavedPlacement placement_{};
+  bool first_show_ = true;
+  void RememberPlacement(HWND window) noexcept;
 
   // window handle for top level window.
   HWND window_handle_ = nullptr;

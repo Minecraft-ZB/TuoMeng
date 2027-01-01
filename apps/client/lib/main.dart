@@ -1,4 +1,4 @@
-import 'dart:io';
+import 'dart:async';
 
 import 'package:flutter/material.dart';
 
@@ -12,6 +12,7 @@ import 'core/profile_store.dart';
 import 'core/room_controller.dart';
 import 'core/update_service.dart';
 import 'platform/platform_bridge_factory.dart';
+import 'platform/windows_platform.dart';
 
 Future<void> main(List<String> args) async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -22,6 +23,11 @@ Future<void> main(List<String> args) async {
   captureAppErrors();
   await directNetwork.install();
   final bridge = createPlatformBridge(profileId: profileId);
+  if (bridge is WindowsPlatformBridge) {
+    for (final argument in args) {
+      bridge.shell.acceptLink(argument);
+    }
+  }
   final profileStore = FileBackedProfileStore(bridge: bridge);
   final apiClient = TuoMengApiClient();
   final liveKitAdapter = RealLiveKitAdapter();
@@ -38,7 +44,7 @@ Future<void> main(List<String> args) async {
         roomController.isBusy ||
         roomController.isInRoom ||
         roomController.isInActiveCall,
-    onExitForUpdate: () => exit(0),
+    onExitForUpdate: () => unawaited(bridge.finishTrayQuit()),
   );
 
   runApp(

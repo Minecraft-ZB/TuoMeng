@@ -74,6 +74,8 @@ export function monitorData(db: DatabaseSync, search: string, current: Sample, n
         ...rest,
         online: Number(row.at) >= now - 90000,
         rttMs: q.rttMs ?? null,
+        p50Ms: q.p50Ms ?? null, p95Ms:q.p95Ms??null,
+        transport:q.transport??null,candidate:q.candidate??null,
         lossPct: q.lossPct ?? null,
         jitterMs: q.jitterMs ?? null,
         sendKbps: q.sendKbps ?? null,
@@ -102,7 +104,7 @@ export function monitorData(db: DatabaseSync, search: string, current: Sample, n
   for (const row of db
     .prepare(
       `SELECT ${bucket} AS bucket,
-    ${summaries('lossPct jitterMs rttMs', 'max')},${summaries('sendKbps recvKbps', 'avg')}
+    ${summaries('lossPct jitterMs rttMs p50Ms p95Ms', 'max')},${summaries('sendKbps recvKbps', 'avg')}
     FROM events WHERE kind='voice.quality' AND ${voiceWhere} GROUP BY bucket`,
     )
     .all(...qualityArgs)) {
@@ -168,7 +170,14 @@ export class MonitorQueries {
     }
     const id = ++this.seq;
     return new Promise((resolve, reject) => {
-      this.waiting.set(id, { resolve, reject });
+      const timer = setTimeout(() => {
+        if (this.waiting.has(id)) this.close();
+      }, 5000);
+      timer.unref();
+      this.waiting.set(id, {
+        resolve: result => { clearTimeout(timer); resolve(result); },
+        reject: error => { clearTimeout(timer); reject(error); },
+      });
       this.reader!.postMessage({ id, search, sample });
     });
   }

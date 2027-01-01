@@ -14,10 +14,12 @@ struct Info {
   bool quiet;
   bool clipped;
   bool bluetooth;
+  bool mic_only;
+  int level;
 };
 
 bool Start(const std::string& input, const std::string& output,
-           const std::string& mode);
+           const std::string& mode, int flags = 7, int gain = 100);
 bool Play(bool filtered);
 bool Stop(bool shutdown = false);
 Info Read();

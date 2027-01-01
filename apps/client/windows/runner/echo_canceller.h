@@ -5,10 +5,9 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include "echo_mode.h"
 
 namespace tuomeng {
-
-enum class EchoMode { headphones, speaker, bluetooth };
 
 // A residual echo canceller after WebRTC, not a second microphone or a
 // delayed copy of the outgoing stream. Both methods run on the same thread.

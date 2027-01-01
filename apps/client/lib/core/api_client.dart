@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
+import 'package:uuid/uuid.dart';
 
 import 'package:http/http.dart' as http;
 
@@ -127,6 +128,22 @@ class TuoMengApiClient {
     }
     return data;
   }
+
+  Future<Uint8List> thumbnail(String server,String path,String token) async {
+    final req=http.Request('GET',_buildUri(server,'/api/v1/$path'))
+      ..followRedirects=false
+      ..headers['Authorization']='Bearer $token';
+    final response=await _http.send(req).timeout(_timeout);
+    final data=BytesBuilder(copy:false);
+    await for(final bytes in response.stream.timeout(_timeout)){
+      if(data.length+bytes.length>4*1024*1024)throw const FormatException('缩略图大小异常');
+      data.add(bytes);
+    }
+    if(response.statusCode!=200||response.headers['content-type']!='image/webp')throw const FormatException('缩略图加载失败');
+    return data.takeBytes();
+  }
+
+  Uri spaceEventsUri(String server,String path) => _buildUri(server,'/api/v1/$path/events');
 
   Uri _buildUri(String serverUrl, String path) {
     final checked = InviteLinkParser.validateServerUrl(serverUrl);

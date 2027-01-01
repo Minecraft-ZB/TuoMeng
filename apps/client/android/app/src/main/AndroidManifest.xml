@@ -17,6 +17,7 @@
     <!-- 后台/锁屏通话保活前台服务（Android 14+ 必需 FOREGROUND_SERVICE_MICROPHONE） -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -76,7 +77,7 @@
         <service
             android:name=".TuoMengVoiceService"
             android:exported="false"
-            android:foregroundServiceType="microphone"
+            android:foregroundServiceType="microphone|mediaPlayback"
             android:stopWithTask="true" />
 
         <!-- 仅暴露应用私有更新目录中的已验签 APK 给系统安装器 -->

@@ -135,7 +135,7 @@ function table(target: AvatarTarget) {
 
 export class Avatars {
   private readonly writes = new SlidingWindowRateLimiter(60_000, 12);
-  private busy = false;
+  private readonly busy = new Set<string>();
 
   constructor(private readonly db: DatabaseSync) {}
 
@@ -150,14 +150,15 @@ export class Avatars {
     clear: boolean, authorize: () => void) {
     const rate = this.writes.checkAndConsume(actorId);
     if (!rate.allowed) throw Errors.rateLimited(rate.retryAfterSeconds);
-    if (this.busy) throw Errors.rateLimited(2);
+    if (this.busy.has(actorId) || this.busy.size >= 3) throw Errors.rateLimited(2);
     authorize();
     const name = table(target);
     if (clear) {
       this.db.prepare(`DELETE FROM ${name} WHERE owner_id = ?`).run(target.id);
       return { avatarVersion: null };
     }
-    this.busy = true;
+    this.busy.add(actorId);
+    const deadline = setTimeout(()=>req.destroy(),30_000).unref();
     try {
       const output = await encodeAvatar(await receiveImage(req));
       // The session or space may have disappeared during upload or decoding.
@@ -168,7 +169,8 @@ export class Avatars {
         .run(target.id, avatarVersion, output);
       return { avatarVersion };
     } finally {
-      this.busy = false;
+      clearTimeout(deadline);
+      this.busy.delete(actorId);
     }
   }
 }

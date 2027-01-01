@@ -15,6 +15,8 @@ class _Chat extends Fake implements SpaceClient {
   _Chat({this.empty = false, this.paged = false});
   final bool empty, paged;
   @override
+  String imageScope(String account, String channel) => '$account/$channel';
+  @override
   Portrait? portrait(SpaceMember? member) => null;
   @override
   String get id => 'team';
@@ -106,6 +108,11 @@ class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
   Future<void> toggleDeafen() async {}
   @override
   List<RoomMemberView> members = [];
+  final gains=<String,double>{};
+  @override
+  Future<void> setMemberVolume(String participantId,double volume) async {
+    gains[participantId]=volume;
+  }
   void roster({bool rejoined = false, bool waiting = false}) {
     members = [
       for (final id in ['b', rejoined ? 'replacement' : 'a'])
@@ -144,12 +151,12 @@ void main() {
       room.members.first,
     );
     await t.pumpAndSettle();
-    expect(find.textContaining('0.3.1'), findsOneWidget);
-    expect(find.byTooltip(RegExp('灰色不代表掉线')), findsOneWidget);
+    expect(find.textContaining('暂未收到延迟数据'), findsOneWidget);
+    expect(find.byTooltip(RegExp('仍可正常通话')), findsOneWidget);
     expect(find.text('—'), findsOneWidget);
     room.roster();
     await t.pumpAndSettle();
-    expect(find.textContaining('0.3.1'), findsNothing);
+    expect(find.textContaining('暂未收到延迟数据'), findsNothing);
     expect(find.text('43 ms'), findsOneWidget);
     await t.tap(find.text('完成'));
     await t.pumpAndSettle();
@@ -427,12 +434,15 @@ void main() {
         find.descendant(of: row('b'), matching: find.byType(DreamAvatar)),
       );
       await t.pumpAndSettle();
-      expect(find.text('调整收听音量'), findsOneWidget);
+      final slider=find.byKey(const ValueKey('room_volume_p-b'));
+      expect(slider, findsOneWidget);
       expect(find.text('禁止开麦'), findsOneWidget);
-      await t.tap(find.text('调整收听音量'));
+      expect(find.text('移出语音'),findsOneWidget);
+      await t.drag(slider,const Offset(75,0));
       await t.pumpAndSettle();
-      expect(find.byKey(const ValueKey('room_volume_p-b')), findsOneWidget);
-      await t.tap(find.text('完成'));
+      expect(call.gains.keys,['p-b']);
+      expect(call.gains['p-b'],greaterThan(1));
+      await t.tapAt(const Offset(12,12));
       await t.pumpAndSettle();
       await t.tapAt(
         t.getCenter(row('a')),
@@ -440,7 +450,7 @@ void main() {
         buttons: kSecondaryMouseButton,
       );
       await t.pumpAndSettle();
-      expect(find.text('调整收听音量'), findsOneWidget);
+      expect(find.byKey(const ValueKey('room_volume_p-a')), findsOneWidget);
       await t.tapAt(const Offset(12, 12));
       await t.pumpAndSettle();
       call.roster(rejoined: true);

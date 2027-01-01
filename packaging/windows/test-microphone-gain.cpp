@@ -45,15 +45,20 @@ int main() {
 
   float peak[] = {24000.0f, -12000.0f, -24000.0f};
   filter.Process(3, 3, peak);
-  assert(peak[0] <= 32767.0f && peak[0] > 32766.0f);
+  assert(peak[0] <= 32601.0f && peak[0] > 32599.0f);
   assert(std::fabs(2.0f * peak[1] + peak[0]) < 0.01f);
   assert(std::fabs(peak[2] + peak[0]) < 0.01f);
 
-  // The adapter provides only channel 0. Never change one side of stereo.
+  float following[] = {1000, 1000};
+  filter.Process(2, 2, following);
+  assert(following[1] < 1460 && following[1] > 1350);
+  // Stereo endpoints supply a shared-mode downmix to the DSP.
   filter.Initialize(2);
-  assert(!filter.Set(150));
-  filter.Process(4, 4, voice);
-  assert(voice[0] == 2500.0f);
+  assert(filter.Set(150));
+  float stereo_downmix[] = {1000, 2000};
+  filter.Process(2, 2, stereo_downmix);
+  assert(stereo_downmix[0] == 1500 && stereo_downmix[1] == 3000);
+  assert(filter.Set(200));
   filter.Initialize(1);
   assert(filter.Set(50));
   filter.Process(5, 4, voice);

@@ -1,10 +1,20 @@
-part of 'space_panel.dart';
+import 'dart:async';
+import 'package:flutter/material.dart';
+import '../../core/models.dart';
+import '../../core/room_controller.dart';
+import '../../core/space_client.dart';
+import '../dream_ui.dart';
+import 'latency.dart';
+import 'space_shared.dart';
+import 'member_actions.dart';
+import 'voice_avatar.dart';
 
 /// Voice rooms never create a chat widget or start a message poll.
-class _VoiceStage extends StatelessWidget {
-  const _VoiceStage({
+class VoiceStage extends StatelessWidget {
+  const VoiceStage({
     super.key,
     required this.client,
+    this.actions,
     required this.data,
     required this.channel,
     required this.room,
@@ -14,6 +24,7 @@ class _VoiceStage extends StatelessWidget {
   });
 
   final SpaceClient client;
+  final SpaceMemberActions? actions;
   final SpaceDetail data;
   final VoiceChannel channel;
   final VoiceRoomController? room;
@@ -205,7 +216,7 @@ class _VoiceStage extends StatelessWidget {
         children: [
           const CircleAvatar(
             radius: 38,
-            backgroundColor: _accent,
+            backgroundColor: spaceAccent,
             child: Icon(Icons.graphic_eq_rounded, size: 42, color: dreamMint),
           ),
           const SizedBox(height: 18),
@@ -257,7 +268,7 @@ class _VoiceStage extends StatelessWidget {
     final name = profile?.name ?? m!.nickname;
     final label = m?.isLocal == true ? '$name（我）' : name;
     final photo = client.portrait(profile);
-    final deaf = m?.isDeafened == true;
+    final deaf = m?.isDeafened == true || profile?.deafened==true;
     final locked = m?.isHostMuted ?? profile?.voiceMuted ?? false;
     final muted = locked || m?.isMuted == true;
     final speaking = m?.isSpeaking == true && !deaf && !muted;
@@ -288,7 +299,7 @@ class _VoiceStage extends StatelessWidget {
         maxLines: 1,
         overflow: TextOverflow.ellipsis,
         style: TextStyle(
-          color: speaking ? dreamMint : moonlight,
+          color: speaking ? dreamMint : memberNameColor(profile),
           fontSize: 15,
           height: 1.3,
           fontWeight: FontWeight.w600,
@@ -349,7 +360,11 @@ class _VoiceStage extends StatelessWidget {
       clipBehavior: Clip.antiAlias,
       child: InkWell(
         onTap: canAdjust ? adjust : null,
-        onSecondaryTap: canAdjust ? adjust : null,
+        onSecondaryTapUp:(details){
+          if(actions!=null && profile!=null && m?.isLocal!=true) {
+            unawaited(actions!.openMenu(profile,details.globalPosition,canAdjust));
+          } else if(canAdjust) { adjust(); }
+        },
         child: compact
             ? Padding(
                 padding: const EdgeInsets.symmetric(horizontal: 8),

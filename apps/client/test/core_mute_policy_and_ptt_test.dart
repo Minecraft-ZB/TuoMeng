@@ -618,6 +618,8 @@ void main() {
       await room.selectInputDevice('mic-c');
       expect(modes.sublist(modes.length - 2), ['off', 'bluetooth']);
       await room.selectOutputDevice('out-a');
+      expect(modes.last, 'auto'); // a new output must not inherit a Bluetooth override
+      await room.selectOutputDevice('out-b');
       expect(modes.last, 'bluetooth');
       await room.leaveRoom();
       expect(room.playbackReport.value.state, PlaybackState.off);
@@ -663,6 +665,8 @@ void main() {
       await room.setManualPttHeld(true);
       expect(requests.last, isTrue);
       await room.setManualPttHeld(false);
+      expect(requests.last, isTrue, reason: 'tail is still being transmitted');
+      await Future<void>.delayed(Duration(milliseconds:room.settings.pttReleaseDelayMs+30));
       expect(requests.last, isFalse);
       await room.setInputMode(VoiceInputMode.vad);
       env.liveKit.hostMuted.add(true);

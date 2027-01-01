@@ -1,4 +1,8 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+import '../../platform/android_background_settings.dart';
+import '../../platform/windows_startup_settings.dart';
+import 'game_settings.dart';
 
 import '../../core/direct_network.dart';
 import '../../core/diagnostics.dart';
@@ -82,38 +86,7 @@ class SettingsPage extends StatelessWidget {
           children: sections,
         );
 
-        return DefaultTabController(
-          length: 3,
-          child: Scaffold(
-            appBar: AppBar(
-              title: const Text(
-                '设置',
-                style: TextStyle(fontSize: 20, fontWeight: FontWeight.w700),
-              ),
-              bottom: PreferredSize(
-                preferredSize: const Size.fromHeight(48),
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 720),
-                  child: const TabBar(
-                    labelColor: dreamMint,
-                    unselectedLabelColor: starlight,
-                    dividerColor: nightLine,
-                    indicatorColor: dreamMint,
-                    tabs: [
-                      Tab(text: '语音'),
-                      Tab(text: '设备'),
-                      Tab(text: '更新'),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            body: SafeArea(
-              child: Center(
-                child: ConstrainedBox(
-                  constraints: const BoxConstraints(maxWidth: 760),
-                  child: TabBarView(
-                    children: [
+        return _SettingsShell(pages:[
                       page('voice', [
                         // 1. 语音输入模式与 Windows 全局 PTT
                         _SectionCard(
@@ -152,44 +125,17 @@ class SettingsPage extends StatelessWidget {
                                 Row(
                                   children: <Widget>[
                                     const Expanded(child: Text('全局说话键')),
-                                    DropdownButton<int>(
-                                      value:
-                                          PttKeyBinding.presets.any(
-                                            (p) =>
-                                                p.virtualKeyCode ==
-                                                settings.pttVirtualKeyCode,
-                                          )
-                                          ? settings.pttVirtualKeyCode
-                                          : PttKeyBinding
-                                                .defaultBinding
-                                                .virtualKeyCode,
-                                      items: PttKeyBinding.presets
-                                          .map(
-                                            (preset) => DropdownMenuItem<int>(
-                                              value: preset.virtualKeyCode,
-                                              child: Text(preset.displayName),
-                                            ),
-                                          )
-                                          .toList(),
-                                      onChanged: (vk) {
-                                        if (vk != null) {
-                                          controller.setPttBinding(
-                                            PttKeyBinding.fromVirtualKeyCode(
-                                              vk,
-                                            ),
-                                          );
-                                        }
-                                      },
-                                    ),
+                                    Flexible(child:OutlinedButton.icon(
+                                      key:const Key('record_talk_key'),
+                                      onPressed:()=>recordTalkKey(context,controller),
+                                      icon:const Icon(Icons.keyboard_rounded,size:18),
+                                      label:Text(settings.pttKeyBinding.displayName,maxLines:1,overflow:TextOverflow.ellipsis),
+                                    )),
                                   ],
                                 ),
-                                const SizedBox(height: 6),
-                                Text(
-                                  '切到游戏后仍可按键发言，松开后保留  ${settings.pttReleaseDelayMs} 毫秒尾音。',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    color: Color(0xFF94A3B8),
-                                  ),
+                                SettingRange(
+                                  label:'松手后保留尾音',current:settings.pttReleaseDelayMs,duration:true,
+                                  onEnd:(v)=>controller.setGameTools(releaseMs:v),
                                 ),
                               ],
                               if (allowPtt)
@@ -207,7 +153,11 @@ class SettingsPage extends StatelessWidget {
                             children: <Widget>[
                               if (windows) ...[
                                 _MicrophoneGain(controller),
-                                const Divider(height: 24, color: nightLine),
+                                const SizedBox(height:8),
+                                VoiceMeter(controller),
+                                SettingRange(label:'说话指示灯灵敏度',current:settings.voiceSensitivity,onEnd:controller.setVoiceSensitivity),
+                                const Text('调高后，轻声说话也容易亮起。只影响指示灯，不会改变通话音量。',style:TextStyle(color:starlight,fontSize:12)),
+                                const Divider(height: 16, color: nightLine),
                               ],
                               if (controller.microphoneError != null)
                                 ListTile(
@@ -298,7 +248,7 @@ class SettingsPage extends StatelessWidget {
                               valueListenable: directNetwork.enabled,
                               builder: (context, enabled, _) => SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
-                                title: const Text('优先直连广州'),
+                                title: const Text('优先直连语音服务器'),
                                 subtitle: windows
                                     ? const Text(
                                         '仅影响托梦。优先用本机网络，直连受限时沿用系统线路。切换后请重新加入语音。',
@@ -310,7 +260,7 @@ class SettingsPage extends StatelessWidget {
                                               ? '已关闭，跟随系统网络。'
                                               : switch (status) {
                                                   AndroidRouteStatus.physical =>
-                                                    '本机网络可达广州，进语音时优先尝试直连。',
+                                                    '本机网络可达当前服务器，进语音时优先尝试直连。',
                                                   AndroidRouteStatus.checking =>
                                                     '正在检查本机网络…',
                                                   AndroidRouteStatus.system =>
@@ -327,6 +277,12 @@ class SettingsPage extends StatelessWidget {
                           ),
                           const SizedBox(height: 14),
                         ],
+                        if (windows) ...[
+                          _SectionCard(title:'游戏快捷工具',child:GameSettings(controller)),
+                          const SizedBox(height:14),
+                          WindowsStartupSettings(bridge:bridge),
+                        ],
+                        AndroidBackgroundSettings(bridge:bridge),
                         _SectionCard(
                           title: '提示音',
                           child: SwitchListTile(
@@ -742,15 +698,84 @@ class SettingsPage extends StatelessWidget {
                           ),
                         ],
                       ]),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        );
+
+          ]);
       },
     );
+  }
+}
+
+class _SettingsShell extends StatefulWidget {
+  const _SettingsShell({required this.pages});
+  final List<Widget> pages;
+  @override State<_SettingsShell> createState()=>_SettingsShellState();
+}
+
+class _SettingsShellState extends State<_SettingsShell>{
+  static const labels=['语音','设备','更新'];
+  static const icons=[Icons.graphic_eq_rounded,Icons.headphones_rounded,Icons.system_update_alt_rounded];
+
+  @override void initState(){
+    super.initState();
+    FocusManager.instance.addEarlyKeyEventHandler(_onEscape);
+  }
+
+  @override void dispose(){
+    FocusManager.instance.removeEarlyKeyEventHandler(_onEscape);
+    super.dispose();
+  }
+
+  KeyEventResult _onEscape(KeyEvent event){
+    if(event is! KeyDownEvent || event.logicalKey!=LogicalKeyboardKey.escape) return KeyEventResult.ignored;
+    return close()?KeyEventResult.handled:KeyEventResult.ignored;
+  }
+
+  bool close(){
+    if(!mounted || ModalRoute.of(context)?.isCurrent!=true || !Navigator.canPop(context)) return false;
+    Navigator.pop(context);
+    return true;
+  }
+
+  @override Widget build(BuildContext context){
+    final pages=widget.pages;
+    final wide = MediaQuery.sizeOf(context).width >= 900;
+    return Focus(autofocus:true,child:DefaultTabController(
+        length:pages.length,
+        child:Scaffold(
+          appBar:AppBar(
+            title:const Text('设置',style:TextStyle(fontSize:20,fontWeight:FontWeight.bold)),
+            actions:[
+              if(wide) Padding(padding:const EdgeInsets.only(right:18),
+                child:TextButton.icon(onPressed:close,icon:const Icon(Icons.close_rounded,size:19), label:const Text('Esc'))),
+            ],
+            bottom:wide?null:const TabBar(
+              labelColor:dreamMint,unselectedLabelColor:starlight,indicatorColor:dreamMint,dividerColor:workspaceLine,
+              tabs:[Tab(text:'语音'),Tab(text:'设备'),Tab(text:'更新')]),
+          ),
+          body:SafeArea(child:Center(child:ConstrainedBox(
+            constraints:BoxConstraints(maxWidth:wide?1100:760),
+            child:Row(crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+              if(wide) ...[
+                Builder(builder:(ctx){
+                  final tabs = DefaultTabController.of(ctx);
+                  return SizedBox(width:200,child:ListenableBuilder(listenable:tabs,builder:(_,_)=>ListView(
+                    primary:false,
+                    padding:const EdgeInsets.fromLTRB(10,20,16,16),
+                    children:[for(var i=0;i<labels.length;i++)
+                      ListTile(leading:Icon(icons[i]),title:Text(labels[i]),
+                        selected:tabs.index==i,selectedTileColor:raisedSurface,selectedColor:dreamMint,
+                        shape:RoundedRectangleBorder(borderRadius:BorderRadius.circular(9)),
+                        onTap:()=>tabs.animateTo(i)),
+                    ]),
+                  ));
+                }),
+                const VerticalDivider(color:workspaceLine,width:1),
+              ],
+              Expanded(child:TabBarView(children:pages)),
+            ]),
+          ))),
+        ),
+    ));
   }
 }
 
@@ -775,7 +800,7 @@ class _PlaybackPanel extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(14, 4, 14, 12),
       decoration: BoxDecoration(
         color: nightBase,
-        borderRadius: BorderRadius.circular(12),
+        borderRadius: BorderRadius.circular(8),
         border: Border.all(color: nightLine),
       ),
       child: Column(
@@ -791,7 +816,7 @@ class _PlaybackPanel extends StatelessWidget {
                 child: DropdownButton<PlaybackMode>(
                   key: const Key('playback_mode'),
                   value: selected,
-                  borderRadius: BorderRadius.circular(12),
+                  borderRadius: BorderRadius.circular(8),
                   items: [
                     for (final mode in PlaybackMode.values)
                       DropdownMenuItem(
@@ -867,6 +892,13 @@ class _PlaybackPanel extends StatelessWidget {
                       ),
                     ],
                   ),
+                  Material(color:Colors.transparent,child:ExpansionTile(
+                    key: const Key('playback_details'),
+                    tilePadding:EdgeInsets.zero,
+                    title:const Text('查看诊断详情',style:TextStyle(fontSize:13,color:starlight)),
+                    childrenPadding:const EdgeInsets.only(bottom:8),
+                    expandedCrossAxisAlignment:CrossAxisAlignment.start,
+                    children:[
                   if (mode != PlaybackMode.headphones)
                     Text(
                       readings.isNotEmpty
@@ -890,6 +922,7 @@ class _PlaybackPanel extends StatelessWidget {
                       height: 1.5,
                     ),
                   ),
+                ])),
                 ],
               );
             },
@@ -928,7 +961,7 @@ class _VoiceQualityPicker extends StatelessWidget {
             child: DropdownButton<VoiceQuality>(
               key: const Key('voice_quality'),
               value: controller.settings.voiceQuality,
-              borderRadius: BorderRadius.circular(12),
+              borderRadius: BorderRadius.circular(8),
               items: [
                 for (final quality in VoiceQuality.values)
                   DropdownMenuItem(
@@ -1115,7 +1148,7 @@ class _WindowsDevicePicker extends StatelessWidget {
           isDense: true,
           isExpanded: true,
           menuMaxHeight: 320,
-          borderRadius: BorderRadius.circular(12),
+          borderRadius: BorderRadius.circular(8),
           items: [
             DropdownMenuItem(
               value: '',

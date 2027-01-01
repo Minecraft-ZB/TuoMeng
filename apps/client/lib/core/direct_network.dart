@@ -56,10 +56,34 @@ Future<WebSocket> connectVoiceStream(
   Uri service,
   VoiceRoute route,
   String ticket,
+) => retryVoiceConnect(() => _connectVoiceStream(service, route, ticket));
+
+/// One lost SYN may otherwise pin a long call to a slower route. Retry only
+/// transient dial errors. Authentication is owned by VoiceTicket, and a
+/// certificate failure is final. Keep both attempts inside the ICE deadline.
+Future<T> retryVoiceConnect<T>(Future<T> Function() dial) async {
+  final elapsed = Stopwatch()..start();
+  try {
+    return await dial();
+  } catch (error) {
+    if ((error is! SocketException && error is! TimeoutException) ||
+        elapsed.elapsedMilliseconds > 1650) {
+      rethrow;
+    }
+    await Future<void>.delayed(const Duration(milliseconds: 60));
+    return dial();
+  }
+}
+
+Future<WebSocket> _connectVoiceStream(
+  Uri service,
+  VoiceRoute route,
+  String ticket,
 ) async {
   // This exact existing HTTPS route also accepts WebSocket upgrades.
   // Ordinary GET/POST requests never carry a voice ticket.
-  final path = '${service.path.replaceFirst(RegExp(r'/+$'), '')}-download';
+  final root = service.path.replaceFirst(RegExp(r'/+$'), '');
+  final path = root.isEmpty ? '/download' : '$root-download';
   if (service.scheme != 'https' ||
       service.host.isEmpty ||
       service.port != 443 ||
@@ -85,13 +109,13 @@ Future<WebSocket> connectVoiceStream(
       route.gateway,
       443,
       sourceAddress: route.local,
-      timeout: const Duration(milliseconds: 900),
+      timeout: const Duration(milliseconds: 1350),
     );
     try {
       final secure = await SecureSocket.secure(
         socket,
         host: url.host,
-      ).timeout(const Duration(milliseconds: 1200));
+      ).timeout(const Duration(milliseconds: 1550));
       return ConnectionTask.fromSocket<Socket>(
         Future.value(secure),
         secure.destroy,
@@ -107,10 +131,37 @@ Future<WebSocket> connectVoiceStream(
       headers: {HttpHeaders.authorizationHeader: 'Bearer $ticket'},
       compression: CompressionOptions.compressionOff,
       customClient: client,
-    ).timeout(const Duration(milliseconds: 2400));
+    ).timeout(const Duration(milliseconds: 2750));
   } finally {
     client.close(force: true);
   }
+}
+
+/// Race physical connections only if there is a choice. A dead low-metric
+/// Ethernet adapter must not hide a usable Wi-Fi route.
+Future<VoiceRoute?> chooseVoiceRoute(
+  List<VoiceRoute> routes,
+  Future<bool> Function(VoiceRoute) probe,
+) async {
+  if (routes.length <= 1) return routes.firstOrNull;
+  final winner = Completer<VoiceRoute?>();
+  var left = routes.length;
+  Future<void> check(VoiceRoute route) async {
+    try {
+      if (await probe(route).timeout(const Duration(milliseconds: 1700)) &&
+          !winner.isCompleted) {
+        winner.complete(route);
+      }
+    } catch (_) {
+      // An interface can disappear between enumeration and handshaking.
+    } finally {
+      if (--left == 0 && !winner.isCompleted) winner.complete(null);
+    }
+  }
+  for (final route in routes) {
+    unawaited(check(route));
+  }
+  return winner.future;
 }
 
 InternetAddress? publicGateway(String hint) {
@@ -152,18 +203,28 @@ Uri effectiveHttpUri(Uri uri) {
 /// Applies to this process only. Invites, chat links and redirects never
 /// supply the address used for a direct TLS connection or a voice route.
 class DirectNetwork extends HttpOverrides {
-  DirectNetwork(String service, String hint)
+  DirectNetwork(String service, String hint, {
+    Future<List<InternetAddress>> Function(String name)? resolve,
+  })
     : endpoint = Uri.tryParse(service),
-      gateway = publicGateway(hint);
+      gateway = publicGateway(hint),
+      _resolve = resolve ?? ((host) => InternetAddress.lookup(host, type: InternetAddressType.IPv4));
   final Uri? endpoint;
   final InternetAddress? gateway;
+  final Future<List<InternetAddress>> Function(String name) _resolve;
+  Future<InternetAddress?>? _resolving;
+  InternetAddress? _resolved;
+  DateTime? _expires;
   final enabled = ValueNotifier(true);
   final androidStatus = ValueNotifier(AndroidRouteStatus.checking);
   int _revision = 0, _selection = 0;
   VoiceRoute? _androidRoute;
+  InternetAddress? _androidSystemLocal;
+  Future<VoiceRoute?>? _selecting;
+  VoiceRoute? _lastGood;
+  DateTime? _lastGoodAt;
   bool get canPreferVoice =>
-      (Platform.isWindows && gateway != null) ||
-      (Platform.isAndroid && _androidRoute != null);
+      enabled.value && (Platform.isWindows || Platform.isAndroid || Platform.isIOS);
   static const _platform = MethodChannel('tuomeng/network');
   static const _key = 'preferDirectV1';
   bool get supported =>
@@ -242,16 +303,36 @@ class DirectNetwork extends HttpOverrides {
   Future<void> prepareRequest(String method, Uri uri) async {
     if (!isVoiceAdmission(method, uri)) return;
     // Even with the preference off, do not reuse pre-handover sockets.
-    _revision++;
+    _invalidateRoutes();
     if (enabled.value) await _configureAndroid();
+  }
+
+  void _invalidateRoutes() {
+    _revision++;
+    _expires = null;
+    _resolving = null;
+    _selecting = null;
+    _lastGoodAt = null;
+    _lastGood = null;
   }
 
   // Neither mode nor local addresses are sent to teammates or persisted.
   void applyAndroidReport(Object? value) {
-    _revision++;
+    _invalidateRoutes();
     _androidRoute = null;
+    _androidSystemLocal = null;
     final report = value is Map ? value : const {};
     final mode = enabled.value ? report['mode'] : 'system';
+    if (enabled.value && mode == 'system') {
+      // This address comes from the currently validated ordinary Android
+      // default network. A stale VPN or blocked network never qualifies.
+      final local = InternetAddress.tryParse('${report['systemLocal']}');
+      if (local != null && local.type == InternetAddressType.IPv4 &&
+          !local.isLoopback && !local.isLinkLocal && !local.isMulticast &&
+          local.rawAddress.first != 0) {
+        _androidSystemLocal = local;
+      }
+    }
     if (mode == 'physical') {
       final local = InternetAddress.tryParse('${report['local']}');
       final target = publicGateway('${report['gateway']}');
@@ -277,7 +358,9 @@ class DirectNetwork extends HttpOverrides {
   Future<void> _configureAndroid() async {
     if (!Platform.isAndroid || !supported) return;
     final id = ++_selection;
-    applyAndroidReport(const {'mode': 'checking'});
+    if (!enabled.value || androidStatus.value == AndroidRouteStatus.checking) {
+      applyAndroidReport(const {'mode': 'checking'});
+    }
     try {
       final report = await _platform
           .invokeMethod<Object>('configureDirect', {
@@ -292,19 +375,54 @@ class DirectNetwork extends HttpOverrides {
     }
   }
 
-  Future<List<VoiceRoute>> _routes() async {
-    final ip = gateway;
-    if (!enabled.value || !Platform.isWindows || ip == null) return const [];
+  Future<InternetAddress?> _gatewayForVoice() {
+    if (_expires?.isAfter(DateTime.now()) == true) return Future.value(_resolved);
+    final revision = _revision;
+    return _resolving ??= _resolveService(revision).whenComplete(() {
+      if (revision == _revision) _resolving = null;
+    });
+  }
+
+  Future<InternetAddress?> _resolveService(int revision) async {
+    final host = endpoint?.host;
+    if (host == null || host.isEmpty) return null;
+    InternetAddress? serviceAddress;
     try {
-      final ids = await _platform
-          .invokeListMethod<int>('physicalInterfaces')
-          .timeout(const Duration(milliseconds: 500));
-      if (ids == null || ids.isEmpty) return const [];
+      final addresses = await _resolve(host)
+          .timeout(const Duration(milliseconds: 1200));
+      serviceAddress = addresses.map((a) => publicGateway(a.address)).whereType<InternetAddress>().firstOrNull;
+    } catch (_) {
+      // Fall back only to the trusted build-time hint on synthetic or failed DNS.
+    }
+    if (revision != _revision || !enabled.value) return null;
+    _resolved = serviceAddress ?? gateway;
+    _expires = DateTime.now().add(Duration(seconds: serviceAddress == null ? 5 : 30));
+    return _resolved;
+  }
+
+  Future<List<VoiceRoute>> _routes({bool voice = false}) async {
+    if (!enabled.value) return const [];
+    final system = _androidSystemLocal;
+    if (!Platform.isWindows && !Platform.isIOS && system == null) return const [];
+    final ip = await _gatewayForVoice();
+    if (ip == null) return const [];
+    if (system != null) {
+      return system == ip ? const [] : [(local: system, index: 0, gateway: ip)];
+    }
+    try {
       final interfaces = await NetworkInterface.list(
         type: InternetAddressType.IPv4,
       );
-      // Leave machines with only ordinary physical connections on native ICE.
-      if (interfaces.every((n) => ids.contains(n.index))) return const [];
+      final ids = Platform.isIOS
+          ? [for (final n in interfaces) if (n.name == 'en0' || n.name.startsWith('pdp_ip')) n.index]
+          : await _platform.invokeListMethod<int>('physicalInterfaces')
+              .timeout(const Duration(milliseconds: 500));
+      if (ids == null || ids.isEmpty) return const [];
+      // Normal HTTP can use native routing. Voice still needs the 443 path
+      // when a cellular network or router filters both native media ports.
+      if (!voice && ip != gateway && interfaces.every((n) => ids.contains(n.index))) {
+        return const [];
+      }
       return [
         for (final index in ids)
           for (final n in interfaces)
@@ -323,9 +441,44 @@ class DirectNetwork extends HttpOverrides {
   Future<VoiceRoute?> forVoice(String url) async {
     final uri = Uri.tryParse(url);
     if (uri == null || !matches(uri)) return null;
-    if (_androidRoute != null) return _androidRoute;
-    final routes = await _routes();
-    return enabled.value ? routes.firstOrNull : null;
+    // An Android network change may arrive while DNS or the TCP race is
+    // pending. Re-evaluate once and never bind a new call to the old NIC.
+    for (var attempt = 0; attempt < 2 && enabled.value; attempt++) {
+      if (_androidRoute != null) return _androidRoute;
+      final revision = _revision;
+      final choice = await (_selecting ??= _choose(revision).whenComplete(() {
+        if (revision == _revision) _selecting = null;
+      }));
+      if (revision == _revision && enabled.value) return choice;
+    }
+    return null;
+  }
+
+  Future<VoiceRoute?> _choose(int revision) async {
+    final routes = await _routes(voice: true);
+    if (_lastGoodAt != null && routes.contains(_lastGood) &&
+        DateTime.now().difference(_lastGoodAt!) < const Duration(seconds: 10)) {
+      return _lastGood;
+    }
+    final picked = await chooseVoiceRoute(routes, (route) async {
+      Socket? socket;
+      SecureSocket? secure;
+      try {
+        socket = await Socket.connect(route.gateway, 443, sourceAddress: route.local,
+            timeout: const Duration(milliseconds: 1120));
+        secure = await SecureSocket.secure(socket, host: endpoint!.host)
+            .timeout(const Duration(milliseconds: 1300));
+        return true;
+      } finally {
+        secure?.destroy();
+        if (secure == null) socket?.destroy();
+      }
+    });
+    if (picked != null && routes.length > 1 && revision == _revision) {
+      _lastGood = picked;
+      _lastGoodAt = DateTime.now();
+    }
+    return picked;
   }
 
   @override
@@ -335,7 +488,7 @@ class DirectNetwork extends HttpOverrides {
       final uri = effectiveHttpUri(request);
       return matches(uri) ? 'DIRECT' : HttpClient.findProxyFromEnvironment(uri);
     };
-    if (Platform.isWindows && gateway != null) {
+    if (Platform.isWindows && supported) {
       client.connectionFactory = (request, proxyHost, proxyPort) async {
         // Resolve before branching: the system fallback also opens a socket.
         final uri = effectiveHttpUri(request);
@@ -349,7 +502,12 @@ class DirectNetwork extends HttpOverrides {
           throw UnsupportedError('Unsupported connection scheme');
         }
         if (matches(uri)) {
-          for (final route in (await _routes()).take(2)) {
+          final routes = await _routes();
+          if (_lastGood != null && routes.contains(_lastGood)) {
+            routes.remove(_lastGood);
+            routes.insert(0, _lastGood!);
+          }
+          for (final route in routes.take(3)) {
             if (!enabled.value) break;
             Socket? socket;
             try {
@@ -357,7 +515,7 @@ class DirectNetwork extends HttpOverrides {
                 route.gateway,
                 uri.port,
                 sourceAddress: route.local,
-                timeout: const Duration(milliseconds: 900),
+                timeout: const Duration(milliseconds: 1350),
               );
               // connectionFactory must return a *secure* socket for https.
               // Never replace the TLS identity with the numeric routing hint.

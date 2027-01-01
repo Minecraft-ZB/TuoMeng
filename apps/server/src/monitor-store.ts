@@ -68,6 +68,31 @@ export class MonitorStore {
       WHERE excluded.at>=devices.at`);
   }
 
+  // Compatibility with old clients that submit every poll and every second.
+  ingestClient(batch: DiagnosticEvent[]) {
+    const initial = batch[0];
+    if (!initial) return 0;
+    const row = this.db.prepare('SELECT qualityAt,route FROM devices WHERE user=? AND device=?')
+      .get(initial.user!, initial.device!);
+    if (!row && Number(this.db.prepare('SELECT count(*) AS n FROM devices WHERE user=?')
+      .get(initial.user!)?.n) >= 16) return 0;
+    let at = Number(row?.qualityAt ?? 0);
+    let route = typeof row?.route === 'string' ? row.route : undefined;
+    const keep = batch.filter(e => {
+      if (e.level !== 'info') return true;
+      if (e.kind === 'api.request' && e.data.method === 'GET' &&
+          Number(e.data.status) < 400 && Number(e.data.durationMs) < 500) return false;
+      if (e.kind === 'voice.quality') {
+        if (route === e.data.route && at && e.at < at + 30000 &&
+            Number(e.data.lossPct ?? 0) < 3 && !e.data.p95Ms) return false;
+        at = e.at;
+        route = typeof e.data.route === 'string' ? e.data.route : undefined;
+      }
+      return true;
+    });
+    return keep.length ? this.put(keep) : 0;
+  }
+
   put(events: DiagnosticEvent[], now = Date.now()) {
     const { db } = this;
     if (now - this.lastCheck > 60_000) {
@@ -149,7 +174,7 @@ export class MonitorStore {
     db.prepare('DELETE FROM samples WHERE at<?').run(now - 7 * day);
     db.prepare('DELETE FROM devices WHERE at<?').run(now - 7 * day);
     db.prepare('DELETE FROM login_code WHERE expires<=?').run(now);
-    db.prepare('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE keep<? LIMIT 4000)').run(now);
+    db.prepare('DELETE FROM events WHERE id IN (SELECT id FROM events WHERE keep<? LIMIT 12000)').run(now);
     const used = Number(
       db
         .prepare(
@@ -162,11 +187,11 @@ export class MonitorStore {
     if (this.diskLow || used > 768 * 1024 ** 2) {
       const count = db
         .prepare(
-          'DELETE FROM events WHERE id IN (SELECT id FROM events WHERE incident=0 ORDER BY at LIMIT 4000)',
+          'DELETE FROM events WHERE id IN (SELECT id FROM events WHERE incident=0 ORDER BY at LIMIT 12000)',
         )
         .run().changes;
       if (this.full && !count)
-        db.exec('DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY at LIMIT 4000)');
+        db.exec('DELETE FROM events WHERE id IN (SELECT id FROM events ORDER BY at LIMIT 12000)');
     }
   }
 

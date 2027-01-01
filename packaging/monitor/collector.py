@@ -15,8 +15,8 @@ import tempfile
 import time
 
 
-CONTAINER = "tuomeng-gz-livekit-1"
-LATEST = Path("/opt/apps/tuomeng/observer/latest.json")
+CONTAINER = os.environ.get("TUOMENG_MEDIA_CONTAINER", "tuomeng-livekit-1")
+LATEST = Path(os.environ.get("TUOMENG_OBSERVER_FILE", str(Path(__file__).resolve().parent / "observer/latest.json")))
 INTERVAL = 5
 BOOTSTRAP_MS = 3 * 60 * 60 * 1000
 RECENT_MS = 90_000
@@ -83,7 +83,10 @@ def parse_event(line):
         value = meta.get(key)
         if isinstance(value, str) and value:
             data[key] = digest(value)[:10]
-    return {"at": at, "key": digest(line)[:32], "level": fields[1].lower(),
+    # Docker can emit the same warning with slightly different timestamp
+    # precision, logging prefixes or JSON field order. Preserve distinct gaps.
+    canonical = json.dumps([at, kind, fields[1], fields[4], data], sort_keys=True)
+    return {"at": at, "key": digest(canonical)[:32], "level": fields[1].lower(),
             "kind": kind, "data": data}
 
 

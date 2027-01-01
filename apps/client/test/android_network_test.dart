@@ -13,6 +13,34 @@ void main() {
     'gateway': '203.0.113.24',
   };
 
+  test('a validated default route can provide 443 fallback without a VPN', () async {
+    final network = DirectNetwork('https://chat.example/team', '203.0.113.24',
+        resolve: (_) async => [InternetAddress('198.18.0.1')]);
+    const url = 'wss://chat.example/team-signal/rtc';
+    network.applyAndroidReport({'mode':'system', 'systemLocal':wifi['local']});
+    final route = await network.forVoice(url);
+    expect(route?.local.address, wifi['local']);
+    expect(route?.gateway.address, wifi['gateway']);
+    expect(await network.forVoice(signal), isNull);
+    for (final status in ['checking','fallback','unknown']) {
+      network.applyAndroidReport({'mode':status, 'systemLocal':wifi['local']});
+      expect(await network.forVoice(url), isNull);
+    }
+    network.enabled.value = false;
+    network.applyAndroidReport({'mode':'system', 'systemLocal':wifi['local']});
+    expect(await network.forVoice(url), isNull);
+  });
+
+  test('runtime DNS takes priority over a stale build-machine hint', () async {
+    final network = DirectNetwork(endpoint, '203.0.113.24',
+      resolve: (name) async {
+        expect(name, 'chat.example');
+        return [InternetAddress('198.18.0.1'), InternetAddress('203.0.113.42')];
+      });
+    network.applyAndroidReport({'mode':'system', 'systemLocal':wifi['local']});
+    expect((await network.forVoice(signal))?.gateway.address, '203.0.113.42');
+  });
+
   test('only explicit voice joins refresh the physical network', () {
     final network = DirectNetwork('$endpoint/', '');
     for (final path in ['rooms', 'rooms/join', 'spaces/test/voice']) {
@@ -39,6 +67,24 @@ void main() {
         isFalse,
       );
     }
+  });
+
+  test('a late DNS reply cannot replace a new active network during join', () async {
+    final first = Completer<List<InternetAddress>>();
+    var attempts = 0;
+    final network = DirectNetwork(endpoint, '', resolve: (_) {
+      if (++attempts == 1) return first.future;
+      return Future.value([InternetAddress('203.0.113.144')]);
+    });
+    network.applyAndroidReport({'mode': 'system', 'systemLocal': '192.168.2.15'});
+    final pending = network.forVoice(signal);
+    network.applyAndroidReport({'mode': 'system', 'systemLocal': '192.168.3.8'});
+    final current = await network.forVoice(signal);
+    first.complete([InternetAddress('203.0.113.12')]);
+    expect((await pending)?.local.address, '192.168.3.8');
+    expect(current?.gateway.address, '203.0.113.144');
+    expect((await network.forVoice(signal))?.gateway.address, '203.0.113.144');
+    expect(attempts, 2);
   });
 
   test(

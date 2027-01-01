@@ -33,11 +33,17 @@ class TuoMengApkInstaller(private val context: Activity) {
 
     private var pending: PendingInstall? = null
 
-    fun installVerifiedApk(apkPath: String?, reply: (Map<String, Any?>) -> Unit) {
+    fun prepareVerifiedApk(apkPath: String?, reply: (Map<String, Any?>) -> Unit) {
         if (pending != null) {
             return reply(failure("正在等待安装授权，请先返回《托梦》"))
         }
-        prepareInstall(apkPath, reply)?.let(reply)
+        prepareInstall(apkPath, reply, preflight = true)?.let(reply)
+    }
+
+    fun installVerifiedApk(apkPath: String?, reply: (Map<String, Any?>) -> Unit) {
+        // The only code that may launch the system installer runs after Dart
+        // re-verifies the file and confirms that the original call has ended.
+        prepareInstall(apkPath, null, preflight = false)?.let(reply)
     }
 
     fun onPermissionResult() {
@@ -48,7 +54,7 @@ class TuoMengApkInstaller(private val context: Activity) {
             return request.reply(failure("等待授权时安装包已变化，请重新更新"))
         }
         // 系统设置页的返回值因机型而异，重新读取权限。拒绝时不要再次打开设置。
-        prepareInstall(file.path, null)?.let(request.reply)
+        prepareInstall(file.path, null, preflight = true)?.let(request.reply)
     }
 
     fun cancelPendingInstall() {
@@ -60,8 +66,9 @@ class TuoMengApkInstaller(private val context: Activity) {
     private fun prepareInstall(
         apkPath: String?,
         permissionReply: ((Map<String, Any?>) -> Unit)?,
+        preflight: Boolean,
     ): Map<String, Any?>? {
-        if (TuoMengVoiceService.isRunning) {
+        if (!preflight && TuoMengVoiceService.isRunning) {
             return failure("正在通话，请离开语音后再更新")
         }
         val rawPath = apkPath?.trim().orEmpty()
@@ -128,6 +135,7 @@ class TuoMengApkInstaller(private val context: Activity) {
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         }
+        if (preflight) return mapOf("ready" to true)
 
         return try {
             context.startActivity(installIntent)

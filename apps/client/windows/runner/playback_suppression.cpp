@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <initguid.h>
 #include <audioclient.h>
+#include "wasapi_audio.h"
+#include "audio_route.h"
 #include <cfgmgr32.h>
 #include <mmdeviceapi.h>
 #include <mmreg.h>
@@ -109,8 +111,7 @@ struct Format {
 
 }  // namespace
 
-// Windows labels some A2DP loudspeakers as headphones. Check the PnP
-// transport before the friendly form factor. No endpoint names are logged.
+// Honor manual overrides before consulting the endpoint and Bluetooth class.
 EchoMode SelectMode(const std::string& pref, IMMDevice* device,
                     const std::wstring& id) {
   if (pref == "headphones") return EchoMode::headphones;
@@ -118,13 +119,35 @@ EchoMode SelectMode(const std::string& pref, IMMDevice* device,
   if (pref == "bluetooth") return EchoMode::bluetooth;
   auto instance = std::wstring(L"SWD\\MMDEVAPI\\") + id;
   DEVINST node = 0;
+  bool bluetooth = false;
+  unsigned cod = 0;
+  std::wstring model;
   if (CM_Locate_DevNodeW(&node, instance.data(), CM_LOCATE_DEVNODE_NORMAL) == CR_SUCCESS) {
     for (int i = 0; i < 5; ++i) {
       DEVINST parent = 0;
       if (CM_Get_Parent(&parent, node, 0) != CR_SUCCESS) break;
       wchar_t key[MAX_DEVICE_ID_LEN]{};
       if (CM_Get_Device_IDW(parent, key, MAX_DEVICE_ID_LEN, 0) != CR_SUCCESS) break;
-      if (_wcsnicmp(key, L"BTH", 3) == 0) return EchoMode::bluetooth;
+      if (_wcsnicmp(key, L"BTH", 3) == 0) {
+        bluetooth = true;
+        // DEVPKEY_Bluetooth_ClassOfDevice, including endpoints whose PnP
+        // ID belongs to a service profile rather than a DEV_ parent.
+        static constexpr DEVPROPKEY class_key = {
+            {0x2bd67d8b, 0x8beb, 0x48d5,
+             {0x87, 0xe0, 0x6c, 0xda, 0x34, 0x28, 0x04, 0x0a}}, 10};
+        DEVPROPTYPE type = 0;
+        ULONG size = sizeof(unsigned);
+        unsigned value = 0;
+        if (!cod && CM_Get_DevNode_PropertyW(parent, &class_key, &type,
+            reinterpret_cast<PBYTE>(&value), &size, 0) == CR_SUCCESS &&
+            type == DEVPROP_TYPE_UINT32) cod = value;
+        wchar_t label[256]{};
+        ULONG kind = 0;
+        size = sizeof(label) - sizeof(wchar_t);
+        if (model.empty() && CM_Get_DevNode_Registry_PropertyW(parent,
+            CM_DRP_FRIENDLYNAME, &kind, label, &size, 0) == CR_SUCCESS &&
+            kind == REG_SZ) model = label;
+      }
       node = parent;
     }
   }
@@ -135,9 +158,9 @@ EchoMode SelectMode(const std::string& pref, IMMDevice* device,
     const bool headphones = SUCCEEDED(hr) && form.vt == VT_UI4 &&
         (form.ulVal == Headphones || form.ulVal == Headset);
     PropVariantClear(&form);
-    if (headphones) return EchoMode::headphones;
+    return OutputMode(bluetooth, cod, headphones, model);
   }
-  return EchoMode::speaker;
+  return OutputMode(bluetooth, cod, false, model);
 }
 
 namespace {
@@ -162,9 +185,19 @@ int64_t ClockNow(double scale) {
 // Created, published and scrubbed by the worker. Only the mic thread runs
 // the adaptive filter. The UI sees scalars only. Counters expire when audio
 // stops, even if the WASAPI stream is technically still open.
+#ifdef TUOMENG_USE_APM
+struct Session {
+  EchoMode mode;
+  PlaybackTimeline timeline;
+  std::atomic<uint64_t> last_mic{0}, last_sound{0}, match{0}, overlap{0};
+  std::atomic<int> delay{-1}, reduction{-1};
+  Session(EchoMode choice, unsigned revision)
+      : mode(choice), generation(revision) {}
+#else
 struct Session : PlaybackPipeline {
   Session(EchoMode choice, unsigned revision)
       : PlaybackPipeline(choice), generation(revision) {}
+#endif
   unsigned generation;
   double scale = ClockScale();
   ULONGLONG opened = GetTickCount64();
@@ -222,6 +255,8 @@ void FollowOutput(const std::wstring& requested, const std::string& preference,
     }
     return;
   }
+  AudioEvent event;
+  if (!event.handle) return;
   ComPtr<IAudioClient> audio;
   if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_INPROC_SERVER,
                               nullptr, reinterpret_cast<void**>(audio.GetAddressOf())))) return;
@@ -231,8 +266,9 @@ void FollowOutput(const std::wstring& requested, const std::string& preference,
   Format format;
   if (!format.Parse(*mix) || Stopping()) return;
   if (FAILED(audio->Initialize(AUDCLNT_SHAREMODE_SHARED,
-                               AUDCLNT_STREAMFLAGS_LOOPBACK, 800000, 0,
-                               mix.get(), nullptr))) return;
+                               AUDCLNT_STREAMFLAGS_LOOPBACK | AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                               0, 0, mix.get(), nullptr)) ||
+      FAILED(audio->SetEventHandle(event.handle))) return;
   ComPtr<IAudioCaptureClient> capture;
   if (FAILED(audio->GetService(IID_PPV_ARGS(capture.GetAddressOf()))) ||
       Stopping() || FAILED(audio->Start())) return;
@@ -248,7 +284,10 @@ void FollowOutput(const std::wstring& requested, const std::string& preference,
   PublishState(State::ready);
   ULONGLONG check = GetTickCount64();
   bool valid = true;
-  while (valid && !Stopping(4) && generation == reset_id.load()) {
+  const HANDLE signals[] = {worker.wake, event.handle};
+  while (valid && generation == reset_id.load()) {
+    const auto signal = WaitForMultipleObjects(2, signals, FALSE, 500);
+    if (signal == WAIT_OBJECT_0 || signal == WAIT_FAILED) break;
     const auto now = GetTickCount64();
     if (requested.empty() && now - check >= 1000) {
       ComPtr<IMMDevice> next;
@@ -257,7 +296,8 @@ void FollowOutput(const std::wstring& requested, const std::string& preference,
           next_id != current) break;
       check = now;
     }
-    for (int n = 0; n < 8 && !Stopping(); ++n) {
+    if (signal == WAIT_TIMEOUT) continue;
+    for (int n = 0; n < 32 && !Stopping(); ++n) {
       BYTE* samples = nullptr;
       UINT32 frames = 0;
       DWORD flags = 0;
@@ -270,8 +310,11 @@ void FollowOutput(const std::wstring& requested, const std::string& preference,
         valid = false;
         break;
       }
-      if (Stopping() || frames > static_cast<UINT32>(format.rate / 5)) {
+      if (Stopping()) {
         valid = false;
+      } else if (frames > static_cast<UINT32>(format.rate / 5)) {
+        // Drop a stale packet after a scheduler stall without closing the
+        // audio device or forgetting the learned acoustic path.
       } else {
         const int64_t tick = ClockNow(session->scale);
         // WASAPI returns the packet start in 100 ns units, not QPC ticks.
@@ -320,7 +363,7 @@ unsigned __stdcall Run(void*) {
       continue;
     }
     PublishState(State::unavailable);
-    Stopping(900);
+    Stopping(170);
   }
   if (SUCCEEDED(hr)) CoUninitialize();
   return 0;
@@ -331,6 +374,36 @@ void ResetPlaybackAnalysis() {
   ++reset_id;
 }
 
+#ifdef TUOMENG_USE_APM
+bool ProcessPlaybackFrame(PlaybackPipeline& pipeline, float* samples,
+                          int64_t tick, bool* got_reference) {
+  PlaybackTimeline::Block block{};
+  unsigned generation = 0;
+  const auto now = GetTickCount64();
+  if (state.load() == State::ready && TryAcquireSRWLockExclusive(&session_lock)) {
+    if (active && active->generation == reset_id.load()) {
+      generation = active->generation;
+      pipeline.mode = active->mode;
+      active->timeline.Read(tick, pipeline.margin(), block);
+      if (got_reference) *got_reference = true;
+    }
+    ReleaseSRWLockExclusive(&session_lock);
+  }
+  const bool far_only = pipeline.ProcessBlock(480, samples, block, now);
+  if (generation && TryAcquireSRWLockShared(&session_lock)) {
+    if (active && active->generation == generation) {
+      active->last_mic.store(now);
+      active->last_sound.store(pipeline.last_sound.load());
+      active->match.store(pipeline.match.load());
+      active->overlap.store(pipeline.overlap.load());
+      active->delay.store(pipeline.delay.load());
+      active->reduction.store(pipeline.reduction.load());
+    }
+    ReleaseSRWLockShared(&session_lock);
+  }
+  return far_only;
+}
+#else
 bool SuppressPlayback(int frames, int capacity, float* samples) {
   if (state.load() != State::ready || !samples || frames > capacity ||
       frames < 80 || frames > 960 || !TryAcquireSRWLockShared(&session_lock)) {
@@ -341,6 +414,8 @@ bool SuppressPlayback(int frames, int capacity, float* samples) {
   ReleaseSRWLockShared(&session_lock);
   return far_only;
 }
+
+#endif
 
 PlaybackInfo ReadPlaybackInfo() {
   const auto selected = ModeName(last_mode.load());

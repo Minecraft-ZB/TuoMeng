@@ -3,6 +3,8 @@ import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
+import 'package:url_launcher/url_launcher.dart';
+import '../dream_ui.dart' show dreamFonts;
 
 /// A separate selection per post. Never include a nickname or an adjacent
 /// message in Select All, even when messages from one author are grouped.
@@ -82,6 +84,24 @@ class _MessageTextState extends State<MessageText> {
 
   @override
   Widget build(BuildContext context) {
+    final body=_selectable(context);
+    if(!widget.text.contains('://'))return body;
+    final urls=RegExp(r'https?://[^\s<>"，。！？、【】（）]+',caseSensitive:false)
+      .allMatches(widget.text).map((m)=>Uri.tryParse(m[0]!))
+      .whereType<Uri>().where((u)=>u.host.isNotEmpty&&u.userInfo.isEmpty).toSet();
+    if(urls.isEmpty)return body;
+    return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[body,
+      for(final uri in urls)
+        TextButton.icon(style:TextButton.styleFrom(textStyle:const TextStyle(fontFamilyFallback:dreamFonts)),onPressed:()async{
+          try{if(await launchUrl(uri,mode:LaunchMode.externalApplication))return;}catch(_){
+            // The link is still selectable in the original message.
+          }
+          if(context.mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('浏览器无法打开，可复制消息中的链接。')));
+        },icon:const Icon(Icons.open_in_new,size:15),label:Text(uri.host,maxLines:1,overflow:TextOverflow.ellipsis)),
+    ]);
+  }
+
+  Widget _selectable(BuildContext context) {
     if (defaultTargetPlatform == TargetPlatform.android ||
         defaultTargetPlatform == TargetPlatform.iOS) {
       return SelectableText(

@@ -68,7 +68,7 @@ function budget(packets, bytes) {
 export function attachVoicePath(server, {
   path = '/dreamlink-download/voice',
   verify,
-  maxConnections = 256,
+  maxConnections = Number(process.env.TUOMENG_VOICE_CONNECTIONS || 1024),
   maxPending = 64,
   upgradesPerSecond = 256,
   handshakeTimeoutMs = 8000,
@@ -76,7 +76,7 @@ export function attachVoicePath(server, {
   maxDatagram = 8192,
   maxBufferedBytes = 512 * 1024,
   maxPendingSends = 64,
-  packetsPerSecond = 600,
+  packetsPerSecond = 1200,
   bytesPerSecond = 512 * 1024,
   downstreamPacketsPerSecond = 7500,
   downstreamBytesPerSecond = 3 * 1024 * 1024,
@@ -101,6 +101,7 @@ export function attachVoicePath(server, {
   const clients = new Set();
   const admissions = budget(upgradesPerSecond, upgradesPerSecond);
   let verifying = 0;
+  let droppedUpstream = 0;
   let closed = false;
 
   function accept(req, socket, head) {
@@ -161,7 +162,11 @@ export function attachVoicePath(server, {
       ws.on('message', (data, binary) => {
         if (done) return;
         if (!binary || !Buffer.isBuffer(data) || !data.length ||
-            data.length > maxDatagram || !upstream(data.length)) return finish();
+            data.length > maxDatagram || data.length > bytesPerSecond) return finish();
+        if (!upstream(data.length)) {
+          ++droppedUpstream;
+          return;
+        }
         // Dropping a late voice packet is preferable to an unbounded queue.
         if (pending >= maxPendingSends) return;
         ++pending;
@@ -230,5 +235,6 @@ export function attachVoicePath(server, {
     wss.close();
   }
   server.once('close', close);
-  return { close, get size() { return clients.size; } };
+  return { close, get size() { return clients.size; },
+    get droppedUpstream() { return droppedUpstream; } };
 }

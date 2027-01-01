@@ -12,6 +12,10 @@
 #include <memory>
 
 #include "echo_test_audio.h"
+#include "wasapi_audio.h"
+#ifdef TUOMENG_USE_APM
+#include "capture_frame.h"
+#endif
 #include "playback_suppression.h"
 
 namespace tuomeng::selftest {
@@ -23,7 +27,8 @@ enum class Replay { none, raw, filtered };
 std::atomic<Phase> phase{Phase::idle};
 std::atomic<Replay> replay{Replay::none};
 std::atomic<bool> cancelled{false}, bluetooth{false}, quiet{false}, clipped{false};
-std::atomic<int> elapsed{0}, reduction{-1};
+std::atomic<int> elapsed{0}, reduction{-1}, meter{0};
+std::atomic<bool> mic_only{false};
 std::atomic<int> matched_ms{0}, delay_ms{-1};
 std::atomic<bool> weak_reference{false};
 HANDLE worker = nullptr;  // Only the owning Flutter platform thread touches this.
@@ -32,6 +37,8 @@ struct Request {
   std::wstring input;
   std::wstring output;
   std::string mode;
+  std::string output_id;
+  int flags, gain;
 };
 
 // No filesystem, temporary recording URL, channel payload, or LiveKit track.
@@ -94,33 +101,69 @@ bool BuildPrompt(Clip& prompt) {
       L"Say it with me. One two three four five.");
 }
 
-struct Audio {
-  ComPtr<IAudioClient> client;
-  bool running = false;
-  bool Open(IMMDevice* endpoint) {
-    WAVEFORMATEX fmt{WAVE_FORMAT_PCM, 1, kRate, kRate * 2, 2, 16, 0};
-    const DWORD flags = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
-                        AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
-    return SUCCEEDED(endpoint->Activate(__uuidof(IAudioClient),
-        CLSCTX_INPROC_SERVER, nullptr,
-        reinterpret_cast<void**>(client.GetAddressOf()))) &&
-        SUCCEEDED(client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 800000,
-                                     0, &fmt, nullptr));
+struct Check {
+  Clip* dry;
+  Clip* wet;
+  int gain;
+  int processed = 0;
+#ifdef TUOMENG_USE_APM
+  std::unique_ptr<CaptureFrame> frame;
+  bool had_reference = false;
+  double before = 0, after = 0;
+  int loud = 0, matches = 0;
+
+  bool Apply(int end) {
+    LARGE_INTEGER now{}, hz{};
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&hz);
+    const auto tick = static_cast<int64_t>(static_cast<double>(now.QuadPart) *
+        48000.0 / static_cast<double>(hz.QuadPart));
+    while (processed + 480 <= end) {
+      auto* samples = dry->data() + processed;
+      if (!frame->Process(tick - (end - processed - 480), samples, gain, &had_reference))
+        return false;
+      std::copy(frame->output.begin(), frame->output.end(), wet->begin() + processed);
+      const bool solo = processed < kRate * 5;
+      if (solo && frame->pipeline.recognized) {
+        ++matches;
+        delay_ms.store(frame->pipeline.delay.load());
+      }
+      double energy = 0;
+      for (int i = 0; i < 480; ++i) {
+        const auto amplitude = std::abs(static_cast<int>(samples[i]));
+        if (amplitude >= 32766) clipped.store(true);
+        if (amplitude > 100) ++loud;
+        energy += static_cast<double>(samples[i]) * samples[i];
+        if (solo) {
+          before += static_cast<double>(samples[i]) * samples[i];
+          after += static_cast<double>(frame->output[i]) * frame->output[i];
+        }
+      }
+      meter.store(static_cast<int>(std::sqrt(energy / 480)));
+      processed += 480;
+    }
+    return true;
   }
-  bool Begin() {
-    running = !cancelled.load() && SUCCEEDED(client->Start());
-    return running;
+
+  void Finish() {
+    quiet.store(loud < 480);
+    matched_ms.store(matches * 10);
+    weak_reference.store(!had_reference || !frame->pipeline.last_sound.load() ||
+                         before < 5 * kRate * 100.);
+    if (!mic_only.load() && gain > 0 && !weak_reference.load() &&
+        !clipped.load() && !quiet.load() && matches >= 20) {
+      reduction.store(static_cast<int>(std::clamp(
+          std::round(10 * std::log10(before / std::max(1., after))), 0., 60.)));
+    }
   }
-  ~Audio() {
-    if (running) client->Stop();
-  }
+#endif
 };
 
 // Pin both endpoint IDs for this run. Never switch to a different microphone
 // when a device disappears. A replay opens only the output device.
 bool Transfer(IMMDevice* output, const Clip& source, IMMDevice* input = nullptr,
-              Clip* capture = nullptr) {
-  Audio sink, mic;
+              Check* capture = nullptr) {
+  SharedAudio sink, mic;
   ComPtr<IAudioRenderClient> render;
   ComPtr<IAudioCaptureClient> reader;
   UINT32 capacity = 0;
@@ -157,10 +200,13 @@ bool Transfer(IMMDevice* output, const Clip& source, IMMDevice* input = nullptr,
             !packet) return false;
         const UINT32 take = std::min(packet, kFrames - recorded);
         if (data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT)) {
-          std::memcpy(capture->data() + recorded, data, take * sizeof(int16_t));
+          std::memcpy(capture->dry->data() + recorded, data, take * sizeof(int16_t));
         }
         if (FAILED(reader->ReleaseBuffer(packet))) return false;
         recorded += take;
+#ifdef TUOMENG_USE_APM
+        if (!capture->Apply(static_cast<int>(recorded))) return false;
+#endif
         elapsed.store(static_cast<int>(recorded / 48));
         if (recorded == kFrames) return sent >= 9 * kRate;
         if (FAILED(reader->GetNextPacketSize(&packet))) return false;
@@ -169,7 +215,9 @@ bool Transfer(IMMDevice* output, const Clip& source, IMMDevice* input = nullptr,
       elapsed.store(static_cast<int>((sent - padding - count) / 48));
       if (!padding && !count && sent == kFrames) return true;
     }
-    Sleep(4);
+    const HANDLE signals[] = {sink.event.handle, mic.event.handle};
+    if (WaitForMultipleObjects(reader ? 2 : 1, signals, FALSE, 100) == WAIT_FAILED)
+      return false;
   }
   return false;
 }
@@ -184,15 +232,34 @@ Phase Session(const Request& request) {
     return Phase::device;
   }
   const auto mode = SelectMode(request.mode, output.Get(), request.output);
-  if (mode == EchoMode::headphones) return Phase::headphones;
+  const bool ordinary = mode == EchoMode::headphones || !(request.flags & 1);
+  mic_only.store(ordinary);
   bluetooth.store(mode == EchoMode::bluetooth);
   Clip prompt(kFrames);
-  if (!BuildPrompt(prompt)) return Phase::speech;
+  if (!ordinary && !BuildPrompt(prompt)) return Phase::speech;
   Recording recording;
-  if (!Transfer(output.Get(), prompt, input.Get(), &recording.dry)) return Phase::device;
+  Check check{&recording.dry, &recording.wet, request.gain, 0
+#ifdef TUOMENG_USE_APM
+      , std::make_unique<CaptureFrame>(request.flags)
+#endif
+  };
+#ifdef TUOMENG_USE_APM
+  if (check.frame->pipeline.processor.Applied() != request.flags) return Phase::device;
+  if (!ordinary && !ConfigurePlaybackSuppression(true, request.output_id, request.mode))
+    return Phase::device;
+#endif
+  const bool ok = Transfer(output.Get(), prompt, input.Get(), &check);
+#ifdef TUOMENG_USE_APM
+  if (!ordinary) ConfigurePlaybackSuppression(false, "", "auto");
+#endif
+  if (!ok) return Phase::device;
   input.Reset();
   if (cancelled.load()) return Phase::idle;
   phase.store(Phase::processing);
+#ifdef TUOMENG_USE_APM
+  check.Finish();
+  check.frame.reset();
+#else
   {
     auto pipeline = std::make_unique<PlaybackPipeline>(mode);
     const auto measured = Compare(prompt, recording.dry, recording.wet, *pipeline);
@@ -204,6 +271,7 @@ Phase Session(const Request& request) {
     weak_reference.store(measured.weak_reference);
     SecureZeroMemory(pipeline.get(), sizeof(PlaybackPipeline));
   }
+#endif
   phase.store(Phase::ready);
   const auto deadline = GetTickCount64() + 180000;
   while (!cancelled.load() && GetTickCount64() < deadline) {
@@ -259,15 +327,16 @@ bool TestPrompt() {
 #endif
 
 bool Start(const std::string& input, const std::string& output,
-           const std::string& mode) {
+           const std::string& mode, int flags, int gain) {
+  if (flags < 0 || flags > 7 || gain < 0 || gain > 200) return false;
   if (worker) {
     if (WaitForSingleObject(worker, 0) != WAIT_OBJECT_0) return false;
     CloseHandle(worker);
     worker = nullptr;
   }
-  auto request = std::make_unique<Request>(Request{Decode(input), Decode(output), mode});
+  auto request = std::make_unique<Request>(Request{Decode(input), Decode(output), mode, output, flags, gain});
   if (request->input.empty() || request->output.empty() ||
-      (mode != "auto" && mode != "speaker" && mode != "bluetooth")) return false;
+      (mode != "auto" && mode != "speaker" && mode != "bluetooth" && mode != "headphones")) return false;
   cancelled.store(false);
   replay.store(Replay::none);
   elapsed.store(0);
@@ -278,6 +347,8 @@ bool Start(const std::string& input, const std::string& output,
   quiet.store(false);
   clipped.store(false);
   bluetooth.store(false);
+  mic_only.store(mode == "headphones" || !(flags & 1));
+  meter.store(0);
   phase.store(Phase::preparing);
   auto* raw = request.release();
   worker = reinterpret_cast<HANDLE>(_beginthreadex(nullptr, 0, Run, raw, 0, nullptr));
@@ -311,6 +382,6 @@ Info Read() {
   const auto current = phase.load();
   return {names[static_cast<int>(current)], elapsed.load(), reduction.load(),
           matched_ms.load(), delay_ms.load(), weak_reference.load(),
-          quiet.load(), clipped.load(), bluetooth.load()};
+          quiet.load(), clipped.load(), bluetooth.load(), mic_only.load(), meter.load()};
 }
 }  // namespace tuomeng::selftest

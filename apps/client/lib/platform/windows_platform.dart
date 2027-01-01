@@ -6,11 +6,16 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
 import 'package:tray_manager/tray_manager.dart';
+import 'package:url_launcher/url_launcher.dart';
 import 'package:win32/win32.dart' as win32;
 import 'package:window_manager/window_manager.dart';
 
 import 'platform_bridge.dart';
+import '../core/diagnostics.dart';
+import 'windows_shell.dart';
+import 'update_preflight.dart';
 import 'windows_audio.dart';
+import 'windows_game_tools.dart';
 
 /// 抽象的键位状态读取函数类型（默认使用 `win32.GetAsyncKeyState`，测试中可注入模拟函数）。
 typedef AsyncKeyStateReader = int Function(int virtualKeyCode);
@@ -23,7 +28,7 @@ typedef AsyncKeyStateReader = int Function(int virtualKeyCode);
 /// - 支持验签后启动 Inno Setup 安装器覆盖升级。
 class WindowsPlatformBridge extends PlatformBridge
     with WindowListener, TrayListener
-    implements WindowsAudioControls {
+    implements WindowsAudioControls, UpdatePreflight {
   WindowsPlatformBridge({
     String profileId = 'default',
     AsyncKeyStateReader? keyStateReader,
@@ -42,6 +47,15 @@ class WindowsPlatformBridge extends PlatformBridge
   }
 
   final String _profileId;
+  late final WindowsShell shell = WindowsShell(_profileId);
+  bool _quitting = false;
+
+  @override
+  Future<int?> updateFreeBytes(String directory) => shell.freeBytes(directory);
+
+  @override
+  Future<String?> prepareVerifiedInstaller(String path) async =>
+      await File(path).exists() ? null : '安装包已移动，请重新下载。';
   final AsyncKeyStateReader _keyStateReader;
   final Duration _pttPollInterval;
   final bool _enableNativeDesktopChrome;
@@ -156,16 +170,17 @@ class WindowsPlatformBridge extends PlatformBridge
     }
     try {
       await windowManager.ensureInitialized();
+      await shell.attach().catchError((Object _) {});
       windowManager.addListener(this);
       final displayTitle =
           _profileId == 'default' ? title : '$title [$_profileId]';
       // Windows 已按鼠标所在屏幕的实际工作区定位。再次居中会把另一屏的
       // 缩放比例应用到桌面坐标，导致窗口在左侧或上方的屏幕上越界。
       const options = WindowOptions(
-        minimumSize: Size(770, 570),
+        minimumSize: Size(680, 460),
         titleBarStyle: TitleBarStyle.hidden,
         windowButtonVisibility: false,
-        backgroundColor: Color(0xFF0B1120),
+        backgroundColor: Color(0xFF181920),
         title: '托梦',
       );
       await windowManager.waitUntilReadyToShow(options, () async {
@@ -257,10 +272,12 @@ class WindowsPlatformBridge extends PlatformBridge
     if (!_windowReady) {
       return;
     }
-    if (_trayReady) {
+    if (_quitting) return;
+    if (_trayReady && shell.closeToTray.value) {
       unawaited(windowManager.hide());
+      unawaited(shell.firstTrayHint().catchError((Object _) {}));
     } else {
-      unawaited(windowManager.destroy());
+      if (!_trayController.isClosed) _trayController.add(TrayActionType.quitApp);
     }
   }
 
@@ -303,18 +320,27 @@ class WindowsPlatformBridge extends PlatformBridge
         if (!_trayController.isClosed) {
           _trayController.add(TrayActionType.quitApp);
         }
-        unawaited(_quitGracefully());
     }
   }
 
-  Future<void> _quitGracefully() async {
+  @override
+  Future<void> finishTrayQuit() async {
+    if (_quitting) return;
+    _quitting = true;
     try {
-      await trayManager.destroy();
+      await Diagnostics.instance?.flush().timeout(const Duration(milliseconds: 900));
+    } catch (_) {
+      // An unreachable monitor must not hold the installer open.
+    }
+    try {
+      await trayManager.destroy().timeout(const Duration(milliseconds: 600));
+      _trayReady = false;
     } catch (_) {}
     if (_windowReady) {
       try {
         await windowManager.setPreventClose(false);
-        await windowManager.destroy();
+        await windowManager.destroy().timeout(const Duration(milliseconds: 900));
+        return;
       } catch (_) {}
     }
     exit(0);
@@ -360,7 +386,7 @@ class WindowsPlatformBridge extends PlatformBridge
     }
     try {
       final rawState = _keyStateReader(_pttBinding.virtualKeyCode);
-      final isPressed = (rawState & 0x8000) != 0;
+      final isPressed = !WindowsGameTools.recordingKey && (rawState & 0x8000) != 0;
       if (isPressed != _pttLastPressed) {
         _pttLastPressed = isPressed;
         _pttController.add(
@@ -596,12 +622,13 @@ class WindowsPlatformBridge extends PlatformBridge
 
     try {
       // 首装走向导。应用内更新仅由安装器的专用 [Run] 条目启动一次新版。
-      const args = <String>[
+      final args = <String>[
         '/SILENT',
         '/NORESTART',
         '/NOCLOSEAPPLICATIONS',
         '/NORESTARTAPPLICATIONS',
         '/TUOMENGUPDATE=1',
+        '/TUOMENGPID=$pid',
       ];
       await Process.start(
         installerPath,
@@ -632,12 +659,8 @@ class WindowsPlatformBridge extends PlatformBridge
       return false;
     }
     try {
-      await Process.start(
-        'cmd',
-        <String>['/c', 'start', '', uri.toString()],
-        mode: ProcessStartMode.detached,
-      );
-      return true;
+      if (uri.host.isEmpty || uri.userInfo.isNotEmpty) return false;
+      return await launchUrl(uri, mode: LaunchMode.externalApplication);
     } catch (_) {
       return false;
     }
@@ -645,6 +668,7 @@ class WindowsPlatformBridge extends PlatformBridge
 
   @override
   Future<void> dispose() async {
+    if (_enableNativeDesktopChrome && Platform.isWindows) shell.dispose();
     watchDefaultDevices(false);
     _pttPollTimer?.cancel();
     _pttPollTimer = null;

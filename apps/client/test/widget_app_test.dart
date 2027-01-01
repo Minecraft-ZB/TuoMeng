@@ -229,12 +229,13 @@ void main() {
         folder.deleteSync(recursive: true);
       });
       await room.initialize();
+      final servicesVault=_Vault();
       Future<LobbyController> open([String packaged = '']) async {
         final lobby = LobbyController(
           room,
           packaged: packaged,
           executable: p.join(folder.path, 'tuomeng.exe'),
-          vault: _Vault(),
+          vault: servicesVault,
         );
         addTearDown(lobby.dispose);
         await lobby.start();
@@ -275,6 +276,18 @@ void main() {
       expect(compiled.endpoint, 'https://build.example.com');
       expect(requests.last.host, 'build.example.com');
       expect(file.readAsStringSync(), config);
+      await compiled.selectService('http://untrusted.example.com',confirmed:true);
+      expect(requests.last.host,'build.example.com');
+      const alternate='https://alternate.example.com/custom';
+      await compiled.selectService(alternate,confirmed:true);
+      expect(compiled.usingCustomService,isTrue);
+      expect(requests.last.host,'alternate.example.com');
+      final restored=await open('https://build.example.com');
+      expect(restored.endpoint,alternate);
+      await restored.selectService(restored.defaultService!,confirmed:true);
+      final reset=await open('https://build.example.com');
+      expect(reset.endpoint,'https://build.example.com');
+      expect(requests.last.host,'build.example.com');
     },
   );
 

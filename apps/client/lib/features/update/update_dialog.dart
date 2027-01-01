@@ -84,7 +84,8 @@ class UpdateDialog extends StatelessWidget {
         };
 
         return PopScope(
-          canPop: !installing && !state.requiresAppExit,
+          canPop: !installing && !state.requiresAppExit &&
+              (!state.requiresUpdate || state.phase == UpdateCheckPhase.error),
           child: AlertDialog(
             scrollable: true,
             title: Row(
@@ -108,6 +109,11 @@ class UpdateDialog extends StatelessWidget {
                     '当前版本 ${state.currentVersion}  ·  构建号 ${state.currentBuildNumber}',
                     style: Theme.of(context).textTheme.bodySmall,
                   ),
+                  if (state.requiresUpdate)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Text('当前版本已停止支持，请先更新后再继续使用。'),
+                    ),
                   if (release != null &&
                       release.notes.trim().isNotEmpty) ...<Widget>[
                     const SizedBox(height: 12),
@@ -214,7 +220,7 @@ class UpdateDialog extends StatelessWidget {
               ),
             ),
             actions: <Widget>[
-              TextButton(
+              if (!state.requiresUpdate || state.phase == UpdateCheckPhase.error) TextButton(
                 onPressed: state.requiresAppExit || installing
                     ? null
                     : () async {

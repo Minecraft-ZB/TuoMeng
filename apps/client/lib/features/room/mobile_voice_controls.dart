@@ -1,6 +1,78 @@
 part of 'voice_dock.dart';
 
 extension _MobileControls on WorkspaceVoiceDock {
+  void _explain(BuildContext context, String hint) {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    messenger?.hideCurrentSnackBar();
+    final bottom = MediaQuery.sizeOf(context).height - MediaQuery.viewInsetsOf(context).bottom;
+    messenger?.showSnackBar(SnackBar(
+      duration:const Duration(seconds:2), content:Text(hint),
+      behavior: SnackBarBehavior.floating,
+      hitTestBehavior: HitTestBehavior.translucent,
+      margin: EdgeInsets.fromLTRB(12, 0, 12, bottom > 245 ? 124 : 54),
+    ));
+  }
+
+  Future<void> _disconnect(BuildContext context) async {
+    if (!room.isInRoom) return;
+    final call = room.callGeneration;
+    if (_ready && !room.canResumeCallAudio) {
+      final leave = await showModalBottomSheet<bool>(
+        context: context, useSafeArea:true, showDragHandle: true,
+        builder:(ctx)=>SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20,0,20,18),
+            child: Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.stretch,children:[
+              const Text('离开语音频道？',style:TextStyle(fontSize:19,fontWeight:FontWeight.bold)),
+              const SizedBox(height:6),
+              Text('$serverName · $channelName', maxLines: 2, overflow: TextOverflow.ellipsis,style:const TextStyle(color:starlight)),
+              const SizedBox(height:22),
+              Row(children:[
+                Expanded(child:OutlinedButton(onPressed:()=>Navigator.pop(ctx,false),child:const Text('继续通话'))),
+                const SizedBox(width:12),
+                Expanded(child:FilledButton.icon(
+                  key:const Key('confirm_leave_room'),style:FilledButton.styleFrom(backgroundColor:const Color(0xffbc354a),foregroundColor:Colors.white),
+                  onPressed:()=>Navigator.pop(ctx,true), icon:const Icon(Icons.call_end_rounded),label:const Text('确认挂断'))),
+              ]),
+            ]),
+          ),
+        ),
+      );
+      if (leave != true || !context.mounted || !room.isInRoom || room.callGeneration != call) return;
+      unawaited(HapticFeedback.mediumImpact());
+    }
+    await room.leaveRoom(notice:room.connectionPhase == RoomConnectionPhase.connecting ? '已取消连接' : '已离开语音房');
+  }
+
+  Widget _compactPhoneDock(BuildContext context, double width) {
+    final muted = room.isManualMuted || room.isHostMuted || room.isDeafened || room.isInterruptedBySystem;
+    return Material(color:channelBase, child:SizedBox(height:48,child:Row(children:[
+      const SizedBox(width:12),
+      _connection(small:true, iconOnly:width < 300),
+      const SizedBox(width:8),
+      Expanded(child:_channel(small:true)),
+      _button(48,'mute_toggle_button',muted ? '已闭麦' : '静音',
+          muted ? Icons.mic_off_rounded : Icons.mic_rounded,
+          room.isHostMuted || room.isDeafened ? () => _explain(context,room.isHostMuted ? '房主已将你禁麦' : '已闭耳，请先取消闭耳') : room.toggleMute,danger:muted),
+      _button(48,'expand_phone_dock','展开语音控制',Icons.keyboard_arrow_up_rounded,() {
+        FocusManager.instance.primaryFocus?.unfocus();
+        final session = room.callGeneration;
+        showModalBottomSheet<void>(
+          context:context, useSafeArea:true, showDragHandle:true,
+          builder:(ctx)=>SafeArea(child:ListenableBuilder(listenable:room,builder:(_,child){
+            if (!room.isInRoom || session != room.callGeneration) {
+              WidgetsBinding.instance.addPostFrameCallback((_) {
+                if (ctx.mounted && ModalRoute.of(ctx)?.isCurrent == true) Navigator.pop(ctx);
+              });
+              return const SizedBox.shrink();
+            }
+            return _phoneDock(ctx, MediaQuery.sizeOf(ctx).width, false);
+          })),
+        );
+      }),
+    ])));
+  }
+
   Widget _phoneDock(BuildContext context, double width, bool short) {
     final small = width < 355;
     final muted = room.isManualMuted || room.isHostMuted || room.isDeafened;
@@ -119,17 +191,17 @@ extension _MobileControls on WorkspaceVoiceDock {
           ? '取消静音'
           : '静音',
       muted || interrupted ? Icons.mic_off_rounded : Icons.mic_rounded,
-      locked ? null : room.toggleMute,
+      locked
+          ? () => _explain(context, room.isHostMuted ? '房主已将你禁麦' : deaf ? '已闭耳，请先取消闭耳' : '等待语音连接后才能开麦')
+          : room.toggleMute,
       tint: muted || interrupted ? dreamCoral : dreamMint,
     );
     final hangUp = action(
       'leave_room_button',
-      '挂断',
+      room.connectionPhase == RoomConnectionPhase.connecting ? '取消连接' : '挂断',
       '离开语音房',
       Icons.call_end_rounded,
-      (!reconnecting && !recover && room.isBusy) || !room.isInRoom
-          ? null
-          : () => room.leaveRoom(notice: '已离开语音房'),
+      room.isInRoom ? () => _disconnect(context) : null,
       hangUp: true,
     );
     final controls = Row(

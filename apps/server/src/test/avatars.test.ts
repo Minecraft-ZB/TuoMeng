@@ -74,15 +74,18 @@ test('avatar save rechecks identity after decoding, rejects overlap and limits w
   const { user, token } = identity.local('手机');
   const avatars = new Avatars(db);
   const target = { kind: 'user' as const, id: user.id };
-  const req = Object.assign(Readable.from([await sharp(still).png().toBuffer()]), { headers: {} }) as IncomingMessage;
+  const bytes = await sharp(still).png().toBuffer();
+  const req = Object.assign(Readable.from([bytes]), { headers: {} }) as IncomingMessage;
   const authorize = () => { identity.authenticate(token); };
   const pending = avatars.change(user.id, target, req, false, authorize);
   const other = identity.local('电脑').user;
-  await assert.rejects(avatars.change(other.id, { kind: 'user', id: other.id }, req, false, () => {}),
-    { code: 'RATE_LIMITED' });
+  const second = Object.assign(Readable.from([bytes]), {headers:{}}) as IncomingMessage;
+  const independent = avatars.change(other.id, { kind:'user', id:other.id },second,false,()=>{});
   await assert.rejects(avatars.change(user.id, target, req, true, authorize), { code: 'RATE_LIMITED' });
   identity.logout(token);
+   // Independent accounts do not wait for each other.
   await assert.rejects(pending, { code: 'UNAUTHORIZED' });
+  assert.ok((await independent).avatarVersion);
   assert.throws(() => avatars.read(target, null), { code: 'ROOM_NOT_FOUND' });
   for (let i = 0; i < 10; i++) {
     await assert.rejects(avatars.change(user.id, target, req, false, () => { throw Errors.unauthorized(); }),

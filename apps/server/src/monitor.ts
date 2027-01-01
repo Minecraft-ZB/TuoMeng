@@ -72,7 +72,7 @@ export function mediaEvents(input: unknown, now: number): DiagnosticEvent[] {
 export class Monitor {
   private readonly store: MonitorStore;
   private readonly queries: MonitorQueries;
-  private readonly uploads = new SlidingWindowRateLimiter(60000, 90);
+  private readonly uploads = new SlidingWindowRateLimiter(60000, 20);
   private readonly sessions = new SlidingWindowRateLimiter(60000, 25);
   private readonly tags = new WeakMap<http.IncomingMessage, Values>();
   private readonly lagTimer: NodeJS.Timeout;
@@ -286,12 +286,12 @@ export class Monitor {
           : operation === 'rooms.leave'
             ? 'voice.leave'
             : 'api.request';
-    if (status < 400 && method === 'GET' && kind === 'api.request' && durationMs < 1500) return;
+    if (status < 400 && method === 'GET' && kind === 'api.request' && durationMs < 500) return;
     const trace = req.headers['x-tm-trace'];
     if (typeof trace === 'string' && /^[a-f0-9]{16}$/.test(trace)) details.trace = trace;
     this.add(
       kind,
-      status >= 500 ? 'error' : status >= 400 || details.missing || durationMs >= 1500 ? 'warn' : 'info',
+      status >= 500 ? 'error' : status >= 400 || details.missing || durationMs >= 500 ? 'warn' : 'info',
       { ...details, status, operation, method, durationMs },
       typeof user === 'string' ? user : undefined,
     );
@@ -318,7 +318,7 @@ export class Monitor {
     enforce(this.uploads, actor);
     const batch = readEvents(await readJsonBody(req, 96 * 1024), actor);
     if (check() !== actor) throw Errors.unauthorized();
-    const accepted = this.store.put(batch);
+    const accepted = this.store.ingestClient(batch);
     sendJson(res, 200, { ok: true, accepted, monitor: this.allowed(actor) });
   }
   async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, path: string, ip: string) {

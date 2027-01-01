@@ -15,7 +15,7 @@ internal class CallMediaMonitor(
     private val handler: Handler,
     private val changed: () -> Unit,
 ) {
-    data class Signal(val playing: Boolean, val blocked: Boolean)
+    data class Signal(val playing: Boolean, val blocked: Boolean, val silenced: Boolean = false)
 
     private var playback: AudioManager.AudioPlaybackCallback? = null
     private var recording: AudioManager.AudioRecordingCallback? = null
@@ -69,15 +69,20 @@ internal class CallMediaMonitor(
         recording = null
     }
 
-    fun signal(): Signal {
+    fun signal(retrying: Boolean = false): Signal {
         try {
             // One WebRTC VOICE_COMMUNICATION recorder is expected. A competing
             // recorder or a silenced input is never positive evidence of video.
-            val inputs = audio.activeRecordingConfigurations
-            if (inputs.size > 1 || inputs.any {
-                it.clientAudioSource != MediaRecorder.AudioSource.VOICE_COMMUNICATION ||
-                    (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && it.isClientSilenced)
-            }) return Signal(false, true)
+            val inputs = audio.activeRecordingConfigurations.map {
+                CallInputs.Input(
+                    communication = it.clientAudioSource == MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                    hotword = it.clientAudioSource == CallInputs.SYSTEM_HOTWORD,
+                    silenced = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && it.isClientSilenced,
+                )
+            }
+            if (CallInputs.blocked(inputs, retrying)) {
+                return Signal(false, true, inputs.any { it.silenced })
+            }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 // Our join/leave cues also use USAGE_VOICE_COMMUNICATION but
                 // CONTENT_TYPE_SONIFICATION. They are not a second phone call.

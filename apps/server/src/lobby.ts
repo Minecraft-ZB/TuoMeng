@@ -1,3 +1,4 @@
+import { SpaceEvents } from './space-events.js';
 import { bindVoicePersistence } from './voice-persistence.js';
 import { Monitor } from './monitor.js';
 import type { LiveKitGateway } from './livekit.js';
@@ -33,22 +34,29 @@ function loginPage(res: http.ServerResponse, success: boolean): void {
 
 export class Lobby {
   private readonly db: DatabaseSync;
+  private readonly events = new SpaceEvents();
   private readonly uploadCleanup: NodeJS.Timeout;
+  private readonly presence: NodeJS.Timeout;
   private readonly identities: IdentityService;
   private readonly spaces: SpaceService;
   private readonly avatars: Avatars;
   private readonly attempts: SlidingWindowRateLimiter;
+  private readonly deviceRequests = new SlidingWindowRateLimiter(60000, 180);
 
   readonly monitor: Monitor;
 
   constructor(private readonly config: ServerConfig, private readonly rooms: RoomService, livekit: LiveKitGateway, now?: () => number) {
     if (config.identityDb !== ':memory:') mkdirSync(dirname(config.identityDb), { recursive: true });
     this.db = new DatabaseSync(config.identityDb);
+    this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;');
     this.identities = new IdentityService(this.db, config.providers, now);
     this.spaces = new SpaceService(this.db, rooms, config);
     bindVoicePersistence(this.db,rooms,this.spaces);
+    const save=rooms.onVoiceChange;
+    rooms.onVoiceChange=(current)=>{save?.(current);this.events.notify();};
     this.monitor = new Monitor(config, rooms, livekit);
     this.avatars = new Avatars(this.db);
+    this.presence = setInterval(()=>void Promise.all([rooms.checkPresence(),this.spaces.expireLimits()]).catch(()=>console.warn('voice.presence.failed')),10_000).unref();
     this.uploadCleanup = setInterval(() => {
       try { this.spaces.chat.expireUploads(); }
       catch { /* retry on the next sweep, without logging database details */ }
@@ -56,11 +64,15 @@ export class Lobby {
     this.attempts = new SlidingWindowRateLimiter(config.joinRateLimitWindowMs, config.joinRateLimitMaxAttempts);
   }
 
-  close(): void { clearInterval(this.uploadCleanup); this.monitor.close(); this.db.close(); }
+  close(): void { this.events.close(); clearInterval(this.uploadCleanup); clearInterval(this.presence); this.rooms.close(); this.monitor.close(); this.db.close(); }
 
   async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: RequestEndpointContext): Promise<void> {
     const path = url.pathname.slice('/api/v1'.length);
     const post = req.method === 'POST';
+    if (post && ['/auth/logout', '/auth/poll', '/auth/device'].includes(path)) {
+      const r = this.deviceRequests.checkAndConsume(path + ':' + ctx.clientIp);
+      if (!r.allowed) throw Errors.rateLimited(r.retryAfterSeconds);
+    }
     if (path === '/monitor' || (path.startsWith('/monitor/') && path !== '/monitor/code')) {
       return this.monitor.handle(req, res, url, path, ctx.clientIp);
     }
@@ -131,9 +143,23 @@ export class Lobby {
       return sendJson(res, 200, this.identities.rotateRecovery(token));
     }
     const actor = this.identities.authenticate(token);
+    if(post && (path.startsWith('/spaces/') || path==='/auth/profile' || path.startsWith('/auth/avatar'))) {
+      res.once('finish',()=>{
+        if(res.statusCode!==200 && res.statusCode!==201)return;
+        const [, , id, what, channel, route]=path.split('/');
+        if(what==='channels' && channel && route)this.events.notify(id,channel);
+        else this.events.notify(id==='join'||path.startsWith('/auth/')?undefined:id);
+      });
+    }
     this.monitor.tag(req,{user:alias(actor.id)});
     if (post && (path === '/diagnostics' || path === '/monitor/code')) {
       return this.monitor.ingest(req,res,path,actor.id,()=>this.identities.authenticate(token).id);
+    }
+    if(path==='/auth/sessions' && (req.method==='GET'||post)){
+      const remove=post?(await readJsonBody(req)).remove:undefined;
+      const sessions=this.identities.sessions(token,remove);
+      if(remove!==undefined) await this.rooms.revokeAccountVoice(actor.id);
+      return sendJson(res,200,sessions);
     }
     if (post && path === '/auth/profile') {
       const { nickname } = await readJsonBody(req);
@@ -179,10 +205,18 @@ export class Lobby {
       const { inviteCode, password } = await readJsonBody(req);
       return sendJson(res, 200, await this.spaces.joinWithPassword(this.identities.authenticate(token), inviteCode, password));
     }
+    const subscription=/^\/spaces\/([a-f0-9-]+)\/events$/.exec(path);
+    if(subscription && req.method==='GET') {
+      const id=subscription[1]!;
+      return this.events.open({res,account:actor.id,space:id,
+        check:channel=> this.spaces.canObserve(this.identities.authenticate(token),id,channel)});
+    }
     const details = /^\/spaces\/([a-f0-9-]+)$/.exec(path);
     if (req.method === 'GET' && details) {
       return sendJson(res, 200, this.spaces.details(actor, details[1]!));
     }
+    const audit = /^\/spaces\/([a-f0-9-]+)\/audit$/.exec(path);
+    if (req.method==='GET' && audit) return sendJson(res,200,this.spaces.audit(actor,audit[1]!));
     const chat = /^\/spaces\/([a-f0-9-]+)\/channels\/(default|[a-f0-9-]+)\/(messages|files|transfers)(?:\/([a-f0-9-]+))?$/.exec(path);
     if (chat) {
       const id = chat[1]!;
@@ -190,11 +224,26 @@ export class Lobby {
       const fileId = chat[4];
       const service = this.spaces.chat;
       if (chat[3] === 'messages' && !fileId) {
+        if(req.method==='GET' && this.spaces.voiceOnly(actor,id,channelId)){
+          // Older clients stop polling on a missing history endpoint.
+          throw Errors.roomNotFound('语音频道没有消息记录，请更新客户端');
+        }
         if (req.method === 'GET') return sendJson(res, 200, service.history(actor, id, channelId, url.searchParams));
         if (post) {
-          const { text } = await readJsonBody(req, 512 * 1024);
-          return sendJson(res, 201, service.post(this.identities.authenticate(token), id, channelId, text));
+          const { text,replyTo,search } = await readJsonBody(req, 512 * 1024);
+          const writer=this.identities.authenticate(token);
+          if(search!==undefined)return sendJson(res,200,service.search(writer,id,channelId,search));
+          return sendJson(res, 201, service.post(writer, id, channelId, text, replyTo));
         }
+      }
+      if (chat[3]==='messages' && fileId && post) {
+        const body=await readJsonBody(req,512*1024);
+        return sendJson(res,200,service.change(this.identities.authenticate(token),id,channelId,Number(fileId),body));
+      }
+      if (chat[3]==='transfers' && fileId && req.method==='GET')return sendJson(res,200,service.status(actor,id,channelId,fileId));
+      if (chat[3] === 'transfers' && req.method === 'DELETE' && fileId) {
+        service.cancel(actor,id,channelId,fileId);
+        return sendJson(res,200,{cancelled:true});
       }
       if (chat[3] === 'transfers' && post && !fileId) {
         const result = await service.receive(() => this.identities.authenticate(token), id, channelId, req);
@@ -206,6 +255,7 @@ export class Lobby {
           return sendJson(res, 201, message);
         }
         if (req.method === 'GET' && fileId) {
+          if(url.searchParams.get('preview')==='1')return service.preview(res,()=>this.identities.authenticate(token),id,channelId,fileId);
           return service.sendFile(res, () => this.identities.authenticate(token), id, channelId, fileId);
         }
       }
