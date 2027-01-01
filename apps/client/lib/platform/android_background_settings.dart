@@ -8,7 +8,8 @@ class AndroidBackgroundSettings extends StatefulWidget {
   final PlatformBridge bridge;
 
   @override
-  State<AndroidBackgroundSettings> createState() => _AndroidBackgroundSettingsState();
+  State<AndroidBackgroundSettings> createState() =>
+      _AndroidBackgroundSettingsState();
 }
 
 class _AndroidBackgroundSettingsState extends State<AndroidBackgroundSettings>
@@ -55,9 +56,9 @@ class _AndroidBackgroundSettingsState extends State<AndroidBackgroundSettings>
       trailing: const Icon(Icons.open_in_new),
       onTap: () async {
         if (!await android.openBackgroundSettings() && context.mounted) {
-          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-            const SnackBar(content: Text('请从手机设置打开托梦的电池选项。')),
-          );
+          ScaffoldMessenger.maybeOf(
+            context,
+          )?.showSnackBar(const SnackBar(content: Text('请从手机设置打开托梦的电池选项。')));
         }
       },
     );

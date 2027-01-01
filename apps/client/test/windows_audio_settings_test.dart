@@ -221,6 +221,14 @@ void main() {
       (tester) async {
     final initial = UserProfileSettings.fromJson({}, fallbackClientId: 'local');
     expect(initial.enhancedNoiseSuppression, isFalse);
+    expect(initial.legacyEcho, isFalse);
+    final legacy = initial.copyWith(legacyEcho: true, manualMuted: true);
+    final stored = UserProfileSettings.fromJson(
+      legacy.toJson(),
+      fallbackClientId: 'local',
+    );
+    expect(stored.legacyEcho, isTrue);
+    expect(stored.manualMuted, isTrue);
     final selected = initial.copyWith(enhancedNoiseSuppression: true);
     expect(
       UserProfileSettings.fromJson(selected.toJson(), fallbackClientId: 'local')
@@ -240,6 +248,12 @@ void main() {
       return true;
     });
     expect(await requestEnhancedNoiseSuppression(true), isTrue);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'setLegacyEcho');
+      expect(call.arguments, false);
+      return true;
+    });
+    expect(await requestLegacyEcho(false), isTrue);
   });
 
   testWidgets('local echo test requires consent, replays both versions and clears on close', (tester) async {
@@ -378,6 +392,7 @@ void main() {
       await _open(tester, platform: platform);
       expect(find.byKey(const Key('playback_suppression')), findsNothing);
       expect(find.byKey(const Key('windows_enhanced_noise')), findsNothing);
+      expect(find.byKey(const Key('windows_legacy_echo')), findsNothing);
       expect(find.byKey(const Key('playback_mode')), findsNothing);
       expect(find.text('语音音质'), findsOneWidget);
       expect(find.textContaining('按键说话'), findsNothing);
@@ -459,6 +474,7 @@ void main() {
       final slider = find.byKey(const Key('microphone_gain'));
       expect(find.byKey(const Key('playback_suppression')), findsOneWidget);
       expect(find.byKey(const Key('windows_enhanced_noise')), findsOneWidget);
+      expect(find.byKey(const Key('windows_legacy_echo')), findsOneWidget);
       expect(find.textContaining('参考声音不会保存或上传'), findsOneWidget);
       await tester.ensureVisible(slider);
       await tester.pumpAndSettle();

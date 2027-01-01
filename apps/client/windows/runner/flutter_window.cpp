@@ -153,6 +153,12 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     return;
   }
 #ifdef TUOMENG_USE_APM
+  if (call.method_name() == "setLegacyEcho") {
+    const auto* enable = std::get_if<bool>(call.arguments());
+    result->Success(Value(enable &&
+        tuomeng::AcousticProcessor::SetLegacyEcho(*enable)));
+    return;
+  }
   if (call.method_name() == "setEnhancedNoiseSuppression") {
     const auto* enable = std::get_if<bool>(call.arguments());
     result->Success(Value(enable &&

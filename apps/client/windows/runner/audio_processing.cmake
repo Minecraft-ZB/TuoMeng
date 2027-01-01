@@ -24,12 +24,40 @@ set(apm_root "${dreamlink_apm_SOURCE_DIR}/webrtc")
 # Xiph's complete 48 kHz denoiser, distinct from WebRTC's VAD-only weights.
 # The original embedded model ships statically. No per-user model downloads.
 set(noise_dir "${dreamlink_rnnoise_SOURCE_DIR}")
+# MSVC has no C99 variable-length arrays. Preserve the five exact stack
+# lengths used by the fixed-frame model, in generated build copies only.
+set(noise_pitch "${noise_dir}/src/pitch.c")
+set(noise_lpc "${noise_dir}/src/celt_lpc.c")
+if(MSVC)
+  function(noise_msvc_stack unit)
+    file(READ "${${unit}}" source)
+    foreach(decl IN LISTS ARGN)
+      string(REPLACE ":" ";" fields "${decl}")
+      list(GET fields 0 kind)
+      list(GET fields 1 name)
+      list(GET fields 2 length)
+      set(old "${kind} ${name}[${length}];")
+      string(FIND "${source}" "${old}" found)
+      if(found LESS 0)
+        message(FATAL_ERROR "RNNoise stack adapter needs review: ${name}")
+      endif()
+      string(REPLACE "${old}"
+        "${kind} *${name} = (${kind} *)_alloca(sizeof(${kind}) * (${length}));"
+        source "${source}")
+    endforeach()
+    set(generated "${CMAKE_CURRENT_BINARY_DIR}/${unit}.c")
+    file(WRITE "${generated}" "#include <malloc.h>\n${source}")
+    set(${unit} "${generated}" PARENT_SCOPE)
+  endfunction()
+  noise_msvc_stack(noise_pitch "opus_val16:x_lp4:len>>2" "opus_val16:y_lp4:lag>>2"
+    "opus_val32:xcorr:max_pitch>>1" "opus_val32:yy_lookup:maxperiod+1")
+  noise_msvc_stack(noise_lpc "opus_val16:xx:n")
+endif()
 add_library(tuomeng_rnnoise STATIC
   "${noise_dir}/src/denoise.c" "${noise_dir}/src/rnn.c"
   "${noise_dir}/src/rnn_data.c" "${noise_dir}/src/rnn_reader.c"
-  "${noise_dir}/src/pitch.c" "${noise_dir}/src/kiss_fft.c"
-  "${noise_dir}/src/celt_lpc.c")
-target_include_directories(tuomeng_rnnoise PRIVATE "${noise_dir}/include")
+  "${noise_pitch}" "${noise_dir}/src/kiss_fft.c" "${noise_lpc}")
+target_include_directories(tuomeng_rnnoise PRIVATE "${noise_dir}/include" "${noise_dir}/src")
 target_compile_definitions(tuomeng_rnnoise PRIVATE _USE_MATH_DEFINES
   _CRT_SECURE_NO_WARNINGS)
 set_target_properties(tuomeng_rnnoise PROPERTIES C_STANDARD 11)

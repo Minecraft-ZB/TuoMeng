@@ -271,7 +271,7 @@ class RealLiveKitAdapter
   lk.EventsListener<lk.RoomEvent>? _roomListener;
   RtcNetworkMonitor? _monitor;
   RemoteVoiceActivity? _receiverActivity;
-  Set<String> _sdkSpeakers=const {};
+  Set<String> _sdkSpeakers = const {};
 
   Map<String, double> _lastVolumes = <String, double>{};
   bool _lastDeafened = false;
@@ -346,37 +346,49 @@ class RealLiveKitAdapter
     final grant = VoiceTicket(
       () => _generation != generation || _intentionalDisconnect
           ? ''
-          : currentTicket == null ? token : currentTicket!() ?? '',
-      () async { await renewTicket?.call(); },
+          : currentTicket == null
+          ? token
+          : currentTicket!() ?? '',
+      () async {
+        await renewTicket?.call();
+      },
     );
-    final recovery = _directRecovery = DirectRecovery(() async {
-      if (_generation != generation || _intentionalDisconnect ||
-          _room?.connectionState != lk.ConnectionState.connected) {
-        return null;
-      }
-      final route = await directNetwork.forVoice(url);
-      if (route == null) return null;
-      final clock = Stopwatch()..start();
-      final socket = await grant.connect((value) =>
-          connectVoiceStream(directNetwork.endpoint!, route, value));
-      final elapsed = clock.elapsedMilliseconds;
-      unawaited(socket.close().catchError((Object _) {}));
-      return elapsed;
-    }, () {
-      if (_generation != generation || _intentionalDisconnect) return;
-      final now = DateTime.now();
-      if (_lastSwitch != null &&
-          now.difference(_lastSwitch!) < const Duration(minutes: 2)) {
-        _directRecovery?.fallback();
-        return;
-      }
-      _lastSwitch = now;
-      preferDirect?.call();
-    }, () {
-      Diagnostics.event('network.route', {
-        'route':'fallback', 'phase':'stalled', 'reason':'route',
-      }, level:'warn');
-    });
+    final recovery = _directRecovery = DirectRecovery(
+      () async {
+        if (_generation != generation ||
+            _intentionalDisconnect ||
+            _room?.connectionState != lk.ConnectionState.connected) {
+          return null;
+        }
+        final route = await directNetwork.forVoice(url);
+        if (route == null) return null;
+        final clock = Stopwatch()..start();
+        final socket = await grant.connect(
+          (value) => connectVoiceStream(directNetwork.endpoint!, route, value),
+        );
+        final elapsed = clock.elapsedMilliseconds;
+        unawaited(socket.close().catchError((Object _) {}));
+        return elapsed;
+      },
+      () {
+        if (_generation != generation || _intentionalDisconnect) return;
+        final now = DateTime.now();
+        if (_lastSwitch != null &&
+            now.difference(_lastSwitch!) < const Duration(minutes: 2)) {
+          _directRecovery?.fallback();
+          return;
+        }
+        _lastSwitch = now;
+        preferDirect?.call();
+      },
+      () {
+        Diagnostics.event('network.route', {
+          'route': 'fallback',
+          'phase': 'stalled',
+          'reason': 'route',
+        }, level: 'warn');
+      },
+    );
     final room = await createVoiceRoom(
       url,
       grant,
@@ -450,7 +462,7 @@ class RealLiveKitAdapter
     listener
       ..on<lk.ActiveSpeakersChangedEvent>((event) {
         if (!_current(room)) return;
-        _sdkSpeakers=event.speakers.map((p)=>p.identity).toSet();
+        _sdkSpeakers = event.speakers.map((p) => p.identity).toSet();
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.ParticipantConnectedEvent>((_) {
@@ -503,12 +515,15 @@ class RealLiveKitAdapter
           // The SDK starts this track after delivering TrackSubscribed.
           // Reconcile against the latest local choice, even if it changed
           // while start() was completing.
-          Future<void>.delayed(const Duration(milliseconds:100), () async {
+          Future<void>.delayed(const Duration(milliseconds: 100), () async {
             if (!_current(room)) return;
-            final id=event.participant.identity;
-            if(!identical(room.remoteParticipants[id],event.participant))return;
-            if (_lastDeafened || (_lastVolumes[id]??(waitForMemberIdentity?0:1))==0) {
-              await applySingleRemoteTrackVolume(id,track);
+            final id = event.participant.identity;
+            if (!identical(room.remoteParticipants[id], event.participant)) {
+              return;
+            }
+            if (_lastDeafened ||
+                (_lastVolumes[id] ?? (waitForMemberIdentity ? 0 : 1)) == 0) {
+              await applySingleRemoteTrackVolume(id, track);
             }
           });
         }
@@ -624,16 +639,16 @@ class RealLiveKitAdapter
     if (!identical(room, _room) || _intentionalDisconnect) return;
     _stopMonitoring();
     _receiverActivity = RemoteVoiceActivity(
-      read:()async{
+      read: () async {
         // LiveKit 2.16 exposes inbound track levels via subscriber stats.
         // ignore: invalid_use_of_internal_member
-        final pc=room.engine.subscriber?.pc;
-        if(pc==null||!_current(room)) return const [];
-        final stats=await pc.getStats();
+        final pc = room.engine.subscriber?.pc;
+        if (pc == null || !_current(room)) return const [];
+        final stats = await pc.getStats();
         // ignore: invalid_use_of_internal_member
-        return identical(pc,room.engine.subscriber?.pc)?stats:const [];
+        return identical(pc, room.engine.subscriber?.pc) ? stats : const [];
       },
-      onChanged:()=>_emitRemoteParticipantsSnapshot(room),
+      onChanged: () => _emitRemoteParticipantsSnapshot(room),
     );
     _healthTimer = Timer.periodic(const Duration(seconds: 2), (_) {
       unawaited(_checkMicrophone(room));
@@ -665,8 +680,8 @@ class RealLiveKitAdapter
 
   void _stopMonitoring() {
     _receiverActivity?.stop();
-    _receiverActivity=null;
-    _sdkSpeakers=const {};
+    _receiverActivity = null;
+    _sdkSpeakers = const {};
     _flow.reset();
     ++_monitorGeneration;
     _healthTimer?.cancel();
@@ -682,25 +697,32 @@ class RealLiveKitAdapter
     if (!_current(room) || _remoteParticipantsController.isClosed) {
       return;
     }
-    final tracks=<String,String>{};
-    for(final participant in room.remoteParticipants.values){
-      if(!participant.isMicrophoneEnabled()) continue;
-      for(final publication in participant.audioTrackPublications){
-        final id=publication.track?.mediaStreamTrack.id;
-        if(id!=null&&id.isNotEmpty && publication.source==lk.TrackSource.microphone){
-          tracks[id]=participant.identity;
+    final tracks = <String, String>{};
+    for (final participant in room.remoteParticipants.values) {
+      if (!participant.isMicrophoneEnabled()) continue;
+      for (final publication in participant.audioTrackPublications) {
+        final id = publication.track?.mediaStreamTrack.id;
+        if (id != null &&
+            id.isNotEmpty &&
+            publication.source == lk.TrackSource.microphone) {
+          tracks[id] = participant.identity;
         }
       }
     }
     _receiverActivity?.watch(tracks);
-    final localId=room.localParticipant?.identity;
-    final speaking=<String>{if(localId!=null&&_sdkSpeakers.contains(localId)) localId};
+    final localId = room.localParticipant?.identity;
+    final speaking = <String>{
+      if (localId != null && _sdkSpeakers.contains(localId)) localId,
+    };
     final snapshots = room.remoteParticipants.values
         .map((participant) {
           final muted = !participant.isMicrophoneEnabled();
-          final id=participant.identity;
-          final active=!muted&&(_receiverActivity?.speaking(id)??(_sdkSpeakers.contains(id)||participant.isSpeaking));
-          if(active) speaking.add(id);
+          final id = participant.identity;
+          final active =
+              !muted &&
+              (_receiverActivity?.speaking(id) ??
+                  (_sdkSpeakers.contains(id) || participant.isSpeaking));
+          if (active) speaking.add(id);
           return LiveKitRemoteParticipantSnapshot(
             identity: participant.identity,
             name: participant.name.isNotEmpty
@@ -711,7 +733,9 @@ class RealLiveKitAdapter
           );
         })
         .toList(growable: false);
-    if(!_activeSpeakersController.isClosed) _activeSpeakersController.add(speaking);
+    if (!_activeSpeakersController.isClosed) {
+      _activeSpeakersController.add(speaking);
+    }
     _remoteParticipantsController.add(snapshots);
   }
 
@@ -724,15 +748,16 @@ class RealLiveKitAdapter
     final targetVolume = _lastDeafened
         ? 0.0
         : RoomMemberView.listeningVolume(
-            _lastVolumes[participantIdentity] ?? (waitForMemberIdentity ? 0.0 : 1.0),
+            _lastVolumes[participantIdentity] ??
+                (waitForMemberIdentity ? 0.0 : 1.0),
           );
     final media = track.mediaStreamTrack;
     final version = (_volumeRevision[media] ?? 0) + 1;
     final generation = _generation;
     _volumeRevision[media] = version;
     _volumeApplied[media] = null;
-    bool current() => _generation == generation &&
-        _volumeRevision[media] == version;
+    bool current() =>
+        _generation == generation && _volumeRevision[media] == version;
     Future<void> gate(bool enabled) async {
       if (media is MediaStreamTrackNative) {
         await rtc.WebRTC.invokeMethod('mediaStreamTrackSetEnable', {
@@ -744,12 +769,16 @@ class RealLiveKitAdapter
         media.enabled = enabled;
       }
     }
+
     void report(Object error) {
       Diagnostics.event('audio.issue', {
-        'phase': 'failed', 'reason': 'gain',
-        'muted': targetVolume == 0, 'code': Diagnostics.code(error),
+        'phase': 'failed',
+        'reason': 'gain',
+        'muted': targetVolume == 0,
+        'code': Diagnostics.code(error),
       }, level: 'warn');
     }
+
     for (var attempt = 0; attempt < 3 && current(); attempt++) {
       var ok = true;
       if (targetVolume == 0) {
@@ -763,8 +792,10 @@ class RealLiveKitAdapter
       }
       if (!current()) return;
       try {
-        await rtc.Helper.setVolume(targetVolume, media)
-            .timeout(const Duration(seconds: 1));
+        await rtc.Helper.setVolume(
+          targetVolume,
+          media,
+        ).timeout(const Duration(seconds: 1));
         if (!current()) return;
         // Do not enable a track disabled by the publisher or the SDK.
         if (targetVolume > 0 && _mutedHere[media] == true) {
@@ -796,7 +827,8 @@ class RealLiveKitAdapter
       for (final pub in participant.audioTrackPublications) {
         final track = pub.track;
         if (track is lk.RemoteAudioTrack) {
-          if (previous != null && previous[id] == _lastVolumes[id] &&
+          if (previous != null &&
+              previous[id] == _lastVolumes[id] &&
               _volumeApplied[track.mediaStreamTrack] != null) {
             continue;
           }
@@ -851,7 +883,9 @@ class RealLiveKitAdapter
     required bool deafened,
   }) async {
     // Dragging one slider should not queue native calls for every other track.
-    final previous = !_invalidateLevels && deafened == _lastDeafened ? _lastVolumes : null;
+    final previous = !_invalidateLevels && deafened == _lastDeafened
+        ? _lastVolumes
+        : null;
     _invalidateLevels = false;
     _lastVolumes = Map<String, double>.from(participantVolumes);
     _lastDeafened = deafened;
@@ -905,7 +939,9 @@ class RealLiveKitAdapter
       }
       try {
         await room.dispose();
-      } catch (error) { Diagnostics.issue('mediaRelease',error); }
+      } catch (error) {
+        Diagnostics.issue('mediaRelease', error);
+      }
     }
   }
 

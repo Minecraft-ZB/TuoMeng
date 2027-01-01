@@ -68,9 +68,13 @@ class Space {
   final String name;
   final String? avatarVersion;
   Space._updated(Space old, this.name, this.avatarVersion)
-      : id = old.id, owner = old.owner, admin = old.admin,
-        invite = old.invite, locked = old.locked,
-        members = old.members, totalMembers = old.totalMembers;
+    : id = old.id,
+      owner = old.owner,
+      admin = old.admin,
+      invite = old.invite,
+      locked = old.locked,
+      members = old.members,
+      totalMembers = old.totalMembers;
   final bool owner;
   final bool admin;
   final String? invite;
@@ -90,9 +94,15 @@ class LoginVault {
 /// Only successful, acknowledged visits count. Do not key this off the
 /// nickname or the invitation, either of which can change or be reused.
 class FirstVoiceVisit {
-  FirstVoiceVisit(this.vault, String profile, String endpoint, String? actor, String space)
-    : _key = actor == null || actor.isEmpty ? null :
-        'tuomeng.voiceVisit.${sha256.convert(utf8.encode(jsonEncode([profile, endpoint, actor, space])))}';
+  FirstVoiceVisit(
+    this.vault,
+    String profile,
+    String endpoint,
+    String? actor,
+    String space,
+  ) : _key = actor == null || actor.isEmpty
+          ? null
+          : 'tuomeng.voiceVisit.${sha256.convert(utf8.encode(jsonEncode([profile, endpoint, actor, space])))}';
 
   final LoginVault vault;
   final String? _key;
@@ -116,11 +126,17 @@ class FirstVoiceVisit {
   }
 }
 
-String _accountSuffix(String id) => id.length > 8 ? id.substring(id.length - 8) : id;
+String _accountSuffix(String id) =>
+    id.length > 8 ? id.substring(id.length - 8) : id;
 
 /// Only display information crosses the confirmation dialog boundary.
 class LoginPreview {
-  const LoginPreview(this.nickname, this.suffix, this.spaceCount, this.firstSpace);
+  const LoginPreview(
+    this.nickname,
+    this.suffix,
+    this.spaceCount,
+    this.firstSpace,
+  );
   final String nickname, suffix;
   final int spaceCount;
   final String? firstSpace;
@@ -129,14 +145,15 @@ class LoginPreview {
 class _Login {
   const _Login(this.nickname, this.token, this.deviceKey, this.id);
   _Login.fromJson(Map record)
-      : nickname = record['nickname'] as String,
-        token = record['token'] as String,
-        deviceKey = record['deviceKey'] as String?,
-        id = record['userId'] as String?;
+    : nickname = record['nickname'] as String,
+      token = record['token'] as String,
+      deviceKey = record['deviceKey'] as String?,
+      id = record['userId'] as String?;
 
   final String nickname, token;
   final String? deviceKey, id;
-  String get label => id == null ? nickname : '$nickname · ${_accountSuffix(id!)}';
+  String get label =>
+      id == null ? nickname : '$nickname · ${_accountSuffix(id!)}';
 
   Map<String, String> toJson() => {
     'nickname': nickname,
@@ -189,7 +206,8 @@ class LobbyController extends ChangeNotifier {
   String? _deviceKey;
   String? _userId;
   List<_Login> _previous = [];
-  String? get accountSuffix => _userId == null ? null : _accountSuffix(_userId!);
+  String? get accountSuffix =>
+      _userId == null ? null : _accountSuffix(_userId!);
   List<String> get savedAccounts => _previous.map((a) => a.label).toList();
   int _revision = 0;
   bool _refreshing = false;
@@ -203,21 +221,26 @@ class LobbyController extends ChangeNotifier {
   String? _token;
   PortraitBook? _book;
   String? _avatarVersion;
-  PortraitBook get _photos => _book ??= PortraitBook(room.api, endpoint, _token!);
+  PortraitBook get _photos =>
+      _book ??= PortraitBook(room.api, endpoint, _token!);
   Portrait? get portrait => _token == null ? null : _photos.get(_avatarVersion);
-  Portrait? serverPortrait(Space s) => _token == null ? null
-      : _photos.get(s.avatarVersion, space: s.id);
+  Portrait? serverPortrait(Space s) =>
+      _token == null ? null : _photos.get(s.avatarVersion, space: s.id);
   SpaceClient? activeSpace;
   FirstVoiceVisit? _firstVoice;
   bool get firstVoiceMuted => _firstVoice != null;
   void acknowledgeFirstVoice() {
-    if (!room.isSpaceCall || room.connectionPhase != RoomConnectionPhase.connected) return;
+    if (!room.isSpaceCall ||
+        room.connectionPhase != RoomConnectionPhase.connected) {
+      return;
+    }
     final pending = _firstVoice;
     room.confirmFirstVoice();
     _firstVoice = null;
     if (pending != null) unawaited(pending.acknowledge());
     _refresh();
   }
+
   String activeChannel = 'default';
   // Speaking indicators and RTT redraw the sidebar many times per minute.
   // Keep one client until its account or destination changes, so in-flight
@@ -225,28 +248,43 @@ class LobbyController extends ChangeNotifier {
   SpaceClient? _view;
   SpaceClient access(Space s) {
     final current = _view;
-    if (_token != null && current != null && current.id == s.id && current.name == s.name) {
+    if (_token != null &&
+        current != null &&
+        current.id == s.id &&
+        current.name == s.name) {
       return current;
     }
     return _view = SpaceClient(room.api, endpoint, _token!, s.id, s.name);
   }
+
   String? _poll;
   bool signedIn = false;
   void _bindDiagnostics({bool? monitor}) {
     final d = Diagnostics.instance;
     final account = _userId, token = _token, server = endpoint;
-    if (d == null || _disposed || !signedIn || account == null || token == null) return;
-    d.bind(server, account, (body) => room.api.uploadDiagnostics(server, token, body),
-      monitor:monitor ?? d.monitor, monitorLink:()=>room.api.monitorLink(server, token));
+    if (d == null || _disposed || !signedIn || account == null || token == null) {
+      return;
+    }
+    d.bind(
+      server,
+      account,
+      (body) => room.api.uploadDiagnostics(server, token, body),
+      monitor: monitor ?? d.monitor,
+      monitorLink: () => room.api.monitorLink(server, token),
+    );
   }
+
   bool _disposed = false;
 
   bool get waiting => _poll != null;
   // Invitations must never replace the built-in endpoint by themselves.
   bool get fixedService => packaged.trim().isNotEmpty || _portable != null;
-  String? get defaultService => _portable ?? InviteLinkParser.normalizeServerUrl(packaged);
-  String get _overrideKey => 'tuomeng.service.${sha256.convert(utf8.encode('${room.bridge.profileId}\n$defaultService'))}';
-  bool get usingCustomService => endpoint.isNotEmpty && endpoint != defaultService;
+  String? get defaultService =>
+      _portable ?? InviteLinkParser.normalizeServerUrl(packaged);
+  String get _overrideKey =>
+      'tuomeng.service.${sha256.convert(utf8.encode('${room.bridge.profileId}\n$defaultService'))}';
+  bool get usingCustomService =>
+      endpoint.isNotEmpty && endpoint != defaultService;
   String get _key {
     final id = sha256.convert(
       utf8.encode('${room.bridge.profileId}\n$endpoint'),
@@ -275,7 +313,10 @@ class LobbyController extends ChangeNotifier {
                 : '暂时连不上托梦，请检查网络后重试。')
           : e.displayMessage;
     } catch (e) {
-      Diagnostics.event('app.error', {'category':'lobby','code':Diagnostics.code(e)}, level:'error');
+      Diagnostics.event('app.error', {
+        'category': 'lobby',
+        'code': Diagnostics.code(e),
+      }, level: 'error');
       error = '连接没有完成，请重试或确认服务已更新。';
     } finally {
       busy = false;
@@ -293,7 +334,10 @@ class LobbyController extends ChangeNotifier {
       try {
         explicit = await vault.read(_overrideKey);
       } on Exception catch (e) {
-        Diagnostics.event('account.session',{'phase':'failed','code':Diagnostics.code(e)},level:'warn');
+        Diagnostics.event('account.session', {
+          'phase': 'failed',
+          'code': Diagnostics.code(e),
+        }, level: 'warn');
       }
     }
     endpoint = resolveService(
@@ -313,7 +357,10 @@ class LobbyController extends ChangeNotifier {
 
   Future<void> _loadLogin() async {
     Diagnostics.instance?.unbind();
-    Diagnostics.event('account.session', {'phase':'start','endpoint':fixedService?'default':'custom'});
+    Diagnostics.event('account.session', {
+      'phase': 'start',
+      'endpoint': fixedService ? 'default' : 'custom',
+    });
     ready = false;
     warning = null;
     inviteBaseUrl = null;
@@ -343,11 +390,16 @@ class LobbyController extends ChangeNotifier {
         final record = jsonDecode(saved) as Map;
         final login = _Login.fromJson(record);
         _previous = (record['previous'] as List? ?? const [])
-            .cast<Map>().map(_Login.fromJson).toList();
+            .cast<Map>()
+            .map(_Login.fromJson)
+            .toList();
         _use(login);
       }
     } catch (e) {
-      Diagnostics.event('account.session', {'phase':'failed','code':Diagnostics.code(e)},level:'warn');
+      Diagnostics.event('account.session', {
+        'phase': 'failed',
+        'code': Diagnostics.code(e),
+      }, level: 'warn');
       warning = '设备未能读取上次登录，请重新登录。';
     }
     final data = await room.api.lobby(endpoint, 'auth/options');
@@ -363,8 +415,11 @@ class LobbyController extends ChangeNotifier {
     }
     local = data['local'] == true;
     final uri = Uri.parse(endpoint);
-    deviceLogin = local && data['deviceLogin'] == true &&
-        (uri.scheme == 'https' || {'127.0.0.1', 'localhost', '::1'}.contains(uri.host));
+    deviceLogin =
+        local &&
+        data['deviceLogin'] == true &&
+        (uri.scheme == 'https' ||
+            {'127.0.0.1', 'localhost', '::1'}.contains(uri.host));
     beta = local && data['beta'] == true;
     inviteBaseUrl = InviteLinkParser.normalizeServerUrl(
       data['inviteBaseUrl'] as String?,
@@ -377,10 +432,18 @@ class LobbyController extends ChangeNotifier {
     if (_token != null) await _rememberLocal();
   }
 
-  Future<void> selectService(String value, {String? code, bool confirmed = false}) => _run(() async {
+  Future<void> selectService(
+    String value, {
+    String? code,
+    bool confirmed = false,
+  }) => _run(() async {
     final normalized = InviteLinkParser.normalizeServerUrl(value);
-    if (normalized == null || signedIn || (fixedService && !confirmed) ||
-        (confirmed && normalized != defaultService && Uri.parse(normalized).scheme != 'https')) {
+    if (normalized == null ||
+        signedIn ||
+        (fixedService && !confirmed) ||
+        (confirmed &&
+            normalized != defaultService &&
+            Uri.parse(normalized).scheme != 'https')) {
       throw const ApiException(
         code: ApiErrorCode.invalidInput,
         message: '无法切换服务，请检查邀请链接。',
@@ -394,7 +457,10 @@ class LobbyController extends ChangeNotifier {
         await vault.write(_overrideKey, usingCustomService ? endpoint : null);
       } on Exception catch (e) {
         warning = '未能记住服务地址，下次启动请核对当前服务。';
-        Diagnostics.event('account.session', {'phase':'failed','code':Diagnostics.code(e)},level:'warn');
+        Diagnostics.event('account.session', {
+          'phase': 'failed',
+          'code': Diagnostics.code(e),
+        }, level: 'warn');
       }
     }
   });
@@ -483,7 +549,10 @@ class LobbyController extends ChangeNotifier {
     if (!deviceLogin || _deviceKey != null || _token == null) return;
     try {
       final result = await room.api.lobby(
-        endpoint, 'auth/device', token: _token, body: {},
+        endpoint,
+        'auth/device',
+        token: _token,
+        body: {},
       );
       _deviceKey = result['deviceKey'] as String;
       await _saveName(savedName!);
@@ -524,7 +593,10 @@ class LobbyController extends ChangeNotifier {
     }
     try {
       final next = await room.api.lobby(
-        endpoint, 'auth/renew', token: _deviceKey, body: {},
+        endpoint,
+        'auth/renew',
+        token: _deviceKey,
+        body: {},
       );
       _checkIdentity(_userId, next['user']['id'] as String);
       _view = null;
@@ -539,11 +611,19 @@ class LobbyController extends ChangeNotifier {
     return request();
   }
 
-  Future<({List<Map<String,dynamic>> devices,DateTime? recoveredAt})> devices({String? remove}) async {
-    final result = await _accountRequest('auth/sessions',body:remove==null?null:{'remove':remove});
-    final used=result['recoveredAt'] as int?;
-    return (devices:(result['devices'] as List).cast<Map<String,dynamic>>(),
-        recoveredAt:used==null?null:DateTime.fromMillisecondsSinceEpoch(used));
+  Future<({List<Map<String, dynamic>> devices, DateTime? recoveredAt})>
+  devices({String? remove}) async {
+    final result = await _accountRequest(
+      'auth/sessions',
+      body: remove == null ? null : {'remove': remove},
+    );
+    final used = result['recoveredAt'] as int?;
+    return (
+      devices: (result['devices'] as List).cast<Map<String, dynamic>>(),
+      recoveredAt: used == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(used),
+    );
   }
 
   Future<String?> rotateRecovery() async {
@@ -556,8 +636,8 @@ class LobbyController extends ChangeNotifier {
     return code;
   }
 
-  _Login? get _current => _token == null ? null :
-      _Login(savedName!, _token!, _deviceKey, _userId);
+  _Login? get _current =>
+      _token == null ? null : _Login(savedName!, _token!, _deviceKey, _userId);
 
   void _use(_Login? login) {
     _book = null;
@@ -571,11 +651,16 @@ class LobbyController extends ChangeNotifier {
 
   // One secure write commits both sides. Do not split a session from the
   // device key that renews it, even if the application closes mid-switch.
-  Future<void> _persist(_Login? login, List<_Login> previous) =>
-      vault.write(_key, login == null ? null : jsonEncode({
-        ...login.toJson(),
-        if (previous.isNotEmpty) 'previous': previous.map((a) => a.toJson()).toList(),
-      }));
+  Future<void> _persist(_Login? login, List<_Login> previous) => vault.write(
+    _key,
+    login == null
+        ? null
+        : jsonEncode({
+            ...login.toJson(),
+            if (previous.isNotEmpty)
+              'previous': previous.map((a) => a.toJson()).toList(),
+          }),
+  );
 
   void _checkIdentity(String? expected, String actual) {
     if (actual.isEmpty || (expected != null && expected != actual)) {
@@ -583,28 +668,44 @@ class LobbyController extends ChangeNotifier {
     }
   }
 
-  List<Space> _readSpaces(Map<String, dynamic> data) =>
-      (data['spaces'] as List).cast<Map<String, dynamic>>().map(Space.fromJson).toList();
+  List<Space> _readSpaces(Map<String, dynamic> data) => (data['spaces'] as List)
+      .cast<Map<String, dynamic>>()
+      .map(Space.fromJson)
+      .toList();
 
   Future<void> _discard(_Login login) async {
-    if (login.token == _token || login.deviceKey != null && login.deviceKey == _deviceKey) return;
+    if (login.token == _token ||
+        login.deviceKey != null && login.deviceKey == _deviceKey) {
+      return;
+    }
     try {
-      await room.api.lobby(endpoint, 'auth/logout',
-          token: login.deviceKey ?? login.token, body: {});
+      await room.api.lobby(
+        endpoint,
+        'auth/logout',
+        token: login.deviceKey ?? login.token,
+        body: {},
+      );
     } catch (_) {
       // This unused temporary session never entered the local vault.
     }
   }
 
-  Future<void> recover(String code, {
+  Future<void> recover(
+    String code, {
     Future<bool> Function(LoginPreview)? confirm,
   }) => _run(() async {
     if (!deviceLogin) return;
     final result = await room.api.lobby(
-      endpoint, 'auth/recover', body: {'recoveryCode': code.trim()},
+      endpoint,
+      'auth/recover',
+      body: {'recoveryCode': code.trim()},
     );
-    final login = _Login(result['user']['nickname'] as String, result['token'] as String,
-        null, result['user']['id'] as String);
+    final login = _Login(
+      result['user']['nickname'] as String,
+      result['token'] as String,
+      null,
+      result['user']['id'] as String,
+    );
     try {
       await _activate(login, confirm: confirm);
     } finally {
@@ -621,21 +722,35 @@ class LobbyController extends ChangeNotifier {
     } on ApiException catch (e) {
       if (e.statusCode != 401 || saved.deviceKey == null) rethrow;
       final next = await room.api.lobby(
-        endpoint, 'auth/renew', token: saved.deviceKey, body: {},
+        endpoint,
+        'auth/renew',
+        token: saved.deviceKey,
+        body: {},
       );
       _checkIdentity(saved.id, next['user']['id'] as String);
-      await _activate(_Login(next['user']['nickname'] as String,
-          next['token'] as String, saved.deviceKey, next['user']['id'] as String),
-          saved: saved);
+      await _activate(
+        _Login(
+          next['user']['nickname'] as String,
+          next['token'] as String,
+          saved.deviceKey,
+          next['user']['id'] as String,
+        ),
+        saved: saved,
+      );
     }
   });
 
-  Future<void> _activate(_Login candidate, {
+  Future<void> _activate(
+    _Login candidate, {
     _Login? saved,
     Future<bool> Function(LoginPreview)? confirm,
   }) async {
     final current = _current;
-    final data = await room.api.lobby(endpoint, 'spaces', token: candidate.token);
+    final data = await room.api.lobby(
+      endpoint,
+      'spaces',
+      token: candidate.token,
+    );
     final id = data['user']['id'] as String;
     _checkIdentity(candidate.id, id);
     final name = data['user']['nickname'] as String;
@@ -645,7 +760,12 @@ class LobbyController extends ChangeNotifier {
       _refresh();
       try {
         final accepted = await confirm(
-          LoginPreview(name, _accountSuffix(id), list.length, list.firstOrNull?.name),
+          LoginPreview(
+            name,
+            _accountSuffix(id),
+            list.length,
+            list.firstOrNull?.name,
+          ),
         );
         if (!accepted) return;
       } finally {
@@ -654,9 +774,15 @@ class LobbyController extends ChangeNotifier {
       }
     }
     if (_disposed || room.isInRoom) return;
-    final device = candidate.deviceKey ?? (await room.api.lobby(
-      endpoint, 'auth/device', token: candidate.token, body: {},
-    ))['deviceKey'] as String;
+    final device =
+        candidate.deviceKey ??
+        (await room.api.lobby(
+              endpoint,
+              'auth/device',
+              token: candidate.token,
+              body: {},
+            ))['deviceKey']
+            as String;
     if (device.isEmpty || (current?.id != id && current?.deviceKey == device)) {
       throw const FormatException('invalid device');
     }
@@ -685,7 +811,7 @@ class LobbyController extends ChangeNotifier {
     if (current != null) pendingCode = null;
     _reconcileSpaces(list);
     signedIn = true;
-    _bindDiagnostics(monitor:data['monitor'] == true);
+    _bindDiagnostics(monitor: data['monitor'] == true);
     warning = null;
     for (final old in replaced) {
       await _discard(old);
@@ -708,7 +834,9 @@ class LobbyController extends ChangeNotifier {
   }
 
   Future<void> _forget() async {
-    if(_userId!=null)unawaited(ChatCache.clear(ChatCache.owner(endpoint,_userId!)));
+    if (_userId != null) {
+      unawaited(ChatCache.clear(ChatCache.owner(endpoint, _userId!)));
+    }
     Diagnostics.instance?.unbind();
     activeSpace = null;
     activeChannel = 'default';
@@ -727,8 +855,10 @@ class LobbyController extends ChangeNotifier {
     // A device key remains revocable even if its short session has expired.
     try {
       await room.api.lobby(
-        endpoint, 'auth/logout',
-        token: deviceLogin ? _deviceKey ?? _token : _token, body: {},
+        endpoint,
+        'auth/logout',
+        token: deviceLogin ? _deviceKey ?? _token : _token,
+        body: {},
       );
     } on ApiException catch (e) {
       if (e.statusCode != 401 || _deviceKey != null) rethrow;
@@ -739,7 +869,12 @@ class LobbyController extends ChangeNotifier {
   Future<void> rename(String name) => _run(() async {
     final body = {'nickname': name};
     final result = room.isInRoom
-        ? await room.api.lobby(endpoint, 'auth/profile', token: _token, body: body)
+        ? await room.api.lobby(
+            endpoint,
+            'auth/profile',
+            token: _token,
+            body: body,
+          )
         : await _accountRequest('auth/profile', body: body);
     await _saveName(result['user']['nickname'] as String);
   }, listOnly: true);
@@ -775,8 +910,9 @@ class LobbyController extends ChangeNotifier {
     final current = spaces.where((s) => s.id == space.id).firstOrNull;
     if (current == null || me == null) return;
     var changed = false;
-    if (detail.name.isNotEmpty && (current.name != detail.name ||
-        current.avatarVersion != detail.avatarVersion)) {
+    if (detail.name.isNotEmpty &&
+        (current.name != detail.name ||
+            current.avatarVersion != detail.avatarVersion)) {
       _replaceSpace(space.id, detail.name, detail.avatarVersion);
       changed = true;
     }
@@ -789,16 +925,18 @@ class LobbyController extends ChangeNotifier {
   }
 
   void _reconcileSpaces(List<Space> list) {
-    final user=_userId;
-    if(user!=null) {
-      final current=list.map((s)=>s.id).toSet();
-      for(final old in spaces) {
-        if(!current.contains(old.id)) {
-          unawaited(ChatCache.clear(ChatCache.owner(endpoint,user),space:old.id));
+    final user = _userId;
+    if (user != null) {
+      final current = list.map((s) => s.id).toSet();
+      for (final old in spaces) {
+        if (!current.contains(old.id)) {
+          unawaited(
+            ChatCache.clear(ChatCache.owner(endpoint, user), space: old.id),
+          );
         }
       }
     }
-    spaces=list;
+    spaces = list;
   }
 
   Future<void> _fetch() async {
@@ -814,7 +952,7 @@ class LobbyController extends ChangeNotifier {
     }
     spaces = list;
     signedIn = true;
-    _bindDiagnostics(monitor:data['monitor'] == true);
+    _bindDiagnostics(monitor: data['monitor'] == true);
   }
 
   Future<void> refresh() => _run(_fetch);
@@ -824,10 +962,10 @@ class LobbyController extends ChangeNotifier {
   Future<void> refreshMemberships() async {
     if (!room.isInRoom) return refresh();
     await _run(() async {
-      final data=await room.api.lobby(endpoint,'spaces',token:_token);
-      _checkIdentity(_userId,data['user']['id'] as String);
+      final data = await room.api.lobby(endpoint, 'spaces', token: _token);
+      _checkIdentity(_userId, data['user']['id'] as String);
       _reconcileSpaces(_readSpaces(data));
-      _bindDiagnostics(monitor:data['monitor'] == true);
+      _bindDiagnostics(monitor: data['monitor'] == true);
       _avatarVersion = data['user']['avatarVersion'] as String?;
     }, listOnly: true);
   }
@@ -843,7 +981,7 @@ class LobbyController extends ChangeNotifier {
       if (_disposed || _revision != revision || room.isInRoom) return;
       _checkIdentity(_userId, data['user']['id'] as String);
       _reconcileSpaces(_readSpaces(data));
-      _bindDiagnostics(monitor:data['monitor'] == true);
+      _bindDiagnostics(monitor: data['monitor'] == true);
       _avatarVersion = data['user']['avatarVersion'] as String?;
       final name = data['user']['nickname'] as String?;
       if (name != null && savedName != name) await _saveName(name);
@@ -876,10 +1014,13 @@ class LobbyController extends ChangeNotifier {
   }
 
   Future<void> create(String name, String secret, {String password = ''}) =>
-      _run(() => _saveSpace('spaces', {
-        'name': name.trim(),
-        if (password.isNotEmpty) 'password': password,
-      }, secret), listOnly: true);
+      _run(
+        () => _saveSpace('spaces', {
+          'name': name.trim(),
+          if (password.isNotEmpty) 'password': password,
+        }, secret),
+        listOnly: true,
+      );
 
   Future<void> rotate(Space space) =>
       _run(() => _saveSpace('spaces/${space.id}/rotate', {}), listOnly: true);
@@ -922,11 +1063,23 @@ class LobbyController extends ChangeNotifier {
       });
     }
     pendingCode = null;
-  },listOnly:true);
+  }, listOnly: true);
 
-  Future<void> voice(Space space, {String channel='default', bool muted=false, bool deafened=false, String? expectedParticipantId}) => _run(() async {
+  Future<void> voice(
+    Space space, {
+    String channel = 'default',
+    bool muted = false,
+    bool deafened = false,
+    String? expectedParticipantId,
+  }) => _run(() async {
     final client = access(space);
-    final visit = FirstVoiceVisit(vault, room.bridge.profileId, endpoint, _userId, space.id);
+    final visit = FirstVoiceVisit(
+      vault,
+      room.bridge.profileId,
+      endpoint,
+      _userId,
+      space.id,
+    );
     final first = !space.owner && await visit.needsMute;
     if (_disposed || !signedIn || room.isInRoom) return;
     _firstVoice = first ? visit : null;
@@ -938,22 +1091,38 @@ class LobbyController extends ChangeNotifier {
       d.call++;
       d.route = 'unknown';
     }
-    Diagnostics.event('voice.join', {'phase':'start','muted':first || muted,'deafened':deafened});
+    Diagnostics.event('voice.join', {
+      'phase': 'start',
+      'muted': first || muted,
+      'deafened': deafened,
+    });
     try {
-      await room.enterSpaceVoice(() => client.admit(channel, expectedParticipantId: expectedParticipantId),
-          inviteCode: space.invite, firstVisit: first, startMuted: muted, startDeafened: deafened);
+      await room.enterSpaceVoice(
+        () =>
+            client.admit(channel, expectedParticipantId: expectedParticipantId),
+        inviteCode: space.invite,
+        firstVisit: first,
+        startMuted: muted,
+        startDeafened: deafened,
+      );
       Diagnostics.event('voice.join', {
-        'phase':room.isInRoom ? 'success' : 'cancelled',
-        'durationMs':clock.elapsedMilliseconds,
-        'muted':room.isManualMuted,
+        'phase': room.isInRoom ? 'success' : 'cancelled',
+        'durationMs': clock.elapsedMilliseconds,
+        'muted': room.isManualMuted,
       });
     } on ApiException catch (e) {
-      Diagnostics.event('voice.join', {'phase':'failed','code':Diagnostics.code(e),
-        'durationMs':clock.elapsedMilliseconds},level:'error');
+      Diagnostics.event('voice.join', {
+        'phase': 'failed',
+        'code': Diagnostics.code(e),
+        'durationMs': clock.elapsedMilliseconds,
+      }, level: 'error');
       rethrow;
     } catch (e) {
-      Diagnostics.event('voice.join', {'phase':'failed','code':Diagnostics.code(e),
-        'durationMs':clock.elapsedMilliseconds},level:'error');
+      Diagnostics.event('voice.join', {
+        'phase': 'failed',
+        'code': Diagnostics.code(e),
+        'durationMs': clock.elapsedMilliseconds,
+      }, level: 'error');
       // Never pass raw SDK exceptions or room credentials into the lobby.
       error = '没能连上语音频道，请再点一次「加入语音」。小队和聊天记录会保留。';
     } finally {
@@ -966,9 +1135,15 @@ class LobbyController extends ChangeNotifier {
   });
 
   bool _switching = false;
-  Future<void> switchChannel(String channel,{bool moved = false}) async {
-    if (_switching || busy || !room.isSpaceCall || room.isBusy || channel == activeChannel) return;
-    final space = spaces.where((s)=>s.id==activeSpace?.id).firstOrNull;
+  Future<void> switchChannel(String channel, {bool moved = false}) async {
+    if (_switching ||
+        busy ||
+        !room.isSpaceCall ||
+        room.isBusy ||
+        channel == activeChannel) {
+      return;
+    }
+    final space = spaces.where((s) => s.id == activeSpace?.id).firstOrNull;
     if (space == null) return;
     _switching = true;
     final muted = room.isManualMuted || moved || room.isHostMuted;
@@ -981,13 +1156,28 @@ class LobbyController extends ChangeNotifier {
       // admin move atomically. A stale device may never initiate a fresh join.
       if (moved && previous == null) return;
       await room.leaveRoom(keepForMove: moved);
-      if (_disposed || !signedIn || room.voiceReplaced || room.callGeneration!=generation+1) return;
-      await voice(space,channel:channel,muted:muted,deafened:deafened,expectedParticipantId:previous?.participantId);
+      if (_disposed ||
+          !signedIn ||
+          room.voiceReplaced ||
+          room.callGeneration != generation + 1) {
+        return;
+      }
+      await voice(
+        space,
+        channel: channel,
+        muted: muted,
+        deafened: deafened,
+        expectedParticipantId: previous?.participantId,
+      );
     } finally {
-      _switching=false;
+      _switching = false;
       if (previous != null && !room.isInRoom) {
         try {
-          await room.api.leaveRoom(serverUrl:server, roomId:previous.roomId, sessionToken:previous.sessionToken);
+          await room.api.leaveRoom(
+            serverUrl: server,
+            roomId: previous.roomId,
+            sessionToken: previous.sessionToken,
+          );
         } catch (_) {
           // Already retired by a move or another device.
         }

@@ -158,6 +158,7 @@ Future<VoiceRoute?> chooseVoiceRoute(
       if (--left == 0 && !winner.isCompleted) winner.complete(null);
     }
   }
+
   for (final route in routes) {
     unawaited(check(route));
   }
@@ -203,14 +204,18 @@ Uri effectiveHttpUri(Uri uri) {
 /// Applies to this process only. Invites, chat links and redirects never
 /// supply the address used for a direct TLS connection or a voice route.
 class DirectNetwork extends HttpOverrides {
-  DirectNetwork(String service, String hint, {
+  DirectNetwork(
+    String service,
+    String hint, {
     Future<List<InternetAddress>> Function(String name)? resolve,
     Future<String?> Function(Uri target)? routeRequest,
-  })
-    : endpoint = Uri.tryParse(service),
-      gateway = publicGateway(hint),
-      _routeRequest = routeRequest,
-      _resolve = resolve ?? ((host) => InternetAddress.lookup(host, type: InternetAddressType.IPv4));
+  }) : endpoint = Uri.tryParse(service),
+       gateway = publicGateway(hint),
+       _routeRequest = routeRequest,
+       _resolve =
+           resolve ??
+           ((host) =>
+               InternetAddress.lookup(host, type: InternetAddressType.IPv4));
   final Uri? endpoint;
   final InternetAddress? gateway;
   final Future<List<InternetAddress>> Function(String name) _resolve;
@@ -230,7 +235,8 @@ class DirectNetwork extends HttpOverrides {
   VoiceRoute? _lastGood;
   DateTime? _lastGoodAt;
   bool get canPreferVoice =>
-      enabled.value && (Platform.isWindows || Platform.isAndroid || Platform.isIOS);
+      enabled.value &&
+      (Platform.isWindows || Platform.isAndroid || Platform.isIOS);
   static const _platform = MethodChannel('tuomeng/network');
   static const _key = 'preferDirectV1';
   bool get supported =>
@@ -238,7 +244,8 @@ class DirectNetwork extends HttpOverrides {
       endpoint?.scheme == 'https' &&
       endpoint!.host.isNotEmpty &&
       endpoint!.userInfo.isEmpty &&
-      !endpoint!.hasQuery && !endpoint!.hasFragment &&
+      !endpoint!.hasQuery &&
+      !endpoint!.hasFragment &&
       endpoint!.port == 443;
   bool matches(Uri uri) {
     final target = endpoint;
@@ -335,8 +342,11 @@ class DirectNetwork extends HttpOverrides {
       // This address comes from the currently validated ordinary Android
       // default network. A stale VPN or blocked network never qualifies.
       final local = InternetAddress.tryParse('${report['systemLocal']}');
-      if (local != null && local.type == InternetAddressType.IPv4 &&
-          !local.isLoopback && !local.isLinkLocal && !local.isMulticast &&
+      if (local != null &&
+          local.type == InternetAddressType.IPv4 &&
+          !local.isLoopback &&
+          !local.isLinkLocal &&
+          !local.isMulticast &&
           local.rawAddress.first != 0) {
         _androidSystemLocal = local;
       }
@@ -349,7 +359,8 @@ class DirectNetwork extends HttpOverrides {
           !local.isLoopback &&
           !local.isLinkLocal &&
           !local.isMulticast &&
-          local.rawAddress.first != 0 && target != local) {
+          local.rawAddress.first != 0 &&
+          target != local) {
         if (target != null) {
           _androidRoute = (local: local, index: 0, gateway: target);
         } else if (supported || _routeRequest != null) {
@@ -388,7 +399,9 @@ class DirectNetwork extends HttpOverrides {
   }
 
   Future<InternetAddress?> _gatewayForVoice() {
-    if (_expires?.isAfter(DateTime.now()) == true) return Future.value(_resolved);
+    if (_expires?.isAfter(DateTime.now()) == true) {
+      return Future.value(_resolved);
+    }
     final revision = _revision;
     return _resolving ??= _resolveService(revision).whenComplete(() {
       if (revision == _revision) _resolving = null;
@@ -406,8 +419,11 @@ class DirectNetwork extends HttpOverrides {
       final request = await client.getUrl(target);
       request.followRedirects = false;
       request.headers.set('X-TuoMeng-Route', '1');
-      final response = await request.close().timeout(const Duration(milliseconds: 1450));
-      final valid = response.statusCode == HttpStatus.ok && response.redirects.isEmpty;
+      final response = await request.close().timeout(
+        const Duration(milliseconds: 1450),
+      );
+      final valid =
+          response.statusCode == HttpStatus.ok && response.redirects.isEmpty;
       await response.listen(null).cancel();
       return valid ? response.headers.value('X-TuoMeng-Gateway') : null;
     } finally {
@@ -417,9 +433,14 @@ class DirectNetwork extends HttpOverrides {
 
   Future<InternetAddress?> _trustedHint() async {
     final service = endpoint;
-    if (service == null || (!supported && _routeRequest == null) ||
-        service.scheme != 'https' || service.port != 443 || service.host.isEmpty ||
-        service.userInfo.isNotEmpty || service.hasQuery || service.hasFragment) {
+    if (service == null ||
+        (!supported && _routeRequest == null) ||
+        service.scheme != 'https' ||
+        service.port != 443 ||
+        service.host.isEmpty ||
+        service.userInfo.isNotEmpty ||
+        service.hasQuery ||
+        service.hasFragment) {
       return null;
     }
     if (_hintExpires?.isAfter(DateTime.now()) == true) return _hint;
@@ -430,13 +451,16 @@ class DirectNetwork extends HttpOverrides {
     return _loadingHint ??= Future<InternetAddress?>(() async {
       String? value;
       try {
-        value = await (_routeRequest ?? _requestServiceHint)(target)
-            .timeout(const Duration(milliseconds: 2300));
+        value = await (_routeRequest ?? _requestServiceHint)(
+          target,
+        ).timeout(const Duration(milliseconds: 2300));
       } catch (_) {
         // Old deployments may not publish an address. Normal ICE still runs.
       }
       _hint = publicGateway(value ?? '');
-      _hintExpires = DateTime.now().add(Duration(seconds: _hint == null ? 8 : 600));
+      _hintExpires = DateTime.now().add(
+        Duration(seconds: _hint == null ? 8 : 600),
+      );
       return _hint;
     }).whenComplete(() => _loadingHint = null);
   }
@@ -446,9 +470,13 @@ class DirectNetwork extends HttpOverrides {
     if (host == null || host.isEmpty) return null;
     InternetAddress? serviceAddress;
     try {
-      final addresses = await _resolve(host)
-          .timeout(const Duration(milliseconds: 1200));
-      serviceAddress = addresses.map((a) => publicGateway(a.address)).whereType<InternetAddress>().firstOrNull;
+      final addresses = await _resolve(
+        host,
+      ).timeout(const Duration(milliseconds: 1200));
+      serviceAddress = addresses
+          .map((a) => publicGateway(a.address))
+          .whereType<InternetAddress>()
+          .firstOrNull;
     } catch (_) {
       // Fall back only to the trusted build-time hint on synthetic or failed DNS.
     }
@@ -456,14 +484,18 @@ class DirectNetwork extends HttpOverrides {
     final address = serviceAddress ?? gateway ?? await _trustedHint();
     if (revision != _revision || !enabled.value) return null;
     _resolved = address;
-    _expires = DateTime.now().add(Duration(seconds: serviceAddress == null ? 5 : 30));
+    _expires = DateTime.now().add(
+      Duration(seconds: serviceAddress == null ? 5 : 30),
+    );
     return _resolved;
   }
 
   Future<List<VoiceRoute>> _routes({bool voice = false}) async {
     if (!enabled.value) return const [];
     final system = _androidSystemLocal;
-    if (!Platform.isWindows && !Platform.isIOS && system == null) return const [];
+    if (!Platform.isWindows && !Platform.isIOS && system == null) {
+      return const [];
+    }
     final ip = await _gatewayForVoice();
     if (ip == null) return const [];
     if (system != null) {
@@ -474,13 +506,20 @@ class DirectNetwork extends HttpOverrides {
         type: InternetAddressType.IPv4,
       );
       final ids = Platform.isIOS
-          ? [for (final n in interfaces) if (n.name == 'en0' || n.name.startsWith('pdp_ip')) n.index]
-          : await _platform.invokeListMethod<int>('physicalInterfaces')
-              .timeout(const Duration(milliseconds: 500));
+          ? [
+              for (final n in interfaces)
+                if (n.name == 'en0' || n.name.startsWith('pdp_ip')) n.index,
+            ]
+          : await _platform
+                .invokeListMethod<int>('physicalInterfaces')
+                .timeout(const Duration(milliseconds: 500));
       if (ids == null || ids.isEmpty) return const [];
       // Normal HTTP can use native routing. Voice still needs the 443 path
       // when a cellular network or router filters both native media ports.
-      if (!voice && ip != gateway && ip != _hint && interfaces.every((n) => ids.contains(n.index))) {
+      if (!voice &&
+          ip != gateway &&
+          ip != _hint &&
+          interfaces.every((n) => ids.contains(n.index))) {
         return const [];
       }
       return [
@@ -516,7 +555,8 @@ class DirectNetwork extends HttpOverrides {
 
   Future<VoiceRoute?> _choose(int revision) async {
     final routes = await _routes(voice: true);
-    if (_lastGoodAt != null && routes.contains(_lastGood) &&
+    if (_lastGoodAt != null &&
+        routes.contains(_lastGood) &&
         DateTime.now().difference(_lastGoodAt!) < const Duration(seconds: 10)) {
       return _lastGood;
     }
@@ -524,10 +564,16 @@ class DirectNetwork extends HttpOverrides {
       Socket? socket;
       SecureSocket? secure;
       try {
-        socket = await Socket.connect(route.gateway, 443, sourceAddress: route.local,
-            timeout: const Duration(milliseconds: 1120));
-        secure = await SecureSocket.secure(socket, host: endpoint!.host)
-            .timeout(const Duration(milliseconds: 1300));
+        socket = await Socket.connect(
+          route.gateway,
+          443,
+          sourceAddress: route.local,
+          timeout: const Duration(milliseconds: 1120),
+        );
+        secure = await SecureSocket.secure(
+          socket,
+          host: endpoint!.host,
+        ).timeout(const Duration(milliseconds: 1300));
         return true;
       } finally {
         secure?.destroy();

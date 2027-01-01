@@ -217,7 +217,9 @@ class LiveKitMicrophone {
       // recorder release: the next enable must reopen a fresh input.
       if (_closed || (revision != _revision && !releaseRecorder)) return;
       if (!enabled) {
-        final pub = participant.getTrackPublicationBySource(lk.TrackSource.microphone);
+        final pub = participant.getTrackPublicationBySource(
+          lk.TrackSource.microphone,
+        );
         if (releaseRecorder && pub != null) {
           // A hard system interruption must relinquish the recorder even
           // when an already manually muted publication is still capturing.
@@ -355,10 +357,14 @@ class LiveKitMicrophone {
     for (final input in stream.getAudioTracks()) {
       try {
         await input.stop();
-      } catch (error) { Diagnostics.issue('deviceStop',error); }
+      } catch (error) {
+        Diagnostics.issue('deviceStop', error);
+      }
     }
     try {
       await stream.dispose();
-    } catch (error) { Diagnostics.issue('mediaRelease',error); }
+    } catch (error) {
+      Diagnostics.issue('mediaRelease', error);
+    }
   }
 }

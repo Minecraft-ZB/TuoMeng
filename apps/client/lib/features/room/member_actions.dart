@@ -12,8 +12,14 @@ typedef MemberCommand = Future<void> Function(Future<SpaceDetail?> Function());
 /// Both the stage and roster use exactly the same visibility rules and
 /// confirmation dialogs. All permissions are checked again by the server.
 class SpaceMemberActions {
-  const SpaceMemberActions(this.context,this.client,this.data,this.call,this.onAction,
-     {this.former=false});
+  const SpaceMemberActions(
+    this.context,
+    this.client,
+    this.data,
+    this.call,
+    this.onAction, {
+    this.former = false,
+  });
   final BuildContext context;
   final SpaceClient client;
   final SpaceDetail data;
@@ -22,26 +28,61 @@ class SpaceMemberActions {
   final bool former;
 
   Future<void> profile(SpaceMember m) async {
-    final tag = m.id.length <= 8 ? m.id : m.id.substring(m.id.length-8);
-    await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(
-      scrollable:true,
-      title:Row(children:[
-        DreamAvatar(m.name,photo:client.portrait(m),size:48),
-        const SizedBox(width:12),
-        Flexible(child:Text(m.name,style:TextStyle(fontSize:18,color:memberNameColor(m)))),
-      ]),
-      content:Column(mainAxisSize:MainAxisSize.min,crossAxisAlignment:CrossAxisAlignment.start,children:[
-        SelectableText('账号尾号 $tag',style:spaceCaption),
-        const SizedBox(height:12),
-        Wrap(spacing:6,runSpacing:6,children:[
-          for(final role in [former?'已离开':m.blocked?'已拉黑':m.badge,...m.roles])
-            Chip(label:Text(role,style:TextStyle(color:memberNameColor(m)))),
-        ]),
-        if(m.channel!=null && data.nameOf(m.channel)!=null)
-          Text('语音 · ${data.nameOf(m.channel)}'),
-      ]),
-      actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('关闭'))],
-    ));
+    final tag = m.id.length <= 8 ? m.id : m.id.substring(m.id.length - 8);
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        scrollable: true,
+        title: Row(
+          children: [
+            DreamAvatar(m.name, photo: client.portrait(m), size: 48),
+            const SizedBox(width: 12),
+            Flexible(
+              child: Text(
+                m.name,
+                style: TextStyle(fontSize: 18, color: memberNameColor(m)),
+              ),
+            ),
+          ],
+        ),
+        content: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            SelectableText('账号尾号 $tag', style: spaceCaption),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final role in [
+                  former
+                      ? '已离开'
+                      : m.blocked
+                      ? '已拉黑'
+                      : m.badge,
+                  ...m.roles,
+                ])
+                  Chip(
+                    label: Text(
+                      role,
+                      style: TextStyle(color: memberNameColor(m)),
+                    ),
+                  ),
+              ],
+            ),
+            if (m.channel != null && data.nameOf(m.channel) != null)
+              Text('语音 · ${data.nameOf(m.channel)}'),
+          ],
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx),
+            child: const Text('关闭'),
+          ),
+        ],
+      ),
+    );
   }
 
   Future<void> _change(SpaceMember m, String action) async {
@@ -50,9 +91,7 @@ class SpaceMemberActions {
     String? destination;
     switch (action) {
       case 'roles':
-        await onAction(
-          () => assignSpaceRoles(context, client, data, m),
-        );
+        await onAction(() => assignSpaceRoles(context, client, data, m));
         return;
       case 'move':
         final channels = data.channels.where(
@@ -94,35 +133,48 @@ class SpaceMemberActions {
         }
       case 'transferOwner':
         if (!data.owner || data.name.isEmpty) return;
-        var confirmation='';
-        await onAction(()=>showSpaceEditor<SpaceDetail>(context,title:'转让服务器给 ${m.name}？',
-          danger:true,submitLabel:'确认转让',
-          fields:(change,submit)=>[
-            Text('房主将变成 ${m.name}，对方可管理所有成员和删除服务器。请输入「${data.name}」确认。'),
-            const SizedBox(height:14),
-            TextField(key:const Key('ownership_name'),autofocus:true,
-              onChanged:(v)=>change(()=>confirmation=v),
-              decoration:const InputDecoration(labelText:'服务器名称')),
-          ],
-          enabled:()=>confirmation==data.name,
-          save:()=>client.member(m.id,'transferOwner',confirmName:confirmation),
-        ));
+        var confirmation = '';
+        await onAction(
+          () => showSpaceEditor<SpaceDetail>(
+            context,
+            title: '转让服务器给 ${m.name}？',
+            danger: true,
+            submitLabel: '确认转让',
+            fields: (change, submit) => [
+              Text('房主将变成 ${m.name}，对方可管理所有成员和删除服务器。请输入「${data.name}」确认。'),
+              const SizedBox(height: 14),
+              TextField(
+                key: const Key('ownership_name'),
+                autofocus: true,
+                onChanged: (v) => change(() => confirmation = v),
+                decoration: const InputDecoration(labelText: '服务器名称'),
+              ),
+            ],
+            enabled: () => confirmation == data.name,
+            save: () =>
+                client.member(m.id, 'transferOwner', confirmName: confirmation),
+          ),
+        );
         return;
       case 'kick':
       case 'disconnect':
-        final kick=action=='kick';
-        if (!await confirmSpaceAction(context,kick?'将 ${m.name} 移出服务器？':'将 ${m.name} 移出语音？',
-          kick?'对方需要重新加入才能查看频道历史。仍可以使用有效邀请重新加入。':'仅断开这次通话，对方仍可重新加入。',
-          kick?'移出服务器':'移出语音',danger:true)) {
+        final kick = action == 'kick';
+        if (!await confirmSpaceAction(
+          context,
+          kick ? '将 ${m.name} 移出服务器？' : '将 ${m.name} 移出语音？',
+          kick ? '对方需要重新加入才能查看频道历史。仍可以使用有效邀请重新加入。' : '仅断开这次通话，对方仍可重新加入。',
+          kick ? '移出服务器' : '移出语音',
+          danger: true,
+        )) {
           return;
         }
       case 'deafen':
-        enabled=!m.deafened;
+        enabled = !m.deafened;
       case 'voiceMute15':
       case 'textMute15':
-        minutes=15;
-        action=action.startsWith('voice')?'voiceMute':'textMute';
-        enabled=true;
+        minutes = 15;
+        action = action.startsWith('voice') ? 'voiceMute' : 'textMute';
+        enabled = true;
       case 'voiceMute':
         enabled = !m.voiceMuted;
       case 'textMute':
@@ -146,7 +198,7 @@ class SpaceMemberActions {
         m.id,
         action,
         enabled: enabled,
-        minutes:minutes,
+        minutes: minutes,
         channelId: destination,
       ),
     );
@@ -162,11 +214,11 @@ class SpaceMemberActions {
               c.unlocked &&
               (c.id != m.channel || m.pending != null),
         );
-    final room=call;
+    final room = call;
     return [
-      if(volume && room!=null && m.participant != null)
-        _VolumeEntry(room,m.participant!),
-      const PopupMenuItem(value:'profile', child:Text('查看名片')),
+      if (volume && room != null && m.participant != null)
+        _VolumeEntry(room, m.participant!),
+      const PopupMenuItem(value: 'profile', child: Text('查看名片')),
       if (data.mayManage(m)) ...[
         if (volume) const PopupMenuDivider(),
         if (!m.blocked && !former) ...[
@@ -185,16 +237,25 @@ class SpaceMemberActions {
             value: 'textMute',
             child: Text(m.textMuted ? '解除文字禁言' : '文字禁言'),
           ),
-          if(!m.voiceMuted) const PopupMenuItem(value:'voiceMute15',child:Text('禁止开麦 15 分钟')),
-          if(!m.textMuted) const PopupMenuItem(value:'textMute15',child:Text('文字禁言 15 分钟')),
-          PopupMenuItem(value:'deafen', child:Text(m.deafened?'解除强制闭耳':'强制闭耳')),
+          if (!m.voiceMuted)
+            const PopupMenuItem(
+              value: 'voiceMute15',
+              child: Text('禁止开麦 15 分钟'),
+            ),
+          if (!m.textMuted)
+            const PopupMenuItem(value: 'textMute15', child: Text('文字禁言 15 分钟')),
+          PopupMenuItem(
+            value: 'deafen',
+            child: Text(m.deafened ? '解除强制闭耳' : '强制闭耳'),
+          ),
           if (mayMove)
             const PopupMenuItem(value: 'move', child: Text('移动到其他频道')),
-          if(m.channel!=null)
-            const PopupMenuItem(value:'disconnect',child:Text('移出语音')),
+          if (m.channel != null)
+            const PopupMenuItem(value: 'disconnect', child: Text('移出语音')),
           const PopupMenuDivider(),
-          if(data.owner && data.name.isNotEmpty) const PopupMenuItem(value:'transferOwner',child:Text('转让房主')),
-          const PopupMenuItem(value:'kick',child:Text('移出服务器')),
+          if (data.owner && data.name.isNotEmpty)
+            const PopupMenuItem(value: 'transferOwner', child: Text('转让房主')),
+          const PopupMenuItem(value: 'kick', child: Text('移出服务器')),
         ],
         PopupMenuItem(
           value: 'block',
@@ -250,27 +311,39 @@ class SpaceMemberActions {
     );
     if (value != null && context.mounted) select(m, value);
   }
-
-
 }
 
 class _VolumeEntry extends PopupMenuEntry<String> {
-  _VolumeEntry(this.room,this.participant):generation=room.callGeneration;
+  _VolumeEntry(this.room, this.participant) : generation = room.callGeneration;
   final VoiceRoomController room;
   final String participant;
   final int generation;
-  @override double get height=>room.bridge.platformName=='windows'?91:171;
-  @override bool represents(String? value)=>false;
-  @override State<_VolumeEntry> createState()=>_VolumeEntryState();
+  @override
+  double get height => room.bridge.platformName == 'windows' ? 91 : 171;
+  @override
+  bool represents(String? value) => false;
+  @override
+  State<_VolumeEntry> createState() => _VolumeEntryState();
 }
 
 class _VolumeEntryState extends State<_VolumeEntry> {
-  @override Widget build(BuildContext context)=>Padding(
-    padding:const EdgeInsets.symmetric(horizontal:8,vertical:6),
-    child:ListenableBuilder(listenable:widget.room,builder:(_,_) {
-      final current=widget.room.members.where((m)=>m.participantId==widget.participant && !m.isLocal).firstOrNull;
-      if(current==null || widget.room.callGeneration!=widget.generation) return const Text('已离开语音');
-      return SizedBox(width:228,child:RoomVolume(controller:widget.room,member:current));
-    }),
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 6),
+    child: ListenableBuilder(
+      listenable: widget.room,
+      builder: (_, _) {
+        final current = widget.room.members
+            .where((m) => m.participantId == widget.participant && !m.isLocal)
+            .firstOrNull;
+        if (current == null || widget.room.callGeneration != widget.generation) {
+          return const Text('已离开语音');
+        }
+        return SizedBox(
+          width: 228,
+          child: RoomVolume(controller: widget.room, member: current),
+        );
+      },
+    ),
   );
 }

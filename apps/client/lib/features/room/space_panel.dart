@@ -99,57 +99,68 @@ class _SpacePanelState extends State<SpacePanelView> {
   bool _refreshAgain = false;
   Timer? _unreadDelay;
   final _mentions = ChannelMentions();
-  (String,int)? _mentionNotice;
+  (String, int)? _mentionNotice;
   Timer? _mentionTimer;
   void _notifyMention(VoiceChannel channel) {
     // Always present the in-app banner. A system notification is an optional
     // extra, and a slow or denied OS request must never block this UI.
-    _mentionNotice=(channel.id,channel.latestMentionId);
+    _mentionNotice = (channel.id, channel.latestMentionId);
     _mentionTimer?.cancel();
-    _mentionTimer=Timer(const Duration(seconds:7),_dismissMention);
-    final state=WidgetsBinding.instance.lifecycleState;
-    if (state!=null && state!=AppLifecycleState.resumed && state!=AppLifecycleState.detached) {
+    _mentionTimer = Timer(const Duration(seconds: 7), _dismissMention);
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (state != null &&
+        state != AppLifecycleState.resumed &&
+        state != AppLifecycleState.detached) {
       unawaited(sendSystemMention());
     }
   }
-  void _dismissMention(){
+
+  void _dismissMention() {
     _mentionTimer?.cancel();
-    if(mounted)setState(()=>_mentionNotice=null);
+    if (mounted) setState(() => _mentionNotice = null);
   }
-  void _watch(){
+
+  void _watch() {
     _signals?.cancel();
     _events?.dispose();
     _events = client.listen();
-    _signals = _events!.changes.listen((signal){
-      if(!mounted)return;
-      widget.call?.setSpaceUpdates(signal!='offline');
-      if(signal=='ready' || signal=='space'){
+    _signals = _events!.changes.listen((signal) {
+      if (!mounted) return;
+      widget.call?.setSpaceUpdates(signal != 'offline');
+      if (signal == 'ready' || signal == 'space') {
         unawaited(_refresh());
-        if(widget.call!=null)unawaited(widget.call!.refreshRoomState());
+        if (widget.call != null) unawaited(widget.call!.refreshRoomState());
       }
       if (signal.startsWith('chat/')) {
         // Mentions include the selected channel, even while minimized.
         // Coalesce events without fetching any other channel's chat bodies.
-        _unreadDelay ??= Timer(const Duration(milliseconds:450),(){
-          _unreadDelay=null;
-          if(mounted) unawaited(_refresh());
+        _unreadDelay ??= Timer(const Duration(milliseconds: 450), () {
+          _unreadDelay = null;
+          if (mounted) unawaited(_refresh());
         });
       }
-      if(signal=='offline'||signal=='ready')_schedule();
+      if (signal == 'offline' || signal == 'ready') _schedule();
     });
     unawaited(_events!.start());
   }
 
-  void _schedule(){
+  void _schedule() {
     _poll?.cancel();
-    if(!mounted)return;
-    final delay=_failedPolls>0 ? 2 << _failedPolls.clamp(1,5)
-        : _events?.connected==true?60:4;
-    _poll=Timer(Duration(seconds:delay),(){
-      if(_busy||_refreshing){_schedule();return;}
+    if (!mounted) return;
+    final delay = _failedPolls > 0
+        ? 2 << _failedPolls.clamp(1, 5)
+        : _events?.connected == true
+        ? 60
+        : 4;
+    _poll = Timer(Duration(seconds: delay), () {
+      if (_busy || _refreshing) {
+        _schedule();
+        return;
+      }
       unawaited(_refresh());
     });
   }
+
   String? _selected, _problem;
   bool _busy = false, _refreshing = false;
   int _revision = 0;
@@ -170,7 +181,7 @@ class _SpacePanelState extends State<SpacePanelView> {
     _searchField.dispose();
     _unreadDelay?.cancel();
     _mentionTimer?.cancel();
-    if(_events!=null)widget.call?.setSpaceUpdates(false);
+    if (_events != null) widget.call?.setSpaceUpdates(false);
     _poll?.cancel();
     _signals?.cancel();
     _events?.dispose();
@@ -178,19 +189,26 @@ class _SpacePanelState extends State<SpacePanelView> {
   }
 
   void _apply(SpaceDetail data, {String? preferred}) {
-    _failedPolls=0;
-    final previous=_data;
-    if(previous!=null && previous.self==data.self){
-      for(final old in previous.channels.where((c)=>c.isText && c.allowed && c.unlocked)){
-        final next=_channel(data,old.id);
-        if(next==null || !next.isText || !next.allowed || !next.unlocked){
-          unawaited(ChatCache.clear(ChatCache.owner(client.service,data.self),space:client.id,
-            scope:client.imageScope(data.self,old.id)));
+    _failedPolls = 0;
+    final previous = _data;
+    if (previous != null && previous.self == data.self) {
+      for (final old in previous.channels.where(
+        (c) => c.isText && c.allowed && c.unlocked,
+      )) {
+        final next = _channel(data, old.id);
+        if (next == null || !next.isText || !next.allowed || !next.unlocked) {
+          unawaited(
+            ChatCache.clear(
+              ChatCache.owner(client.service, data.self),
+              space: client.id,
+              scope: client.imageScope(data.self, old.id),
+            ),
+          );
         }
       }
     }
-    if(data.events && _events==null)_watch();
-    final mentioned=_mentions.receive(client.id,data);
+    if (data.events && _events == null) _watch();
+    final mentioned = _mentions.receive(client.id, data);
     final current =
         _channel(data, preferred ?? _selected) ??
         _channel(data, widget.current) ??
@@ -201,7 +219,7 @@ class _SpacePanelState extends State<SpacePanelView> {
         data.channels.firstOrNull;
     setState(() {
       _data = data;
-      if(mentioned!=null)_notifyMention(mentioned);
+      if (mentioned != null) _notifyMention(mentioned);
       _selected = current?.id;
       if (current != null) widget.onChat?.call(current.id);
       _problem = null;
@@ -231,12 +249,17 @@ class _SpacePanelState extends State<SpacePanelView> {
       setState(() {
         _problem = spaceError(e);
         if (e is ApiException && [401, 403, 404].contains(e.statusCode)) {
-          final user=_data?.self;
-          if(user!=null && (e.statusCode==403 || e.statusCode==404)){
-            unawaited(ChatCache.clear(ChatCache.owner(client.service,user),space:client.id));
+          final user = _data?.self;
+          if (user != null && (e.statusCode == 403 || e.statusCode == 404)) {
+            unawaited(
+              ChatCache.clear(
+                ChatCache.owner(client.service, user),
+                space: client.id,
+              ),
+            );
           }
           _mentions.clear();
-          _mentionNotice=null;
+          _mentionNotice = null;
           _data = null;
           _selected = null;
           _frame.currentState?.closeDrawer();
@@ -252,9 +275,11 @@ class _SpacePanelState extends State<SpacePanelView> {
     } finally {
       _refreshing = false;
       _schedule();
-      if(_refreshAgain && mounted && !_busy) {
-        _refreshAgain=false;
-        scheduleMicrotask(() { if(mounted) unawaited(_refresh()); });
+      if (_refreshAgain && mounted && !_busy) {
+        _refreshAgain = false;
+        scheduleMicrotask(() {
+          if (mounted) unawaited(_refresh());
+        });
       }
     }
   }
@@ -384,8 +409,12 @@ class _SpacePanelState extends State<SpacePanelView> {
     }
   }
 
-  Widget _joinId(String id, {bool mobile = false}) => SpaceJoinIdChip(id,
-    actionKey:const Key('space_join_id'),onCopy:()=>_copyId(id),large:mobile);
+  Widget _joinId(String id, {bool mobile = false}) => SpaceJoinIdChip(
+    id,
+    actionKey: const Key('space_join_id'),
+    onCopy: () => _copyId(id),
+    large: mobile,
+  );
 
   Widget _callControls(VoiceRoomController room) => AnimatedBuilder(
     animation: room,
@@ -441,8 +470,10 @@ class _SpacePanelState extends State<SpacePanelView> {
   @override
   void didUpdateWidget(SpacePanelView oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if(!identical(widget.client,oldWidget.client) && _events!=null)_watch();
-    if(widget.call!=oldWidget.call && _events!=null){
+    if (!identical(widget.client, oldWidget.client) && _events != null) {
+      _watch();
+    }
+    if (widget.call != oldWidget.call && _events != null) {
       oldWidget.call?.setSpaceUpdates(false);
       widget.call?.setSpaceUpdates(_events!.connected);
     }
@@ -478,18 +509,39 @@ class _SpacePanelState extends State<SpacePanelView> {
       case 'id':
         if (data?.inviteCode != null) await _copyId(data!.inviteCode!);
       case 'audit':
-        if(data?.manages!=true) return;
+        if (data?.manages != true) return;
         try {
-          final events=await client.audit();
-          if(!mounted || _data?.manages!=true) return;
-          await showDialog<void>(context:context,builder:(ctx)=>AlertDialog(
-            title:const Text('管理记录'),
-            content:SizedBox(width:460,height:320,child:events.isEmpty?const Center(child:Text('暂无管理记录')):ListView.separated(
-              itemCount:events.length,separatorBuilder:(_,_)=>const Divider(),
-              itemBuilder:(_,i)=>SelectableText(events[i],style:const TextStyle(fontSize:14,height:1.6)))),
-            actions:[TextButton(onPressed:()=>Navigator.pop(ctx),child:const Text('关闭'))],
-          ));
-        } on Exception catch(e) {if(mounted)showSpaceNotice(context,spaceError(e));}
+          final events = await client.audit();
+          if (!mounted || _data?.manages != true) return;
+          await showDialog<void>(
+            context: context,
+            builder: (ctx) => AlertDialog(
+              title: const Text('管理记录'),
+              content: SizedBox(
+                width: 460,
+                height: 320,
+                child: events.isEmpty
+                    ? const Center(child: Text('暂无管理记录'))
+                    : ListView.separated(
+                        itemCount: events.length,
+                        separatorBuilder: (_, _) => const Divider(),
+                        itemBuilder: (_, i) => SelectableText(
+                          events[i],
+                          style: const TextStyle(fontSize: 14, height: 1.6),
+                        ),
+                      ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(ctx),
+                  child: const Text('关闭'),
+                ),
+              ],
+            ),
+          );
+        } on Exception catch (e) {
+          if (mounted) showSpaceNotice(context, spaceError(e));
+        }
       case 'settings':
         if (data != null) {
           await _action(() => editSpaceServer(context, client, data));
@@ -532,7 +584,8 @@ class _SpacePanelState extends State<SpacePanelView> {
                       const PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
                   ],
                   const PopupMenuItem(value: 'refresh', child: Text('刷新服务器')),
-                  if(data?.manages == true) const PopupMenuItem(value:'audit',child:Text('管理记录')),
+                  if (data?.manages == true)
+                    const PopupMenuItem(value: 'audit', child: Text('管理记录')),
                   if (data?.owner == true) ...[
                     if (widget.onServerAction != null)
                       const PopupMenuItem(
@@ -723,14 +776,23 @@ class _SpacePanelState extends State<SpacePanelView> {
     );
   }
 
-  bool _narrow=false;
+  bool _narrow = false;
   bool _searchShortcut(KeyEvent event) {
-    if(!mounted || event is! KeyDownEvent || ModalRoute.of(context)?.isCurrent!=true) return false;
-    final keyboard=HardwareKeyboard.instance;
-    final open=event.logicalKey==LogicalKeyboardKey.keyK && keyboard.isControlPressed &&
-        !keyboard.isAltPressed && !keyboard.isShiftPressed;
-    if(!open && !(event.logicalKey==LogicalKeyboardKey.escape && _search)) return false;
-    if(!open || !_search) {
+    if (!mounted ||
+        event is! KeyDownEvent ||
+        ModalRoute.of(context)?.isCurrent != true) {
+      return false;
+    }
+    final keyboard = HardwareKeyboard.instance;
+    final open =
+        event.logicalKey == LogicalKeyboardKey.keyK &&
+        keyboard.isControlPressed &&
+        !keyboard.isAltPressed &&
+        !keyboard.isShiftPressed;
+    if (!open && !(event.logicalKey == LogicalKeyboardKey.escape && _search)) {
+      return false;
+    }
+    if (!open || !_search) {
       _toggleSearch(_narrow);
     } else {
       _searchField.requestFocus();
@@ -748,8 +810,8 @@ class _SpacePanelState extends State<SpacePanelView> {
     });
     if (_search) {
       if (narrow) _frame.currentState?.openDrawer();
-      WidgetsBinding.instance.addPostFrameCallback((_){
-        if(mounted && _search) _searchField.requestFocus();
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _search) _searchField.requestFocus();
       });
     } else {
       _searchField.unfocus();
@@ -775,11 +837,16 @@ class _SpacePanelState extends State<SpacePanelView> {
                 height: 36,
                 child: TextField(
                   focusNode: _searchField,
-                  onSubmitted:(v){
+                  onSubmitted: (v) {
                     if (_busy || data == null) return;
-                    final matches=data.channels.where((c)=>c.name.toLowerCase().contains(v.trim().toLowerCase()));
-                    final target=matches.where((c)=>c.isText).firstOrNull ?? matches.firstOrNull;
-                    if(target==null) return;
+                    final matches = data.channels.where(
+                      (c) =>
+                          c.name.toLowerCase().contains(v.trim().toLowerCase()),
+                    );
+                    final target =
+                        matches.where((c) => c.isText).firstOrNull ??
+                        matches.firstOrNull;
+                    if (target == null) return;
                     _toggleSearch(narrow);
                     _select(target);
                   },
@@ -817,29 +884,54 @@ class _SpacePanelState extends State<SpacePanelView> {
     );
   }
 
-  Future<void> _channelActions(Offset global, VoiceChannel channel, bool canEdit) async {
-    final overlay=Overlay.of(context).context.findRenderObject()! as RenderBox;
-    final point=overlay.globalToLocal(global);
-    final result=await showMenu<String>(
-      context:context,position:RelativeRect.fromRect(point & Size.zero,Offset.zero & overlay.size),
-      items:[
-        PopupMenuItem(value:'show',child:Text(channel.isText?'查看文字频道':'查看语音频道')),
-        if(!channel.isText && channel.id != widget.current && widget.onJoin!=null)
-          PopupMenuItem(value:'join',enabled:channel.allowed,child:const Text('加入语音')),
-        if(canEdit)...[
+  Future<void> _channelActions(
+    Offset global,
+    VoiceChannel channel,
+    bool canEdit,
+  ) async {
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final point = overlay.globalToLocal(global);
+    final result = await showMenu<String>(
+      context: context,
+      position: RelativeRect.fromRect(
+        point & Size.zero,
+        Offset.zero & overlay.size,
+      ),
+      items: [
+        PopupMenuItem(
+          value: 'show',
+          child: Text(channel.isText ? '查看文字频道' : '查看语音频道'),
+        ),
+        if (!channel.isText &&
+            channel.id != widget.current &&
+            widget.onJoin != null)
+          PopupMenuItem(
+            value: 'join',
+            enabled: channel.allowed,
+            child: const Text('加入语音'),
+          ),
+        if (canEdit) ...[
           const PopupMenuDivider(),
-          const PopupMenuItem(value:'edit',child:Text('名称、密码与权限')),
-          if(!channel.isDefault)
-            const PopupMenuItem(value:'delete',child:Text('删除频道',style:TextStyle(color:dreamCoral))),
+          const PopupMenuItem(value: 'edit', child: Text('名称、密码与权限')),
+          if (!channel.isDefault)
+            const PopupMenuItem(
+              value: 'delete',
+              child: Text('删除频道', style: TextStyle(color: dreamCoral)),
+            ),
         ],
       ],
     );
-    if(!mounted || _busy || result == null) return;
-    switch(result) {
-      case 'show':_select(channel);
-      case 'join':await _join(channel);
-      case 'edit':_edit(channel:channel);
-      case 'delete':await _removeChannel(channel);
+    if (!mounted || _busy || result == null) return;
+    switch (result) {
+      case 'show':
+        _select(channel);
+      case 'join':
+        await _join(channel);
+      case 'edit':
+        _edit(channel: channel);
+      case 'delete':
+        await _removeChannel(channel);
     }
   }
 
@@ -884,7 +976,10 @@ class _SpacePanelState extends State<SpacePanelView> {
                       widget.onChat?.call(c.id);
                       if (!current) unawaited(_join(c));
                     },
-              onSecondaryTapDown: _busy ? null : (details) => _channelActions(details.globalPosition, c, canEdit),
+              onSecondaryTapDown: _busy
+                  ? null
+                  : (details) =>
+                        _channelActions(details.globalPosition, c, canEdit),
               onLongPress: canEdit && !_busy ? () => _edit(channel: c) : null,
               child: SizedBox(
                 height: narrow ? 50 : 38,
@@ -908,11 +1003,19 @@ class _SpacePanelState extends State<SpacePanelView> {
                           ),
                         ),
                       ),
-                      if (usable && !selected && c.isText && (c.unread??0)>0)
+                      if (usable &&
+                          !selected &&
+                          c.isText &&
+                          (c.unread ?? 0) > 0)
                         Padding(
                           padding: const EdgeInsets.only(left: 6),
-                          child: Badge.count(key:ValueKey('unread_${c.id}'),count:c.unread!,maxCount:99,
-                            backgroundColor:voiceGreen,textColor:const Color(0xff122027)),
+                          child: Badge.count(
+                            key: ValueKey('unread_${c.id}'),
+                            count: c.unread!,
+                            maxCount: 99,
+                            backgroundColor: voiceGreen,
+                            textColor: const Color(0xff122027),
+                          ),
                         ),
                       if (!usable || c.locked || c.access != 'member')
                         Padding(
@@ -1023,10 +1126,20 @@ class _SpacePanelState extends State<SpacePanelView> {
       key: ValueKey('voice_peer_${m.participantId}'),
       borderRadius: BorderRadius.circular(7),
       onTap: openVolume,
-      onSecondaryTapUp:(details){
-        final data=_data;
-        if(profile==null || m.isLocal || data==null) return openVolume();
-        if(!_busy) unawaited(SpaceMemberActions(context,client,data,room,_action).openMenu(profile,details.globalPosition,true));
+      onSecondaryTapUp: (details) {
+        final data = _data;
+        if (profile == null || m.isLocal || data == null) return openVolume();
+        if (!_busy) {
+          unawaited(
+            SpaceMemberActions(
+              context,
+              client,
+              data,
+              room,
+              _action,
+            ).openMenu(profile, details.globalPosition, true),
+          );
+        }
       },
       child: Padding(
         padding: EdgeInsets.fromLTRB(
@@ -1116,12 +1229,17 @@ class _SpacePanelState extends State<SpacePanelView> {
                       tooltip: '频道列表',
                       onPressed: () => _frame.currentState?.openDrawer(),
                       icon: Badge(
-                        key:const Key('channel_drawer_badge'),
-                        backgroundColor:dreamMint,
-                        isLabelVisible:data.channels.any((channel)=>channel.isText &&
-                            channel.id!=_selected && channel.allowed && channel.unlocked &&
-                            (channel.unread??0)>0),
-                        child:const Icon(Icons.menu_rounded),
+                        key: const Key('channel_drawer_badge'),
+                        backgroundColor: dreamMint,
+                        isLabelVisible: data.channels.any(
+                          (channel) =>
+                              channel.isText &&
+                              channel.id != _selected &&
+                              channel.allowed &&
+                              channel.unlocked &&
+                              (channel.unread ?? 0) > 0,
+                        ),
+                        child: const Icon(Icons.menu_rounded),
                       ),
                     ),
                   if (c != null && (!narrow || !short)) ...[
@@ -1146,7 +1264,12 @@ class _SpacePanelState extends State<SpacePanelView> {
                           overflow: TextOverflow.ellipsis,
                         ),
                         if (narrow && !short && (!canOpen || c.canWrite))
-                          Text(data.name.isEmpty ? client.name : data.name,style:spaceCaption,maxLines:1,overflow:TextOverflow.ellipsis),
+                          Text(
+                            data.name.isEmpty ? client.name : data.name,
+                            style: spaceCaption,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                          ),
                         if (!short && canOpen && !c.canWrite)
                           Text(
                             c.isText ? '只读 · 当前身份不能发言' : '仅收听 · 当前身份不能发言',
@@ -1158,7 +1281,14 @@ class _SpacePanelState extends State<SpacePanelView> {
                     ),
                   ),
                   if (narrow && !short && data.inviteCode != null)
-                    IconButton(tooltip:'复制加入 ID',onPressed:()=>_copyId(data.inviteCode!),icon:const Icon(Icons.person_add_alt_1_rounded,size:22)),
+                    IconButton(
+                      tooltip: '复制加入 ID',
+                      onPressed: () => _copyId(data.inviteCode!),
+                      icon: const Icon(
+                        Icons.person_add_alt_1_rounded,
+                        size: 22,
+                      ),
+                    ),
                   if (canEdit)
                     PopupMenuButton<String>(
                       tooltip: '调整频道',
@@ -1214,7 +1344,15 @@ class _SpacePanelState extends State<SpacePanelView> {
               : !c.isText
               ? VoiceStage(
                   key: ValueKey((client.id, c.id)),
-                  actions: _busy?null:SpaceMemberActions(context,client,data,widget.call,_action),
+                  actions: _busy
+                      ? null
+                      : SpaceMemberActions(
+                          context,
+                          client,
+                          data,
+                          widget.call,
+                          _action,
+                        ),
                   client: client,
                   data: data,
                   channel: c,
@@ -1227,11 +1365,15 @@ class _SpacePanelState extends State<SpacePanelView> {
                   key: ValueKey((client.id, c.id)),
                   draftScope: client.imageScope(data.self, c.id),
                   events: _events,
-                  initialUnread: c.unread??0,
-                  markRead: c.unread==null ? null : (cursor) async {
-                    await client.markRead(c.id,cursor);
-                    if (mounted && (c.unread??0)>0) unawaited(_refresh());
-                  },
+                  initialUnread: c.unread ?? 0,
+                  markRead: c.unread == null
+                      ? null
+                      : (cursor) async {
+                          await client.markRead(c.id, cursor);
+                          if (mounted && (c.unread ?? 0) > 0) {
+                            unawaited(_refresh());
+                          }
+                        },
                   client: client,
                   channel: c.id,
                   self: data.self,
@@ -1276,7 +1418,8 @@ class _SpacePanelState extends State<SpacePanelView> {
               FilledButton(
                 onPressed: _busy
                     ? null
-                    : () => _action(() => unlockSpaceChannel(context, client, c)),
+                    : () =>
+                          _action(() => unlockSpaceChannel(context, client, c)),
                 child: const Text('输入密码'),
               ),
           ],
@@ -1290,14 +1433,14 @@ class _SpacePanelState extends State<SpacePanelView> {
     final landscapePhone =
         box.maxHeight < 420 && box.maxWidth >= 540 && box.maxWidth < 960;
     final narrow = box.maxWidth < 740 || landscapePhone;
-    _narrow=narrow;
+    _narrow = narrow;
     final hasRail = widget.rail != null;
     final drawerRoster = box.maxWidth < 980;
     final showRoster = !drawerRoster && !_hideRoster;
     final compact = narrow || box.maxHeight < 374;
     final short = box.maxHeight < 265 || landscapePhone;
-    final textOpen=data!=null && _channel(data,_selected)?.isText==true;
-    final tiny = box.maxHeight < (textOpen?245:190);
+    final textOpen = data != null && _channel(data, _selected)?.isText == true;
+    final tiny = box.maxHeight < (textOpen ? 245 : 190);
     final left = (box.maxWidth * .207).clamp(240.0, 276.0);
     final right = (box.maxWidth * .202).clamp(219.0, 255.0);
     final roster = data == null
@@ -1311,8 +1454,15 @@ class _SpacePanelState extends State<SpacePanelView> {
           );
     final active = data == null ? null : _channel(data, widget.current);
     final sidebar = _channelPane(data, narrow: narrow, compact: compact);
-    final mention=data?.channels.where((c)=>
-        c.isText && c.allowed && c.unlocked && _mentionNotice==(c.id,c.latestMentionId)).firstOrNull;
+    final mention = data?.channels
+        .where(
+          (c) =>
+              c.isText &&
+              c.allowed &&
+              c.unlocked &&
+              _mentionNotice == (c.id, c.latestMentionId),
+        )
+        .firstOrNull;
     final content = Column(
       children: [
         if (_problem != null && !tiny)
@@ -1345,11 +1495,21 @@ class _SpacePanelState extends State<SpacePanelView> {
               Expanded(
                 child: Column(
                   children: [
-                    if (widget.notices.isNotEmpty && !short && box.maxHeight > 350)
-                      ConstrainedBox(constraints:BoxConstraints(maxHeight:box.maxHeight*.23),
-                        child:SingleChildScrollView(primary:false,child:Padding(
-                          padding:const EdgeInsets.fromLTRB(12,8,12,0),child:Column(children:widget.notices),
-                        ))),
+                    if (widget.notices.isNotEmpty &&
+                        !short &&
+                        box.maxHeight > 350)
+                      ConstrainedBox(
+                        constraints: BoxConstraints(
+                          maxHeight: box.maxHeight * .23,
+                        ),
+                        child: SingleChildScrollView(
+                          primary: false,
+                          child: Padding(
+                            padding: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                            child: Column(children: widget.notices),
+                          ),
+                        ),
+                      ),
                     if (narrow &&
                         !short &&
                         widget.dock == null &&
@@ -1395,18 +1555,24 @@ class _SpacePanelState extends State<SpacePanelView> {
             ],
           ),
         ),
-        if (compact && widget.dock != null && box.maxHeight >= 126 && !(tiny && textOpen))
-          CompactChatVoiceBar(active:textOpen,child:widget.dock!(true)),
+        if (compact &&
+            widget.dock != null &&
+            box.maxHeight >= 126 &&
+            !(tiny && textOpen))
+          CompactChatVoiceBar(active: textOpen, child: widget.dock!(true)),
       ],
     );
     return CallbackShortcuts(
       bindings: {
-        for (final (key,step) in [(LogicalKeyboardKey.arrowDown,1),(LogicalKeyboardKey.arrowUp,-1)])
-          SingleActivator(key, alt:true):(){
-            if(_busy || data==null) return;
-            final options = data.channels.where((c)=>c.allowed).toList();
-            if(options.isEmpty) return;
-            final index = options.indexWhere((c)=>c.id==_selected);
+        for (final (key, step) in [
+          (LogicalKeyboardKey.arrowDown, 1),
+          (LogicalKeyboardKey.arrowUp, -1),
+        ])
+          SingleActivator(key, alt: true): () {
+            if (_busy || data == null) return;
+            final options = data.channels.where((c) => c.allowed).toList();
+            if (options.isEmpty) return;
+            final index = options.indexWhere((c) => c.id == _selected);
             _select(options[(index + step) % options.length]);
           },
       },
@@ -1462,16 +1628,30 @@ class _SpacePanelState extends State<SpacePanelView> {
                 ),
               )
             : null,
-        body: SafeArea(child:Stack(fit:StackFit.expand,children:[
-          content,
-          if(mention!=null)Positioned(
-            top:8,left:8,right:8,
-            child:Center(child:MentionNotice(channel:mention.name,onClose:_dismissMention,onOpen:(){
-              _dismissMention();
-              if(!_busy)_select(mention);
-            })),
+        body: SafeArea(
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              content,
+              if (mention != null)
+                Positioned(
+                  top: 8,
+                  left: 8,
+                  right: 8,
+                  child: Center(
+                    child: MentionNotice(
+                      channel: mention.name,
+                      onClose: _dismissMention,
+                      onOpen: () {
+                        _dismissMention();
+                        if (!_busy) _select(mention);
+                      },
+                    ),
+                  ),
+                ),
+            ],
           ),
-        ])),
+        ),
       ),
     );
   }

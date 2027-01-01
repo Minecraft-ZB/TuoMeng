@@ -2,7 +2,7 @@ import 'package:flutter/material.dart';
 
 /// Keep the same TextField, controller, focus and selection while revealing.
 class SecretToggle extends StatelessWidget {
-  const SecretToggle({super.key,required this.hidden,required this.toggle});
+  const SecretToggle({super.key, required this.hidden, required this.toggle});
   final bool hidden;
   final VoidCallback toggle;
 
@@ -10,6 +10,9 @@ class SecretToggle extends StatelessWidget {
   Widget build(BuildContext context) => IconButton(
     tooltip: hidden ? '显示内容' : '隐藏内容',
     onPressed: toggle,
-    icon: Icon(hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined, size:19),
+    icon: Icon(
+      hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined,
+      size: 19,
+    ),
   );
 }

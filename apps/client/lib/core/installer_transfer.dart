@@ -29,7 +29,8 @@ Future<bool> fetchInstaller({
   if (reply.statusCode == 200) {
     // Older servers ignore Range. Truncate instead of appending a second copy.
     offset = 0;
-  } else if (reply.statusCode != 206 || offset == 0 ||
+  } else if (reply.statusCode != 206 ||
+      offset == 0 ||
       reply.headers['content-range'] != 'bytes $offset-${length - 1}/$length') {
     await reply.stream.listen(null).cancel();
     if (reply.statusCode == 416 || reply.statusCode == 206) {
@@ -40,7 +41,9 @@ Future<bool> fetchInstaller({
   final total = length > 0 ? length : reply.contentLength ?? 0;
   var received = offset;
   var lastPercent = 0;
-  final output = await file.open(mode: offset == 0 ? FileMode.write : FileMode.append);
+  final output = await file.open(
+    mode: offset == 0 ? FileMode.write : FileMode.append,
+  );
   try {
     await for (final block in reply.stream.timeout(timeout)) {
       if (cancelled()) return false;

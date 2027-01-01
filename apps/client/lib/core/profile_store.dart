@@ -25,7 +25,7 @@ class UserProfileSettings {
     this.listeningLevels = const {},
     this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
-    this.pttModifiers=0,
+    this.pttModifiers = 0,
     this.voiceSensitivity = 50,
     this.gameHud = false,
     this.gameHudPassthrough = true,
@@ -33,9 +33,10 @@ class UserProfileSettings {
     this.pttReleaseDelayMs = 180,
     this.audioProcessing = const AudioProcessingSettings(),
     this.enhancedNoiseSuppression = false,
+    this.legacyEcho = false,
     bool? playbackSuppressionEnabled,
     this.playbackMode = PlaybackMode.auto,
-    this.speakerModes=const {},
+    this.speakerModes = const {},
     this.microphoneGainPercent = 100,
     this.selectedInputDeviceId,
     this.selectedOutputDeviceId,
@@ -51,6 +52,7 @@ class UserProfileSettings {
   final String nickname;
   final String lastRoomName;
   final VoiceInputMode inputMode;
+
   /// Migrated mobile profiles stay muted across restarts until the user
   /// explicitly opens the microphone in a call.
   final bool mobileUnmuteRequired;
@@ -61,15 +63,16 @@ class UserProfileSettings {
   final int pttVirtualKeyCode;
   final int pttModifiers;
   final int voiceSensitivity;
-  final bool gameHud,gameHudPassthrough,callHotkeys;
+  final bool gameHud, gameHudPassthrough, callHotkeys;
   final int pttReleaseDelayMs;
   final AudioProcessingSettings audioProcessing;
   final bool enhancedNoiseSuppression;
+  final bool legacyEcho;
   final bool? _playbackSuppressionEnabled;
   bool get playbackSuppressionEnabled =>
       _playbackSuppressionEnabled ?? audioProcessing.echoCancellation;
   final PlaybackMode playbackMode;
-  final Map<String,PlaybackMode> speakerModes;
+  final Map<String, PlaybackMode> speakerModes;
   final int microphoneGainPercent;
   final String? selectedInputDeviceId;
   final String? selectedOutputDeviceId;
@@ -79,8 +82,10 @@ class UserProfileSettings {
   final bool autoUpdateWhenIdle;
   final int dismissedUpdateBuild;
 
-  PttKeyBinding get pttKeyBinding =>
-      PttKeyBinding.fromVirtualKeyCode(pttVirtualKeyCode,modifiers:pttModifiers);
+  PttKeyBinding get pttKeyBinding => PttKeyBinding.fromVirtualKeyCode(
+    pttVirtualKeyCode,
+    modifiers: pttModifiers,
+  );
 
   UserProfileSettings copyWith({
     String? clientId,
@@ -91,18 +96,21 @@ class UserProfileSettings {
     bool? mobileUnmuteRequired,
     bool? manualMuted,
     bool? deafened,
-    Map<String,double>? listeningLevels,
+    Map<String, double>? listeningLevels,
     VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
     int? pttModifiers,
     int? voiceSensitivity,
-    bool? gameHud, bool? gameHudPassthrough, bool? callHotkeys,
+    bool? gameHud,
+    bool? gameHudPassthrough,
+    bool? callHotkeys,
     int? pttReleaseDelayMs,
     AudioProcessingSettings? audioProcessing,
     bool? enhancedNoiseSuppression,
+    bool? legacyEcho,
     bool? playbackSuppressionEnabled,
     PlaybackMode? playbackMode,
-    Map<String,PlaybackMode>? speakerModes,
+    Map<String, PlaybackMode>? speakerModes,
     int? microphoneGainPercent,
     String? selectedInputDeviceId,
     bool clearSelectedInputDevice = false,
@@ -126,19 +134,23 @@ class UserProfileSettings {
       listeningLevels: listeningLevels ?? this.listeningLevels,
       voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
-      pttModifiers:pttModifiers??this.pttModifiers,
-      voiceSensitivity:(voiceSensitivity??this.voiceSensitivity).clamp(0,100),
-      gameHud:gameHud??this.gameHud,
-      gameHudPassthrough:gameHudPassthrough??this.gameHudPassthrough,
-      callHotkeys:callHotkeys??this.callHotkeys,
+      pttModifiers: pttModifiers ?? this.pttModifiers,
+      voiceSensitivity: (voiceSensitivity ?? this.voiceSensitivity).clamp(
+        0,
+        100,
+      ),
+      gameHud: gameHud ?? this.gameHud,
+      gameHudPassthrough: gameHudPassthrough ?? this.gameHudPassthrough,
+      callHotkeys: callHotkeys ?? this.callHotkeys,
       pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
       audioProcessing: audioProcessing ?? this.audioProcessing,
       enhancedNoiseSuppression:
           enhancedNoiseSuppression ?? this.enhancedNoiseSuppression,
+      legacyEcho: legacyEcho ?? this.legacyEcho,
       playbackSuppressionEnabled:
           playbackSuppressionEnabled ?? this.playbackSuppressionEnabled,
       playbackMode: playbackMode ?? this.playbackMode,
-      speakerModes:speakerModes??this.speakerModes,
+      speakerModes: speakerModes ?? this.speakerModes,
       microphoneGainPercent:
           (microphoneGainPercent ?? this.microphoneGainPercent).clamp(0, 200),
       selectedInputDeviceId: clearSelectedInputDevice
@@ -156,37 +168,38 @@ class UserProfileSettings {
   }
 
   Map<String, Object?> toJson() => {
-        'clientId': clientId,
-        'serverUrl': serverUrl,
-        'nickname': nickname,
-        'lastRoomName': lastRoomName,
-        'inputMode': inputMode.name,
-        if (mobileUnmuteRequired) 'mobileUnmuteRequired': true,
-        'manualMuted': manualMuted,
-        'deafened': deafened,
-        'listeningLevels': listeningLevels,
-        'voiceQuality': voiceQuality.name,
-        'pttVirtualKeyCode': pttVirtualKeyCode,
-        'pttModifiers':pttModifiers,
-        'voiceSensitivity':voiceSensitivity,
-        'gameHud':gameHud,
-        'gameHudPassthrough':gameHudPassthrough,
-        'callHotkeys':callHotkeys,
-        'pttReleaseDelayMs': pttReleaseDelayMs,
-        'audioProcessing': audioProcessing.toJson(),
-        'enhancedNoiseSuppression': enhancedNoiseSuppression,
-        'playbackSuppressionEnabled': playbackSuppressionEnabled,
-        'playbackMode': playbackMode.name,
-        'speakerModes':speakerModes.map((id,v)=>MapEntry(id,v.name)),
-        'microphoneGainPercent': microphoneGainPercent,
-        'selectedInputDeviceId': selectedInputDeviceId,
-        'selectedOutputDeviceId': selectedOutputDeviceId,
-        'preferredOutputRoute': preferredOutputRoute.name,
-        'channelSoundsEnabled': channelSoundsEnabled,
-        'autoCheckUpdates': autoCheckUpdates,
-        'autoUpdateWhenIdle': autoUpdateWhenIdle,
-        'dismissedUpdateBuild': dismissedUpdateBuild,
-      };
+    'clientId': clientId,
+    'serverUrl': serverUrl,
+    'nickname': nickname,
+    'lastRoomName': lastRoomName,
+    'inputMode': inputMode.name,
+    if (mobileUnmuteRequired) 'mobileUnmuteRequired': true,
+    'manualMuted': manualMuted,
+    'deafened': deafened,
+    'listeningLevels': listeningLevels,
+    'voiceQuality': voiceQuality.name,
+    'pttVirtualKeyCode': pttVirtualKeyCode,
+    'pttModifiers': pttModifiers,
+    'voiceSensitivity': voiceSensitivity,
+    'gameHud': gameHud,
+    'gameHudPassthrough': gameHudPassthrough,
+    'callHotkeys': callHotkeys,
+    'pttReleaseDelayMs': pttReleaseDelayMs,
+    'audioProcessing': audioProcessing.toJson(),
+    'enhancedNoiseSuppression': enhancedNoiseSuppression,
+    'legacyEcho': legacyEcho,
+    'playbackSuppressionEnabled': playbackSuppressionEnabled,
+    'playbackMode': playbackMode.name,
+    'speakerModes': speakerModes.map((id, v) => MapEntry(id, v.name)),
+    'microphoneGainPercent': microphoneGainPercent,
+    'selectedInputDeviceId': selectedInputDeviceId,
+    'selectedOutputDeviceId': selectedOutputDeviceId,
+    'preferredOutputRoute': preferredOutputRoute.name,
+    'channelSoundsEnabled': channelSoundsEnabled,
+    'autoCheckUpdates': autoCheckUpdates,
+    'autoUpdateWhenIdle': autoUpdateWhenIdle,
+    'dismissedUpdateBuild': dismissedUpdateBuild,
+  };
 
   static UserProfileSettings fromJson(
     Map<String, dynamic> json, {
@@ -210,33 +223,44 @@ class UserProfileSettings {
         if (json['listeningLevels'] is Map)
           for (final e in (json['listeningLevels'] as Map).entries)
             if (e.key is String && e.value is num)
-              e.key as String: (e.value as num).clamp(0.0,2.0).toDouble(),
+              e.key as String: (e.value as num).clamp(0.0, 2.0).toDouble(),
       },
       voiceQuality: VoiceQuality.values.firstWhere(
         (q) => q.name == json['voiceQuality'],
         orElse: () => VoiceQuality.standard,
       ),
-      voiceSensitivity:json['voiceSensitivity'] is int ? (json['voiceSensitivity'] as int).clamp(0,100):50,
-      gameHud:json['gameHud']==true,
-      gameHudPassthrough:json['gameHudPassthrough']!=false,
-      callHotkeys:json['callHotkeys']==true,
-      pttModifiers:json['pttModifiers'] is int ? (json['pttModifiers'] as int).clamp(0,7):0,
-      pttVirtualKeyCode: (json['pttVirtualKeyCode'] as num?)?.toInt() ??
+      voiceSensitivity: json['voiceSensitivity'] is int
+          ? (json['voiceSensitivity'] as int).clamp(0, 100)
+          : 50,
+      gameHud: json['gameHud'] == true,
+      gameHudPassthrough: json['gameHudPassthrough'] != false,
+      callHotkeys: json['callHotkeys'] == true,
+      pttModifiers: json['pttModifiers'] is int
+          ? (json['pttModifiers'] as int).clamp(0, 7)
+          : 0,
+      pttVirtualKeyCode:
+          (json['pttVirtualKeyCode'] as num?)?.toInt() ??
           PttKeyBinding.defaultBinding.virtualKeyCode,
-      pttReleaseDelayMs:
-          ((json['pttReleaseDelayMs'] as num?)?.toInt() ?? 180).clamp(0, 1000),
+      pttReleaseDelayMs: ((json['pttReleaseDelayMs'] as num?)?.toInt() ?? 180)
+          .clamp(0, 1000),
       audioProcessing: AudioProcessingSettings.fromJson(
         json['audioProcessing'] is Map<String, dynamic>
             ? json['audioProcessing'] as Map<String, dynamic>
             : null,
       ),
       enhancedNoiseSuppression: json['enhancedNoiseSuppression'] == true,
+      legacyEcho: json['legacyEcho'] == true,
       playbackSuppressionEnabled: json['playbackSuppressionEnabled'] is bool
           ? json['playbackSuppressionEnabled'] as bool
           : null,
-      speakerModes:{
-        if(json['speakerModes'] is Map)for(final item in (json['speakerModes'] as Map).entries)
-          if(item.key is String)item.key as String:PlaybackMode.values.firstWhere((v)=>v.name==item.value,orElse:()=>PlaybackMode.auto),
+      speakerModes: {
+        if (json['speakerModes'] is Map)
+          for (final item in (json['speakerModes'] as Map).entries)
+            if (item.key is String)
+              item.key as String: PlaybackMode.values.firstWhere(
+                (v) => v.name == item.value,
+                orElse: () => PlaybackMode.auto,
+              ),
       },
       playbackMode: PlaybackMode.values.firstWhere(
         (mode) => mode.name == json['playbackMode'],
@@ -269,11 +293,9 @@ abstract class ProfileStore {
 /// 优先按 `--profile=<name>` 独立目录落盘 JSON（避免 Windows 双开抢写同一个 SharedPreferences 文件），
 /// 若目录不可用则自动降级到带 profile 前缀的 SharedPreferences。
 class FileBackedProfileStore implements ProfileStore {
-  FileBackedProfileStore({
-    required PlatformBridge bridge,
-    Uuid? uuid,
-  })  : _bridge = bridge,
-        _uuid = uuid ?? const Uuid();
+  FileBackedProfileStore({required PlatformBridge bridge, Uuid? uuid})
+    : _bridge = bridge,
+      _uuid = uuid ?? const Uuid();
 
   final PlatformBridge _bridge;
   final Uuid _uuid;
@@ -293,7 +315,7 @@ class FileBackedProfileStore implements ProfileStore {
       }
       return File(p.join(dir.path, 'profile_settings.json'));
     } catch (error) {
-        Diagnostics.issue('settingsRead',error);
+      Diagnostics.issue('settingsRead', error);
       return null;
     }
   }
@@ -315,18 +337,20 @@ class FileBackedProfileStore implements ProfileStore {
           // valid but stale file. Never use that file to open the mic.
           final interrupted = await File('${file.path}.tmp').exists();
           try {
-            _fallback = (await SharedPreferences.getInstance()).containsKey(_prefsKey);
+            _fallback = (await SharedPreferences.getInstance()).containsKey(
+              _prefsKey,
+            );
           } catch (error) {
             // A fully written profile remains authoritative when the secondary
             // preferences provider is unavailable (including desktop tests).
-            Diagnostics.issue('settingsRead',error);
+            Diagnostics.issue('settingsRead', error);
           }
           return interrupted || _fallback
               ? settings.copyWith(manualMuted: true)
               : settings;
         }
       } catch (error) {
-        Diagnostics.issue('settingsRead',error);
+        Diagnostics.issue('settingsRead', error);
         // 文件损坏时继续尝试 SharedPreferences 或初始化默认配置。
       }
     }
@@ -348,11 +372,14 @@ class FileBackedProfileStore implements ProfileStore {
         }
       }
     } catch (error) {
-        Diagnostics.issue('settingsRead',error);
+      Diagnostics.issue('settingsRead', error);
       // 无关紧要，返回新生成的隔离身份配置。
     }
 
-    final initial = UserProfileSettings(clientId: fallbackId, manualMuted: true);
+    final initial = UserProfileSettings(
+      clientId: fallbackId,
+      manualMuted: true,
+    );
     await save(initial);
     return initial;
   }
@@ -381,7 +408,7 @@ class FileBackedProfileStore implements ProfileStore {
         }
         return;
       } catch (error) {
-        Diagnostics.issue('settingsWrite',error);
+        Diagnostics.issue('settingsWrite', error);
         // 退回到 SharedPreferences。
       }
     }
@@ -389,9 +416,14 @@ class FileBackedProfileStore implements ProfileStore {
     try {
       final prefs = await SharedPreferences.getInstance();
       _fallback = await prefs.setString(_prefsKey, encoded);
-      if (!_fallback) Diagnostics.issue('settingsWrite',StateError('Preferences unavailable'));
+      if (!_fallback) {
+        Diagnostics.issue(
+          'settingsWrite',
+          StateError('Preferences unavailable'),
+        );
+      }
     } catch (error) {
-        Diagnostics.issue('settingsWrite',error);
+      Diagnostics.issue('settingsWrite', error);
       // Keep the pending in-memory choice even when neither store is writable.
     }
   }
@@ -400,7 +432,8 @@ class FileBackedProfileStore implements ProfileStore {
 /// 内存态配置存储（用于自动化单测与 Widget 测试）。
 class InMemoryProfileStore implements ProfileStore {
   InMemoryProfileStore([UserProfileSettings? initial])
-      : _current = initial ?? const UserProfileSettings(clientId: 'test-client-1');
+    : _current =
+          initial ?? const UserProfileSettings(clientId: 'test-client-1');
 
   UserProfileSettings _current;
 

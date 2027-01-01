@@ -5,7 +5,9 @@ import '../../core/room_controller.dart';
 import '../dream_ui.dart';
 
 /// Shared diagnostics for both the persistent workspace and legacy rooms.
-({String delay, String rate, String loss}) voiceNetworkReadings(VoiceRoomController ctrl) {
+({String delay, String rate, String loss}) voiceNetworkReadings(
+  VoiceRoomController ctrl,
+) {
   final metrics = ctrl.networkMetrics;
   final connected = ctrl.connectionPhase == RoomConnectionPhase.connected;
   String sample(double? value, String unit, int precision) {

@@ -13,10 +13,16 @@ typedef DefaultEndpoints = ({String input, String output});
 
 /// Independent of track creation. Changing this switch neither replaces the
 /// microphone nor overrides the user's mute or push-to-talk state.
-Future<bool> requestEnhancedNoiseSuppression(bool enabled) async {
+Future<bool> requestEnhancedNoiseSuppression(bool enabled) =>
+    _setAudioSwitch('setEnhancedNoiseSuppression', enabled);
+
+Future<bool> requestLegacyEcho(bool enabled) =>
+    _setAudioSwitch('setLegacyEcho', enabled);
+
+Future<bool> _setAudioSwitch(String method, bool enabled) async {
   try {
     return await const MethodChannel('tuomeng/windows_audio')
-            .invokeMethod<bool>('setEnhancedNoiseSuppression', enabled)
+            .invokeMethod<bool>(method, enabled)
             .timeout(const Duration(seconds: 2)) ??
         false;
   } on Exception {

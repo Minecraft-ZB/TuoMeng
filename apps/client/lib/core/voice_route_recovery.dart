@@ -15,7 +15,15 @@ class VoiceTicket {
     try {
       return await open(initial);
     } on WebSocketException catch (error) {
-      if (!RegExp(r'\b401\b').hasMatch(error.message)) rethrow;
+      // Dart's native handshake keeps the status separate from the message.
+      // Older adapters can supply only the formatted status text.
+      final expired = error.httpStatusCode != null
+          ? error.httpStatusCode == HttpStatus.unauthorized
+          : RegExp(
+              r'\b(?:HTTP(?: status code)?|status)[: ]+401\b',
+              caseSensitive: false,
+            ).hasMatch(error.message);
+      if (!expired) rethrow;
       if (read() == initial) {
         await (_refresh ??= renew().whenComplete(() => _refresh = null));
       }
@@ -66,7 +74,7 @@ class DirectRecovery {
     }
     if (epoch != _epoch) return;
     _checking = false;
-    if ((_rtt ?? 0)<150) return;
+    if ((_rtt ?? 0) < 150) return;
     if (elapsed != null && elapsed + 40 < (_rtt ?? 0)) {
       if (++_success >= 2) {
         stop();

@@ -14,7 +14,8 @@ void main() {
     const app = MethodChannel(PlatformChannelNames.methods);
     const rtc = MethodChannel('FlutterWebRTC.Method');
     const livekit = MethodChannel('livekit_client');
-    final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+    final messenger =
+        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     final writes = <String>[];
     final unexpected = <String>[];
     final bridge = AndroidPlatformBridge(methodChannel: app);
@@ -32,22 +33,44 @@ void main() {
     for (final sdk in [rtc, livekit]) {
       messenger.setMockMethodCallHandler(sdk, (call) async {
         if (call.method != 'initialize') unexpected.add(call.method);
-        expect(lk.AudioManager.instance.managementMode, lk.AudioSessionManagementMode.manual);
+        expect(
+          lk.AudioManager.instance.managementMode,
+          lk.AudioSessionManagementMode.manual,
+        );
         return null;
       });
     }
     await initializeAndroidAudioSession();
-    expect(lk.AudioManager.instance.managementMode, lk.AudioSessionManagementMode.manual);
-    for (final route in [AudioOutputRoute.speaker, AudioOutputRoute.bluetooth, AudioOutputRoute.earpiece]) {
+    expect(
+      lk.AudioManager.instance.managementMode,
+      lk.AudioSessionManagementMode.manual,
+    );
+    for (final route in [
+      AudioOutputRoute.speaker,
+      AudioOutputRoute.bluetooth,
+      AudioOutputRoute.earpiece,
+    ]) {
       expect(await bridge.setAudioOutputRoute(route), isTrue);
     }
     expect(writes, ['speaker', 'bluetooth', 'earpiece']);
     expect(unexpected, isEmpty);
     // Linux test hosts cannot execute an Android-only SDK branch. Also make
     // a second owner introduced behind Platform.isAndroid fail the test.
-    for (final unit in ['core/android_call_audio', 'core/livekit_adapter', 'platform/android_platform']) {
-      expect(File('lib/$unit.dart').readAsStringSync(),
-          isNot(matches(RegExp(r'\.(setSpeakerOutputPreferred|setSpeakerphoneOn|setPreferSpeakerOutput)\('))));
+    for (final unit in [
+      'core/android_call_audio',
+      'core/livekit_adapter',
+      'platform/android_platform',
+    ]) {
+      expect(
+        File('lib/$unit.dart').readAsStringSync(),
+        isNot(
+          matches(
+            RegExp(
+              r'\.(setSpeakerOutputPreferred|setSpeakerphoneOn|setPreferSpeakerOutput)\(',
+            ),
+          ),
+        ),
+      );
     }
   });
 }

@@ -11,9 +11,8 @@ void showSpaceNotice(BuildContext context, String message) {
     ..showSnackBar(SnackBar(content: Text(message)));
 }
 
-
 Color memberNameColor(SpaceMember? member) => switch (member?.role) {
-  'owner'=>const Color(0xffffd492),
-  'admin'=>dreamLilac,
+  'owner' => const Color(0xffffd492),
+  'admin' => dreamLilac,
   _ => moonlight,
 };

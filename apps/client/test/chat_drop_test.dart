@@ -8,19 +8,26 @@ import 'package:tuomeng/features/room/chat_paste.dart';
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const channel = MethodChannel('tuomeng/chat_clipboard');
-  final messenger = TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   final calls = <MethodCall>[];
 
   Future<void> drop(int id, [String? key]) async {
     final replied = Completer<void>();
-    final message = channel.codec.encodeMethodCall(MethodCall('drop', {
-      'session': id,
-      if (key != null)
-        'files': [
-          {'name': '测试.png', 'size': 4294967298, 'native': key},
-        ],
-    }));
-    await messenger.handlePlatformMessage(channel.name, message, (_) => replied.complete());
+    final message = channel.codec.encodeMethodCall(
+      MethodCall('drop', {
+        'session': id,
+        if (key != null)
+          'files': [
+            {'name': '测试.png', 'size': 4294967298, 'native': key},
+          ],
+      }),
+    );
+    await messenger.handlePlatformMessage(
+      channel.name,
+      message,
+      (_) => replied.complete(),
+    );
     await replied.future;
   }
 
@@ -71,7 +78,10 @@ void main() {
 
   test('不支持的拖入内容显示错误，安卓不会启用 Windows 拖放', () async {
     final errors = <Object>[];
-    final sub = chatFileDrops.listen((_) => fail('unexpected'), onError: errors.add);
+    final sub = chatFileDrops.listen(
+      (_) => fail('unexpected'),
+      onError: errors.add,
+    );
     await drop(calls.single.arguments as int);
     expect(errors.single, isA<FormatException>());
     await sub.cancel();

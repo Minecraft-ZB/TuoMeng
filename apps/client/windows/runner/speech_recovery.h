@@ -245,6 +245,60 @@ class SpeechRecovery {
                                          0.f, 1.f);
       }
   }
+  // When far playback is quiet, do not try to reconstruct the microphone
+  // waveform from the linear model. A running spectral estimate instead
+  // tests whether individual bands contain energy absent from the far end.
+  void QuietReference(int lag_ms, webrtc::Pffft::FloatBuffer& bins,
+                      float processed_power) {
+    // Account for the three-band filter and ~4 ms AEC3 alignment headroom.
+    auto residual = bins.GetView();
+    const int center =
+        (latest + lags - std::clamp((lag_ms + 23) / 10, 1, lags - 1)) % lags;
+    int position = center;
+    float best = 0;
+    for (int shift = -3; shift <= 3; shift++) {
+      const int candidate = (center + shift + lags) % lags;
+      float score = 0;
+      for (int k = 2; k < bands; k++)
+        score += spectra[candidate][k] *
+                 std::hypot(residual[2 * k], residual[2 * k + 1]);
+      score *= (1.f - .03f * std::abs(shift)) / (.2f + strengths[candidate]);
+      if (score > best) {
+        best = score;
+        position = candidate;
+      }
+    }
+    if (best <= 0 || strengths[position] < .12f) return;
+    float novelty = 0, total = 0;
+    for (int k = 2; k < hop; k++) {
+      const int p = 2 * k;
+      const float power =
+          residual[p] * residual[p] + residual[p + 1] * residual[p + 1];
+      const float earlier = spectra[(position + lags - 1) % lags][k];
+      const float later = spectra[(position + 1) % lags][k];
+      const float echo_bin = spectra[position][k] * spectra[position][k] +
+                             .45f * (earlier * earlier + later * later);
+      const float mask = std::clamp(
+          (power - .42f * echo_bin - .001f) / (power + .12f * echo_bin + .001f),
+          0.f, 1.f);
+      fallback[k] = mask;
+      novelty += power * mask * mask;
+      total += power;
+    }
+    // No recovered band is allowed unless there is both independent local
+    // speech energy and support in AEC3's output. Ease the boost back for a
+    // loud interrupter and let the existing peak limiter handle gain.
+    const float support =
+        std::min(1.f, 22.f * std::sqrt(processed_power / (total + .1f)));
+    fallback_weight =
+        std::clamp((novelty - .17f * total - .25f) / (.12f * total + .5f), 0.f,
+                   1.f) *
+        support;
+    const float boost =
+        1.30f + .66f * std::clamp((195.f - novelty) / 140.f, 0.f, 1.f);
+    for (int k = 2; k < hop; k++) fallback[k] *= boost;
+  }
+
   void Forward(Frame& frame, webrtc::Pffft::FloatBuffer* spectrum) {
     auto temp = scratch->GetView();
     for (int i = 0; i < size; i++) temp[i] = frame[i] * window[i];
@@ -261,7 +315,7 @@ class SpeechRecovery {
   }
   void Apply(const Block& capture, Block& output, const Block& render, int ms) {
     auto input = model.Estimate(capture, render, ms);
-    if (ms <= 0) input = capture;
+    if (ms <= 0 || strong_reference < .006f) input = capture;
     std::copy(echo.begin() + hop, echo.end(), echo.begin());
     std::copy(linear.begin() + hop, linear.end(), linear.begin());
     std::copy(filtered.begin() + hop, filtered.end(), filtered.begin());
@@ -319,6 +373,7 @@ class SpeechRecovery {
     if (strong_reference < .006f) {
       trust = 0;
       fallback_weight = 0;
+      if (ms > 0) QuietReference(ms, *residual_bins, apm_power);
     }
     const float retained =
         std::sqrt(apm_power / (mid_power + high_power + 1.f));

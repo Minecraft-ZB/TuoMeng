@@ -28,12 +28,22 @@ class ChannelImages {
     try {
       final scope = client.imageScope(user, channel);
       if (!RegExp(r'^[0-9a-f]{64}$').hasMatch(scope)) return null;
-      final root = await ChatCache.spaceRoot(ChatCache.owner(_service,user),client.id);
-      final dest = File(path.join(root.path,scope,'$key.png'));
-      if(!await dest.exists()){
-        final previous=File(path.join((await getApplicationSupportDirectory()).path,'channel-images-v1',scope,'$key.png'));
-        if(await previous.exists()){
-          await dest.parent.create(recursive:true);
+      final root = await ChatCache.spaceRoot(
+        ChatCache.owner(_service, user),
+        client.id,
+      );
+      final dest = File(path.join(root.path, scope, '$key.png'));
+      if (!await dest.exists()) {
+        final previous = File(
+          path.join(
+            (await getApplicationSupportDirectory()).path,
+            'channel-images-v1',
+            scope,
+            '$key.png',
+          ),
+        );
+        if (await previous.exists()) {
+          await dest.parent.create(recursive: true);
           await previous.rename(dest.path);
         }
       }
@@ -70,7 +80,7 @@ class ChannelImages {
     final pending = _pending[k];
     if (pending != null) return pending.future;
     final done = _pending[k] = Completer<void>();
-    final generation=ChatCache.generation;
+    final generation = ChatCache.generation;
     bool valid() => identical(_pending[k], done);
     _ImageQueue.add(() async {
       try {
@@ -84,17 +94,21 @@ class ChannelImages {
               image = (await _firstFrame(await dest.readAsBytes(), 768)).image;
               try {
                 await dest.setLastModified(DateTime.now());
-              } catch (error) { Diagnostics.issue('cacheWrite',error); }
+              } catch (error) {
+                Diagnostics.issue('cacheWrite', error);
+              }
             }
           } catch (_) {
             /* A corrupt cache entry falls back to a fresh download. */
           }
         }
         if (image == null && valid() && !_disposed) {
-          final data = file.preview ? await client.preview(channel,file) : await client.download(channel, file);
+          final data = file.preview
+              ? await client.preview(channel, file)
+              : await client.download(channel, file);
           if (!valid()) return;
           image = (await _firstFrame(data, 768)).image;
-          if (valid() && dest != null && generation==ChatCache.generation) {
+          if (valid() && dest != null && generation == ChatCache.generation) {
             unawaited(_save(dest, image.clone()));
           }
         }
@@ -119,8 +133,9 @@ class ChannelImages {
   Future<void> _save(File dest, ui.Image image) async {
     final key = path.basenameWithoutExtension(dest.path);
     final ticket = Object();
-    final generation=ChatCache.generation;
-    bool invalid()=>generation!=ChatCache.generation || !identical(_saving[key],ticket);
+    final generation = ChatCache.generation;
+    bool invalid() =>
+        generation != ChatCache.generation || !identical(_saving[key], ticket);
     _saving[key] = ticket;
     final tmp = File(
       '${dest.path}.${DateTime.now().microsecondsSinceEpoch}.tmp',
@@ -140,7 +155,9 @@ class ChannelImages {
       if (invalid()) {
         try {
           await dest.delete();
-        } catch (error) { Diagnostics.issue('cacheCleanup',error); }
+        } catch (error) {
+          Diagnostics.issue('cacheCleanup', error);
+        }
         return;
       }
       unawaited(_trim(dest.parent.parent.parent));
@@ -151,7 +168,9 @@ class ChannelImages {
       if (identical(_saving[key], ticket)) _saving.remove(key);
       try {
         if (await tmp.exists()) await tmp.delete();
-      } catch (error) { Diagnostics.issue('cacheCleanup',error); }
+      } catch (error) {
+        Diagnostics.issue('cacheCleanup', error);
+      }
     }
   }
 
@@ -165,14 +184,19 @@ class ChannelImages {
     try {
       var total = 0;
       final files = <({File file, FileStat stat})>[];
-      final folders=<Directory>[];
+      final folders = <Directory>[];
       await for (final item in root.list(recursive: true, followLinks: false)) {
-        if(item is Directory)folders.add(item);
-        if(item is File && item.path.endsWith('.tmp') && now.difference(await item.lastModified())>const Duration(hours:1)){
+        if (item is Directory) folders.add(item);
+        if (item is File &&
+            item.path.endsWith('.tmp') &&
+            now.difference(await item.lastModified()) >
+                const Duration(hours: 1)) {
           await item.delete();
         }
         if (item is! File ||
-            !RegExp(r'^[0-9a-f]{64}\.png$').hasMatch(path.basename(item.path))) {
+            !RegExp(
+              r'^[0-9a-f]{64}\.png$',
+            ).hasMatch(path.basename(item.path))) {
           continue;
         }
         final stat = await item.stat();
@@ -181,14 +205,19 @@ class ChannelImages {
       }
       files.sort((a, b) => a.stat.modified.compareTo(b.stat.modified));
       for (final entry in files) {
-        if (total <= (Platform.isAndroid||Platform.isIOS?128:512) * 1024 * 1024) break;
+        if (total <=
+            (Platform.isAndroid || Platform.isIOS ? 128 : 512) * 1024 * 1024) {
+          break;
+        }
         await entry.file.delete();
         total -= entry.stat.size;
       }
-      for(final d in folders.reversed) {
-        if(await d.exists() && await d.list().isEmpty)await d.delete();
+      for (final d in folders.reversed) {
+        if (await d.exists() && await d.list().isEmpty) await d.delete();
       }
-    } catch (error) { Diagnostics.issue('cacheCleanup',error); }
+    } catch (error) {
+      Diagnostics.issue('cacheCleanup', error);
+    }
   }
 
   void revoke(SharedFile file) {
@@ -205,7 +234,9 @@ class ChannelImages {
       _path(k).then((item) async {
         try {
           await item?.delete();
-        } catch (error) { Diagnostics.issue('cacheCleanup',error); }
+        } catch (error) {
+          Diagnostics.issue('cacheCleanup', error);
+        }
       }),
     );
   }
@@ -218,9 +249,15 @@ class ChannelImages {
     _memory.clear();
     _dimensions.clear();
     if (denied) {
-      final user=account;
-      if(user!=null) {
-        unawaited(ChatCache.clear(ChatCache.owner(_service,user),space:client.id,scope:client.imageScope(user,channel)));
+      final user = account;
+      if (user != null) {
+        unawaited(
+          ChatCache.clear(
+            ChatCache.owner(_service, user),
+            space: client.id,
+            scope: client.imageScope(user, channel),
+          ),
+        );
       }
       _pending.clear();
       _saving.clear();

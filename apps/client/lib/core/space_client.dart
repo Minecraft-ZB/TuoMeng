@@ -20,7 +20,7 @@ class VoiceChannel {
       name = d['name'] as String,
       unread = d['unread'] as int?,
       latestMessageId = d['latestMessageId'] as int?,
-      latestMentionId = (d['latestMentionId'] as int?)??0,
+      latestMentionId = (d['latestMentionId'] as int?) ?? 0,
       people = (d['voiceCount'] as int?) ?? 0,
       isDefault = d['isDefault'] == true,
       kind = d['kind'] as String? ?? 'voice',
@@ -73,7 +73,7 @@ class SpaceMember {
 
 class SpaceDetail {
   SpaceDetail(SpaceJson d)
-    : events = d['events']==true,
+    : events = d['events'] == true,
       role = d['role'] as String,
       avatarVersion = d['avatarVersion'] as String?,
       name = d['name'] as String? ?? '',
@@ -126,7 +126,7 @@ class SharedFile {
   SharedFile(SpaceJson d)
     : id = d['id'] as String,
       name = d['name'] as String,
-      preview = d['preview']==true,
+      preview = d['preview'] == true,
       bytes = d['sizeBytes'] as int,
       mime = d['mimeType'] as String;
   final String id, name, mime;
@@ -157,8 +157,8 @@ class SpaceMessage {
   SpaceMessage(SpaceJson d)
     : id = d['id'] as int,
       quote = d['quote'] as String?,
-      deleted = d['deleted']==true,
-      edited = d['edited']==true,
+      deleted = d['deleted'] == true,
+      edited = d['edited'] == true,
       author = d['userId'] as String,
       name = d['nickname'] as String,
       text = d['text'] as String? ?? '',
@@ -169,7 +169,7 @@ class SpaceMessage {
   final int id;
   final String author, name, text;
   final String? quote;
-  final bool edited,deleted;
+  final bool edited, deleted;
   final DateTime at;
   final SharedFile? file;
 }
@@ -180,12 +180,15 @@ class HistoryPage {
           .cast<SpaceJson>()
           .map(SpaceMessage.new)
           .toList(),
-      changes=(d['changes'] as List? ?? const []).cast<SpaceJson>().map(SpaceMessage.new).toList(),
-      revision=d['revision'] as int?,
+      changes = (d['changes'] as List? ?? const [])
+          .cast<SpaceJson>()
+          .map(SpaceMessage.new)
+          .toList(),
+      revision = d['revision'] as int?,
       moreChanges = d['moreChanges'] == true,
       more = d['hasMore'] == true,
       textMuted = d['textMuted'] == true;
-  final List<SpaceMessage> messages,changes;
+  final List<SpaceMessage> messages, changes;
   final int? revision;
   final bool more, moreChanges, textMuted;
 }
@@ -212,7 +215,8 @@ class SpaceClient {
       '$_path/channels/${Uri.encodeComponent(channel)}';
   Future<SpaceJson> _call(String path, [Map<String, Object?>? body]) =>
       _api.lobby(_server, path, token: _token, body: body);
-  SpaceEvents listen() => SpaceEvents(_api.spaceEventsUri(_server,_path),_token);
+  SpaceEvents listen() =>
+      SpaceEvents(_api.spaceEventsUri(_server, _path), _token);
   Future<SpaceDetail> detail() async => SpaceDetail(await _call(_path));
   Future<SpaceDetail> settings({
     String? password,
@@ -277,27 +281,44 @@ class SpaceClient {
     }),
   );
   Future<void> markRead(String channel, int cursor) async {
-    await _call('${_channel(channel)}/seen', {'cursor':cursor});
+    await _call('${_channel(channel)}/seen', {'cursor': cursor});
   }
-  final _revisions=<String,int>{};
-  Future<List<SpaceMessage>> search(String channel,String keyword) async =>
-    HistoryPage(await _call('${_channel(channel)}/messages',{'search':keyword})).messages;
-  Future<SpaceMessage> change(String channel,int id,{String? text}) async =>
-    SpaceMessage(await _call('${_channel(channel)}/messages/$id',
-        {'action':text==null?'delete':'edit','text':?text}));
-  Future<SpaceMessage> reply(String channel,String text,int id) async =>
-    SpaceMessage(await _call('${_channel(channel)}/messages',{'text':text,'replyTo':id}));
+
+  final _revisions = <String, int>{};
+  Future<List<SpaceMessage>> search(String channel, String keyword) async =>
+      HistoryPage(
+        await _call('${_channel(channel)}/messages', {'search': keyword}),
+      ).messages;
+  Future<SpaceMessage> change(String channel, int id, {String? text}) async =>
+      SpaceMessage(
+        await _call('${_channel(channel)}/messages/$id', {
+          'action': text == null ? 'delete' : 'edit',
+          'text': ?text,
+        }),
+      );
+  Future<SpaceMessage> reply(String channel, String text, int id) async =>
+      SpaceMessage(
+        await _call('${_channel(channel)}/messages', {
+          'text': text,
+          'replyTo': id,
+        }),
+      );
   Future<HistoryPage> history(String channel, {int? before, int? after}) async {
     final query = Uri(
       queryParameters: {
         'limit': '50',
         if (before != null) 'before': '$before',
         if (after != null) 'after': '$after',
-        if (after!=null && _revisions[channel]!=null)'since':'${_revisions[channel]}',
+        if (after != null && _revisions[channel] != null)
+          'since': '${_revisions[channel]}',
       },
     ).query;
-    final page=HistoryPage(await _call('${_channel(channel)}/messages?$query'));
-    if(before==null && page.revision!=null)_revisions[channel]=page.revision!;
+    final page = HistoryPage(
+      await _call('${_channel(channel)}/messages?$query'),
+    );
+    if (before == null && page.revision != null) {
+      _revisions[channel] = page.revision!;
+    }
     return page;
   }
 
@@ -351,8 +372,11 @@ class SpaceClient {
         file.bytes,
       );
 
-  Future<Uint8List> preview(String channel,SharedFile file) =>
-      _api.thumbnail(_server,'${_channel(channel)}/files/${Uri.encodeComponent(file.id)}?preview=1',_token);
+  Future<Uint8List> preview(String channel, SharedFile file) => _api.thumbnail(
+    _server,
+    '${_channel(channel)}/files/${Uri.encodeComponent(file.id)}?preview=1',
+    _token,
+  );
   Future<Uint8List> download(String channel, SharedFile file) async {
     final out = BytesBuilder(copy: false);
     await for (final data in downloadStream(channel, file)) {

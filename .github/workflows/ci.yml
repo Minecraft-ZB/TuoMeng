@@ -224,6 +224,13 @@ jobs:
             -SourceDir "apps/client/build/windows/x64/runner/Release" `
             -OutputDir "updates-staging/windows-ci"
 
+      - name: Verify an in-place upgrade on the clean Windows VM
+        if: github.repository == 'Minecraft-ZB/TuoMeng' && github.event_name == 'push'
+        shell: pwsh
+        env:
+          TUOMENG_EPHEMERAL_RUNNER: ${{ runner.environment }}
+        run: ./packaging/windows/verify-upgrade.ps1 -Version "${{ steps.ver.outputs.version }}"
+
       - name: Upload Windows CI Artifacts
         uses: actions/upload-artifact@v4
         with:

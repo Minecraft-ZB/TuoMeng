@@ -17,14 +17,19 @@ class WindowsShell {
   String get _hintKey => 'trayHintShown.$profile';
 
   void acceptLink(Object? value) {
-    if (value is! String || value.length > 4096 ||
+    if (value is! String ||
+        value.length > 4096 ||
         !value.startsWith('tuomeng://join?') ||
         value.contains(RegExp(r'[\x00-\x1f"]'))) {
       return;
     }
     final uri = Uri.tryParse(value);
-    if (uri == null || uri.host != 'join' || uri.userInfo.isNotEmpty ||
-        uri.hasPort || uri.path.isNotEmpty || !uri.queryParameters.containsKey('code')) {
+    if (uri == null ||
+        uri.host != 'join' ||
+        uri.userInfo.isNotEmpty ||
+        uri.hasPort ||
+        uri.path.isNotEmpty ||
+        !uri.queryParameters.containsKey('code')) {
       return;
     }
     invite.value = value;
@@ -43,7 +48,8 @@ class WindowsShell {
     try {
       acceptLink(await _channel.invokeMethod<String>('ready'));
       if (profile == 'default') {
-        startup.value = await _channel.invokeMethod<bool>('getStartup') ?? false;
+        startup.value =
+            await _channel.invokeMethod<bool>('getStartup') ?? false;
       }
     } on PlatformException {
       // No registry access should block a call.
@@ -57,7 +63,9 @@ class WindowsShell {
   Future<bool> setStartup(bool enabled) async {
     if (profile != 'default') return false;
     try {
-      if (await _channel.invokeMethod<bool>('setStartup', enabled) != true) return false;
+      if (await _channel.invokeMethod<bool>('setStartup', enabled) != true) {
+        return false;
+      }
       final actual = await _channel.invokeMethod<bool>('getStartup');
       if (actual != null) startup.value = actual;
       return actual == enabled;
@@ -69,7 +77,10 @@ class WindowsShell {
   }
 
   Future<bool> setCloseToTray(bool enabled) async {
-    final saved = await (await SharedPreferences.getInstance()).setBool(_closeKey, enabled);
+    final saved = await (await SharedPreferences.getInstance()).setBool(
+      _closeKey,
+      enabled,
+    );
     if (saved) closeToTray.value = enabled;
     return saved;
   }

@@ -89,6 +89,21 @@ void VerifyDenoising() {
           "RNNoise switch or bypass");
 }
 
+void VerifyLiveSwitch() {
+  AcousticProcessor engine(AcousticProcessor::kAll);
+  Block render{}, input{};
+  Noise noise{8486};
+  for (int step = 0; step < 500; ++step) {
+    if (step == 150 || step == 350)
+      Require(AcousticProcessor::SetLegacyEcho(step == 150), "live switch");
+    for (float& v : render) v = noise.Next() * .08f;
+    input.fill(0);
+    Require(engine.Process(render, input.data()), "compatibility processing");
+    for (float v : input)
+      Require(std::isfinite(v) && std::abs(v) < 1.f, "render leaked into silence");
+  }
+}
+
 struct Metrics {
   double echo = 1, local = 1, output = 1, cross = 0, local_out = 0,
          echo_out = 0;
@@ -207,6 +222,7 @@ void Room(int tail, int pause, int gain) {
 int main() {
   VerifySettings();
   VerifyDenoising();
+  VerifyLiveSwitch();
   Room(150, 5, 100);
   Room(250, 30, 100);
   Room(150, 5, 200);

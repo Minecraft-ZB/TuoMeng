@@ -5,6 +5,7 @@
 
 #include "acoustic_processor.h"
 #include "api/audio/audio_processing.h"
+#include "legacy_playback_pipeline.h"
 #include "modules/audio_processing/aec3/echo_canceller3.h"
 #include "rnnoise.h"
 #include "speech_recovery.h"
@@ -13,6 +14,7 @@ namespace tuomeng {
 namespace {
 
 std::atomic<bool> enhanced_noise{false};
+std::atomic<bool> compatibility_echo{false};
 
 using NoiseState = std::unique_ptr<DenoiseState, decltype(&rnnoise_destroy)>;
 NoiseState CreateNoiseState() {
@@ -62,6 +64,9 @@ struct AcousticProcessor::Impl {
   NoiseState noise = CreateNoiseState();
   bool drain_noise = false;
   float noise_gain = 1.f;
+  std::unique_ptr<LegacyPlaybackPipeline> compatibility;
+  uint64_t clock_ms = 0;
+  int pending_audio = 0;
   rtc::scoped_refptr<webrtc::AudioProcessing> apm;
   webrtc::StreamConfig mono{48000, 1};
   std::unique_ptr<SpeechRecovery> restore;
@@ -94,6 +99,10 @@ AcousticProcessor::AcousticProcessor(int flags)
                    (active.gain_controller2.enabled ? kAutomatic : 0);
   if (impl_->applied == kAll)
     impl_->restore = std::make_unique<SpeechRecovery>();
+  if (impl_->applied & kEcho) {
+    impl_->compatibility =
+        std::make_unique<LegacyPlaybackPipeline>(EchoMode::bluetooth);
+  }
 }
 
 AcousticProcessor::~AcousticProcessor() = default;
@@ -103,6 +112,11 @@ int AcousticProcessor::Delay() const { return impl_->delay; }
 bool AcousticProcessor::SetEnhancedNoiseSuppression(bool enabled) {
   if (enabled && rnnoise_get_frame_size() != 480) return false;
   enhanced_noise.store(enabled);
+  return true;
+}
+
+bool AcousticProcessor::SetLegacyEcho(bool enabled) {
+  compatibility_echo.store(enabled);
   return true;
 }
 
@@ -123,17 +137,34 @@ bool AcousticProcessor::Process(const Block& render, float* capture) {
   Block input{}, output{};
   for (size_t i = 0; i < input.size(); ++i)
     input[i] = std::clamp(capture[i] / 32768.f, -1.f, 1.f);
+  if (std::any_of(input.begin(), input.end(), [](float v) { return v != 0; }))
+    impl_->pending_audio = 4;
+  else if (impl_->pending_audio)
+    --impl_->pending_audio;
   const float* in[] = {input.data()};
   float* out[] = {output.data()};
   if (apm.ProcessStream(in, mono, mono, out)) return false;
   impl_->delay = apm.GetStatistics().delay_ms.value_or(-1);
+  // Keep the primary path warm during a live switch. Compatibility runs
+  // the previous residual algorithm only on already-processed samples.
+  // It cannot publish a raw capture frame, open a device or alter mute.
+  const bool legacy = impl_->compatibility && compatibility_echo.load();
+  Block alternate{};
+  if (legacy) {
+    for (size_t i = 0; i < output.size(); ++i)
+      alternate[i] = output[i] * 32768.f;
+    impl_->compatibility->ProcessReference(480, alternate.data(), render,
+                                            impl_->clock_ms += 10);
+  }
   if (impl_->restore) {
     impl_->restore->Apply(input, output, render, impl_->delay);
     if (impl_->delay <= 0 && impl_->restore->EnvelopeDelay() > 0)
       impl_->delay = impl_->restore->EnvelopeDelay();
   }
-  for (size_t i = 0; i < output.size(); ++i)
-    capture[i] = std::isfinite(output[i]) ? output[i] * 32768.f : 0;
+  for (size_t i = 0; i < output.size(); ++i) {
+    const float processed = legacy ? alternate[i] : output[i] * 32768.f;
+    capture[i] = std::isfinite(processed) ? processed : 0;
+  }
   if (impl_->noise) {
     if (enhanced_noise.load()) {
       // RNNoise expects PCM16 magnitudes. Its one-frame lookahead is paid
@@ -159,6 +190,9 @@ bool AcousticProcessor::Process(const Block& render, float* capture) {
       impl_->drain_noise = false;
     }
   }
+  // Digital silence must stay exact, even if the echo canceller synthesizes
+  // comfort noise. Leave the full lookahead tail alone after actual speech.
+  if (!impl_->pending_audio) std::fill_n(capture, 480, 0.f);
   return true;
 }
 

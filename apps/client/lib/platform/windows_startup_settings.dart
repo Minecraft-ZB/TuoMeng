@@ -20,27 +20,32 @@ class WindowsStartupSettings extends StatelessWidget {
         success = false;
       }
       if (!success && context.mounted) {
-        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
-          const SnackBar(content: Text('未保存此项，请检查系统权限后重试。')),
-        );
+        ScaffoldMessenger.maybeOf(
+          context,
+        )?.showSnackBar(const SnackBar(content: Text('未保存此项，请检查系统权限后重试。')));
       }
     }
+
     return ListenableBuilder(
       listenable: Listenable.merge([shell.closeToTray, shell.startup]),
-      builder: (_, _) => Column(children: [
-        if (windows.profileId == 'default')
+      builder: (_, _) => Column(
+        children: [
+          if (windows.profileId == 'default')
+            SwitchListTile(
+              title: const Text('登录 Windows 后自动打开托梦'),
+              value: shell.startup.value,
+              onChanged: (v) => apply(() => shell.setStartup(v)),
+            ),
           SwitchListTile(
-            title: const Text('登录 Windows 后自动打开托梦'),
-            value: shell.startup.value,
-            onChanged: (v) => apply(() => shell.setStartup(v)),
+            title: const Text('关闭窗口时收起到托盘'),
+            subtitle: Text(
+              shell.closeToTray.value ? '收起后语音继续，点击托盘图标即可返回。' : '关闭窗口会退出语音和托梦。',
+            ),
+            value: shell.closeToTray.value,
+            onChanged: (v) => apply(() => shell.setCloseToTray(v)),
           ),
-        SwitchListTile(
-          title: const Text('关闭窗口时收起到托盘'),
-          subtitle: Text(shell.closeToTray.value ? '收起后语音继续，点击托盘图标即可返回。' : '关闭窗口会退出语音和托梦。'),
-          value: shell.closeToTray.value,
-          onChanged: (v) => apply(() => shell.setCloseToTray(v)),
-        ),
-      ]),
+        ],
+      ),
     );
   }
 }
