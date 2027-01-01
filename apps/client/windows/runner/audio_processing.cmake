@@ -32,6 +32,11 @@ foreach(dir api common_audio rtc_base system_wrappers modules/audio_coding
       continue()
     endif()
     set(src "${apm_root}/${dir}/${name}")
+    # These two AGC2 sources use C++20 designated initializers. Keep the
+    # other APM and Abseil translation units on the runner's C++17 ABI.
+    if(MSVC AND name MATCHES "(^|/)(input_volume_stats_reporter|gain_controller2)\\.cc$")
+      set_property(SOURCE "${src}" APPEND PROPERTY COMPILE_OPTIONS "/std:c++20")
+    endif()
     if(name MATCHES "_avx2\\.cc$")
       if(MSVC)
         set_source_files_properties("${src}" PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
