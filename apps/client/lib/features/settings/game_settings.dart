@@ -37,8 +37,8 @@ Future<void> recordTalkKey(BuildContext context,VoiceRoomController room) async{
   if(WindowsGameTools.recordingKey)return;
   WindowsGameTools.recordingKey=true;
   try {
-    final value=await showDialog<int>(context:context,builder:(_)=>const _KeyRecorder());
-    if(context.mounted && value!=null) await room.setPttBinding(PttKeyBinding.fromVirtualKeyCode(value));
+    final value=await showDialog<PttKeyBinding>(context:context,builder:(_)=>const _KeyRecorder());
+    if(context.mounted && value!=null) await room.setPttBinding(value);
   } finally {
     WindowsGameTools.recordingKey=false;
   }
@@ -48,12 +48,23 @@ class _KeyRecorder extends StatefulWidget{
   @override State<_KeyRecorder> createState()=>_KeyRecorderState();
 }
 class _KeyRecorderState extends State<_KeyRecorder>{
-  int? _candidate;
+  PttKeyBinding? _candidate;
   bool _unsupported=false;
   int? _pointer;
-  void _choose(int? code)=>setState((){ _candidate=code; _unsupported=code==null; });
+  void _choose(int? code)=>setState((){
+    final keys=HardwareKeyboard.instance;
+    final modifiers=
+      (keys.isControlPressed&&code!=0xa2&&code!=0xa3?PttKeyBinding.ctrl:0) |
+      (keys.isShiftPressed&&code!=0xa0&&code!=0xa1?PttKeyBinding.shift:0) |
+      (keys.isAltPressed&&code!=0xa4&&code!=0xa5?PttKeyBinding.alt:0);
+    final candidate=code==null?null:PttKeyBinding.fromVirtualKeyCode(code,modifiers:modifiers);
+    _unsupported=candidate==null||candidate.conflictsWithCallShortcut;
+    _candidate=_unsupported?null:candidate;
+  });
   void _submit(int? code){
-    if(code!=null && code==_candidate && ModalRoute.of(context)?.isCurrent==true) Navigator.pop(context,code);
+    if(code!=null && code==_candidate?.virtualKeyCode && ModalRoute.of(context)?.isCurrent==true){
+      Navigator.pop(context,_candidate);
+    }
   }
   @override Widget build(BuildContext context)=>Focus(
     autofocus:true,
@@ -69,12 +80,12 @@ class _KeyRecorderState extends State<_KeyRecorder>{
         final key=switch(e.buttons){kBackMouseButton=>5,kForwardMouseButton=>6,kMiddleMouseButton=>4,_=>null};
         if(key!=null) { _pointer=e.pointer; _choose(key); }
       },
-      onPointerUp:(e){if(e.pointer==_pointer)_submit(_candidate);},
+      onPointerUp:(e){if(e.pointer==_pointer)_submit(_candidate?.virtualKeyCode);},
       child:AlertDialog(
         title:const Text('设置说话键'),
-        content:Text(_unsupported?'这个键无法绑定，请换一个键。':_candidate==null?
-          '按下一个键盘按键，或在这里点鼠标侧键或中键。松开后保存，Esc 取消。':
-          '松开以保存 ${PttKeyBinding.fromVirtualKeyCode(_candidate!).displayName}'),
+        content:Text(_unsupported?'此按键不支持或与通话快捷键冲突，请换一个键。':_candidate==null?
+          '按下说话键或点鼠标侧键、中键。可以搭配 Ctrl、Shift 或 Alt。松开后保存，Esc 取消。':
+          '松开以保存 ${_candidate!.displayName}'),
         actions:[TextButton(onPressed:()=>Navigator.pop(context),child:const Text('取消'))],
       ),
     ),

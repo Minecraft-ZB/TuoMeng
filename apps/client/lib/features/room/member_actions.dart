@@ -113,7 +113,9 @@ class SpaceMemberActions {
         final kick=action=='kick';
         if (!await confirmSpaceAction(context,kick?'将 ${m.name} 移出服务器？':'将 ${m.name} 移出语音？',
           kick?'对方需要重新加入才能查看频道历史。仍可以使用有效邀请重新加入。':'仅断开这次通话，对方仍可重新加入。',
-          kick?'移出服务器':'移出语音',danger:true)) return;
+          kick?'移出服务器':'移出语音',danger:true)) {
+          return;
+        }
       case 'deafen':
         enabled=!m.deafened;
       case 'voiceMute15':

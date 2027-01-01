@@ -38,3 +38,14 @@ keys:
 logging:
   level: info
   pion_level: warn
+
+# 可选的 TURN/TLS 备用通道。仅可在独立 IPv4 的 443 端口部署，
+# 不能与同地址的 HTTPS/WSS 争用端口。完整步骤见 docs/self-host-guangzhou.md。
+# turn:
+#   enabled: true
+#   tls_port: 443
+#   udp_port: 0
+#   external_tls: false
+#   domain: turn.example.com
+#   cert_file: /etc/turn-tls/fullchain.pem
+#   key_file: /etc/turn-tls/privkey.pem

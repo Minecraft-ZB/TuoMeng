@@ -7,12 +7,14 @@ import '../core/models.dart';
 /// Synchronize the optional, separate OS tool window only when its contents
 /// change. No chat, server identifier, audio or secret is sent to the window.
 class WindowsGameTools {
-  WindowsGameTools(this.room){
+  WindowsGameTools(this.room,{this.onDucking}){
     _channel.setMethodCallHandler(_action);
     room.addListener(sync);
     sync();
   }
   final VoiceRoomController room;
+  final VoidCallback? onDucking;
+  bool _checkedDucking=false;
   static const _channel=MethodChannel('tuomeng/call_tools');
   static final issue=ValueNotifier<String?>(null);
   static bool recordingKey=false;
@@ -33,12 +35,26 @@ class WindowsGameTools {
   }
 
   void sync(){
+    if(_disposed) return;
+    if(!_checkedDucking && onDucking!=null && room.isInRoom && room.connectionPhase==RoomConnectionPhase.connected){
+      _checkedDucking=true;
+      unawaited(_checkDucking());
+    }
     final settings=room.settings;
     final keys=room.isInRoom && settings.callHotkeys && room.connectionPhase==RoomConnectionPhase.connected;
     final data=(keys,settings.gameHudPassthrough,caption(room),room.callGeneration);
-    if (_disposed || data==_sent) return;
+    if (data==_sent) return;
     _sent=data;
     unawaited(_send(data));
+  }
+
+  Future<void> _checkDucking()async{
+    try{
+      final enabled=await _channel.invokeMethod<bool>('ducking');
+      if(!_disposed&&room.isInRoom&&enabled==true) onDucking?.call();
+    }on Exception{
+      // Previous runners do not expose the Windows communication preference.
+    }
   }
 
   Future<void> _send((bool,bool,String,int) data) async {
@@ -61,7 +77,9 @@ class WindowsGameTools {
   Future<void> _action(MethodCall call) async {
     if(_disposed || call.method!='action'|| !room.isInRoom || room.isBusy ||
         room.connectionPhase!=RoomConnectionPhase.connected ||
-        !room.settings.callHotkeys || recordingKey || _sent?.$4!=room.callGeneration) return;
+        !room.settings.callHotkeys || recordingKey || _sent?.$4!=room.callGeneration) {
+      return;
+    }
     switch(call.arguments){
       case 0:
         if(!room.isHostMuted && !room.isDeafened) await room.toggleMute();

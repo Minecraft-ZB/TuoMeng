@@ -98,7 +98,9 @@ extension ChatTransfer on TuoMengApiClient {
           reply = await _chatReply(response);
         } catch (e) {
           if ((e is! TimeoutException && e is! http.ClientException && e is! SocketException) ||
-              ++attempts > 4) rethrow;
+              ++attempts > 4) {
+            rethrow;
+          }
           await Future<void>.delayed(Duration(milliseconds: 160 << attempts));
           continue;
         }

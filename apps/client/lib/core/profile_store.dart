@@ -24,6 +24,7 @@ class UserProfileSettings {
     this.listeningLevels = const {},
     this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
+    this.pttModifiers=0,
     this.voiceSensitivity = 50,
     this.gameHud = false,
     this.gameHudPassthrough = true,
@@ -56,6 +57,7 @@ class UserProfileSettings {
   final Map<String, double> listeningLevels;
   final VoiceQuality voiceQuality;
   final int pttVirtualKeyCode;
+  final int pttModifiers;
   final int voiceSensitivity;
   final bool gameHud,gameHudPassthrough,callHotkeys;
   final int pttReleaseDelayMs;
@@ -75,7 +77,7 @@ class UserProfileSettings {
   final int dismissedUpdateBuild;
 
   PttKeyBinding get pttKeyBinding =>
-      PttKeyBinding.fromVirtualKeyCode(pttVirtualKeyCode);
+      PttKeyBinding.fromVirtualKeyCode(pttVirtualKeyCode,modifiers:pttModifiers);
 
   UserProfileSettings copyWith({
     String? clientId,
@@ -89,6 +91,7 @@ class UserProfileSettings {
     Map<String,double>? listeningLevels,
     VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
+    int? pttModifiers,
     int? voiceSensitivity,
     bool? gameHud, bool? gameHudPassthrough, bool? callHotkeys,
     int? pttReleaseDelayMs,
@@ -119,6 +122,7 @@ class UserProfileSettings {
       listeningLevels: listeningLevels ?? this.listeningLevels,
       voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
+      pttModifiers:pttModifiers??this.pttModifiers,
       voiceSensitivity:(voiceSensitivity??this.voiceSensitivity).clamp(0,100),
       gameHud:gameHud??this.gameHud,
       gameHudPassthrough:gameHudPassthrough??this.gameHudPassthrough,
@@ -157,6 +161,7 @@ class UserProfileSettings {
         'listeningLevels': listeningLevels,
         'voiceQuality': voiceQuality.name,
         'pttVirtualKeyCode': pttVirtualKeyCode,
+        'pttModifiers':pttModifiers,
         'voiceSensitivity':voiceSensitivity,
         'gameHud':gameHud,
         'gameHudPassthrough':gameHudPassthrough,
@@ -208,6 +213,7 @@ class UserProfileSettings {
       gameHud:json['gameHud']==true,
       gameHudPassthrough:json['gameHudPassthrough']!=false,
       callHotkeys:json['callHotkeys']==true,
+      pttModifiers:json['pttModifiers'] is int ? (json['pttModifiers'] as int).clamp(0,7):0,
       pttVirtualKeyCode: (json['pttVirtualKeyCode'] as num?)?.toInt() ??
           PttKeyBinding.defaultBinding.virtualKeyCode,
       pttReleaseDelayMs:

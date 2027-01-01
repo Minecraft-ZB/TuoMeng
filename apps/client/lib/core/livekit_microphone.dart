@@ -231,15 +231,19 @@ class LiveKitMicrophone {
   }) {
     if (_closed) return Future<void>.value();
     final revision = ++_revision;
+    final releaseRecorder = !enabled && forceRestart && !_windows;
     _requested = enabled;
     _applying = true;
     // 不能等正在打开的设备返回后才静音。待替换的流在交接完成前也一直禁用。
     if (!enabled) _track?.mediaStreamTrack.enabled = false;
     final result = _tail.then((_) async {
-      if (revision != _revision) return;
+      // A route change or a fast resume can queue another request before the
+      // interruption reaches the head of this queue. It must not cancel the
+      // recorder release: the next enable must reopen a fresh input.
+      if (_closed || (revision != _revision && !releaseRecorder)) return;
       if (!enabled) {
         final pub = participant.getTrackPublicationBySource(lk.TrackSource.microphone);
-        if (forceRestart && !_windows && pub != null) {
+        if (releaseRecorder && pub != null) {
           // A hard system interruption must relinquish the recorder even
           // when an already manually muted publication is still capturing.
           // Recreate only on a later policy-approved enable.

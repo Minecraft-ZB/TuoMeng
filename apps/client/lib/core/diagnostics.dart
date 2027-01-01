@@ -253,7 +253,9 @@ class Diagnostics extends ChangeNotifier {
     if (!_enabled || _disposed || !_kinds.contains(kind)) return;
     if (kind == 'api.request' && level == 'info' && data['method'] == 'GET' &&
         ((data['status'] as num?) ?? 500) < 400 &&
-        ((data['durationMs'] as num?) ?? 0) < 500) return;
+        ((data['durationMs'] as num?) ?? 0) < 500) {
+      return;
+    }
     final seq = ++_seq;
     final entry = <String, dynamic>{
       'id': '${_boot}_$seq',

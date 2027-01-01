@@ -1,0 +1,38 @@
+# Opt-in overlay only. Keep this IP:443 distinct from the web/WSS listener.
+# See docs/self-host-guangzhou.md. No password or certificate data in Compose.
+services:
+  livekit:
+    environment:
+      LIVEKIT_CONFIG: |
+        port: 7880
+        rtc:
+          tcp_port: 7881
+          udp_port: 7882
+          use_external_ip: ${LIVEKIT_USE_EXTERNAL_IP:-true}
+        room:
+          empty_timeout: 300
+          departure_timeout: 60
+          max_participants: ${MAX_MEMBERS_PER_ROOM:-20}
+        logging:
+          level: info
+          pion_level: warn
+        turn:
+          enabled: true
+          tls_port: 443
+          udp_port: 0
+          external_tls: false
+          domain: "${LIVEKIT_TURN_DOMAIN:?Set the dedicated TURN certificate DNS name}"
+          cert_file: /etc/turn-tls/fullchain.pem
+          key_file: /etc/turn-tls/privkey.pem
+    ports:
+      - target: 443
+        published: "443"
+        protocol: tcp
+        host_ip: "${LIVEKIT_TURN_BIND_IP:?Set the separate TURN listener IPv4 address}"
+    volumes:
+      - type: bind
+        source: "${LIVEKIT_TURN_CERT_DIR:?Set the TLS keypair directory}"
+        target: /etc/turn-tls
+        read_only: true
+        bind:
+          create_host_path: false

@@ -85,9 +85,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
       final changedAccount = scope != null && _signedAccount != null;
       _signedAccount = scope;
       final order=_order=ServerOrder(scope??'guest');
-      if(scope!=null)unawaited(order.load().then((_){
+      if(scope!=null) {
+        unawaited(order.load().then((_){
         if(mounted && identical(order,_order))setState((){});
       }));
+      }
       _chats.clear();
       _browsing = !changedAccount && lobby.pendingCode == null ? null : '';
     }
@@ -196,12 +198,14 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     final host = invite.serverUrl;
     if (host == null && !lobby.ready) return message('首次使用请粘贴好友分享的完整邀请链接');
     if (host != null && !lobby.acceptsHost(host)) {
-      if (lobby.fixedService) return message('邀请来自其他服务，请向好友确认');
+      if (Uri.tryParse(host)?.scheme!='https') return message('请向好友索取 HTTPS 邀请链接');
       _showingLink = true;
-      final ok = await _confirm('使用好友的服务？', '将连接到 $host。只接受可信好友的邀请。', '确认连接');
+      final ok = await _confirm('使用好友的服务？', '将连接到 $host。\n\n此服务与当前服务的账号和聊天分开，请核对完整地址。不要在其他服务输入原账号的恢复码和内测码。', '我信任此服务');
       _showingLink = false;
       if (ok && mounted) {
-        await lobby.selectService(host, code: invite.inviteCode);
+        _betaCode.clear();
+        _nickname.clear();
+        await lobby.selectService(host, code: invite.inviteCode, confirmed:true);
       }
     } else if (!lobby.ready && host != null) {
       lobby.pendingCode = invite.inviteCode;
@@ -437,7 +441,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ));
         if(!mounted || remove==null)return;
         if(!await _confirm(remove=='others'?'退出其他所有设备？':'退出这台设备？',
-            '这会结束该账号当前的语音，并使未使用的恢复码失效。本机保留登录。','确认退出'))return;
+            '这会结束该账号当前的语音，并使未使用的恢复码失效。本机保留登录。','确认退出')) {
+          return;
+        }
       } catch(e){
         if(mounted)ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content:Text('设备列表暂时无法更新，请稍后重试')));
         return;
@@ -522,15 +528,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   }
 
   Future<void> _settings() async {
-    final controller = room;
-    controller.showAudioSettings(true);
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) =>
             SettingsPage(controller: room, updateService: widget.updateService),
       ),
     );
-    controller.showAudioSettings(false);
   }
 
   @override

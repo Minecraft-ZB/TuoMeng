@@ -153,6 +153,17 @@ class GameTools final {
         &flutter::StandardMethodCodec::GetInstance());
     channel_->SetMethodCallHandler([this](const flutter::MethodCall<Value>& call,
         std::unique_ptr<flutter::MethodResult<Value>> result) {
+      if (call.method_name() == "ducking") {
+        DWORD preference = 1;
+        DWORD bytes = sizeof(preference);
+        const LSTATUS status = ::RegGetValueW(HKEY_CURRENT_USER,
+            L"Software\\Microsoft\\Multimedia\\Audio", L"UserDuckingPreference",
+            RRF_RT_REG_DWORD, nullptr, &preference, &bytes);
+        // Windows attenuates other sound by default if no value was set.
+        result->Success(Value(status == ERROR_FILE_NOT_FOUND ||
+                              (status == ERROR_SUCCESS && preference < 3)));
+        return;
+      }
       if (call.method_name() != "update") return result->NotImplemented();
       const auto* args = std::get_if<Map>(call.arguments());
       if (!args) return result->Error("INVALID", "Invalid call tools settings");

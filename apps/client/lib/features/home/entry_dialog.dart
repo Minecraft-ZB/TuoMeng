@@ -5,6 +5,7 @@ import '../dream_ui.dart';
 
 class EntryDialog extends StatefulWidget {
   const EntryDialog({
+    super.key,
     required this.action,
     required this.submit,
     required this.label,

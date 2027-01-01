@@ -974,15 +974,12 @@ void main() {
       await tester.tap(find.text('设备'));
       await tester.pumpAndSettle();
 
-      // Only explicit device selection or a voice call may start Windows audio.
-      final load = find.text('加载设备');
-      await tester.ensureVisible(load);
+      // Opening audio settings lists devices. Merely starting the app still
+      // must not trigger a Windows audio session (covered above).
+      await tester.ensureVisible(find.byTooltip('刷新设备列表'));
       await tester.pumpAndSettle();
       expect(find.textContaining('影响所有通话软件'), findsOneWidget);
       expect(find.text('打开 Windows 通信设置'), findsOneWidget);
-      expect(bridge.deviceQueries, 0);
-      await tester.tap(load);
-      await tester.pumpAndSettle();
       expect(bridge.deviceQueries, 1);
       expect(roomController.inputDevices.single.label, '测试麦克风');
       expect(roomController.outputDevices.single.label, '测试扬声器');

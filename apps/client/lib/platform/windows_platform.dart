@@ -385,8 +385,8 @@ class WindowsPlatformBridge extends PlatformBridge
       return;
     }
     try {
-      final rawState = _keyStateReader(_pttBinding.virtualKeyCode);
-      final isPressed = !WindowsGameTools.recordingKey && (rawState & 0x8000) != 0;
+      final isPressed = !WindowsGameTools.recordingKey &&
+          _pttBinding.matches((key)=>(_keyStateReader(key)&0x8000)!=0);
       if (isPressed != _pttLastPressed) {
         _pttLastPressed = isPressed;
         _pttController.add(

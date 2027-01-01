@@ -521,6 +521,18 @@ test('HTTP automatic moves are conditional on the original active voice seat and
   assert.equal((await post('sessions/renew', {}, moved.body.sessionToken)).status, 200);
 });
 
+test('only a route probe receives the configured service address, never a forwarded host', async t => {
+  const server = await startTestServer({ publicBaseUrl: 'https://203.0.113.41/team' });
+  t.after(() => server.close());
+  const normal = await jsonRequest(server.baseUrl, 'GET', '/api/v1/auth/options');
+  assert.equal(normal.headers.get('X-TuoMeng-Gateway'), null);
+  const probe = await jsonRequest(server.baseUrl, 'GET', '/api/v1/auth/options', {
+    headers: { 'X-TuoMeng-Route': '1', 'X-Forwarded-Host': 'other.example' },
+  });
+  assert.equal(probe.headers.get('X-TuoMeng-Gateway'), '203.0.113.41');
+  assert.deepEqual(probe.body, normal.body);
+});
+
 test('HTTP local lobby: nickname, private spaces, shared voice call, leave and sign out', async t => {
   const createSecret = crypto.randomUUID();
   const server = await startTestServer({ roomCreateSecret: createSecret, publicBaseUrl: 'https://voice.example.org' });

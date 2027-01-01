@@ -86,7 +86,7 @@ class SettingsPage extends StatelessWidget {
           children: sections,
         );
 
-        return _SettingsShell(pages:[
+        return _SettingsShell(controller:controller,pages:[
                       page('voice', [
                         // 1. 语音输入模式与 Windows 全局 PTT
                         _SectionCard(
@@ -305,7 +305,7 @@ class SettingsPage extends StatelessWidget {
                           trailing: windows && controller.audioDevices.isEmpty
                               ? TextButton(
                                   onPressed: controller.refreshAudioDevices,
-                                  child: const Text('加载设备'),
+                                  child: const Text('刷新设备'),
                                 )
                               : IconButton(
                                   tooltip: '刷新设备列表',
@@ -325,7 +325,7 @@ class SettingsPage extends StatelessWidget {
                                 const SizedBox(height: 10),
                                 Text(
                                   controller.audioDevices.isEmpty
-                                      ? '点「加载设备」查看可用的麦克风、耳机和音箱。'
+                                      ? '未找到可用设备，请检查连接后点「刷新设备」。'
                                       : '选「跟随系统」后，托梦会随 Windows 的默认设备一起切换。',
                                   style: const TextStyle(
                                     color: starlight,
@@ -706,7 +706,8 @@ class SettingsPage extends StatelessWidget {
 }
 
 class _SettingsShell extends StatefulWidget {
-  const _SettingsShell({required this.pages});
+  const _SettingsShell({required this.pages,required this.controller});
+  final VoiceRoomController controller;
   final List<Widget> pages;
   @override State<_SettingsShell> createState()=>_SettingsShellState();
 }
@@ -718,9 +719,11 @@ class _SettingsShellState extends State<_SettingsShell>{
   @override void initState(){
     super.initState();
     FocusManager.instance.addEarlyKeyEventHandler(_onEscape);
+    widget.controller.showAudioSettings(true);
   }
 
   @override void dispose(){
+    widget.controller.showAudioSettings(false);
     FocusManager.instance.removeEarlyKeyEventHandler(_onEscape);
     super.dispose();
   }

@@ -39,12 +39,21 @@ class _TuoMengAppState extends State<TuoMengApp> {
   late final LobbyController lobby;
   DiagnosticObserver? _diagnostics;
   WindowsGameTools? _gameTools;
+  final _messenger=GlobalKey<ScaffoldMessengerState>();
 
   @override
   void initState() {
     super.initState();
     lobby = LobbyController(widget.roomController, vault: widget.vault);
-    if (Platform.isWindows) _gameTools = WindowsGameTools(widget.roomController);
+    if (Platform.isWindows) {
+      _gameTools=WindowsGameTools(widget.roomController,onDucking:(){
+        _messenger.currentState?.showSnackBar(const SnackBar(
+          content:Text('Windows 可能会调低游戏和直播声音。若想保持原音量，请打开控制面板 → 声音 → 通信，选择“不执行任何操作”。'),
+          duration:Duration(seconds:9),
+          showCloseIcon:true,
+        ));
+      });
+    }
     if (Diagnostics.instance != null) {
       _diagnostics = DiagnosticObserver(widget.roomController, widget.updateService);
     }
@@ -72,6 +81,7 @@ class _TuoMengAppState extends State<TuoMengApp> {
   Widget build(BuildContext context) {
     return MaterialApp(
       title: '托梦',
+      scaffoldMessengerKey:_messenger,
       debugShowCheckedModeBanner: false,
       theme: dreamTheme(),
       builder: (context, child) => Platform.isWindows

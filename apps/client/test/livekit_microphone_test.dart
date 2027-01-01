@@ -449,6 +449,24 @@ void main() {
     expect(sender.reads, 4);
   });
 
+  test('quick focus gain or route refresh cannot cancel recorder release', () async {
+    mic = LiveKitMicrophone(local, windows: false, publisher: () => peer);
+    await mic.apply(true, before);
+    await Future.wait([
+      mic.apply(false, before, forceRestart: true),
+      mic.apply(true, before),
+    ]);
+    expect(stopped, contains('mic-1'));
+    expect(captures, hasLength(2));
+    await Future.wait([
+      mic.apply(false, before, forceRestart: true),
+      mic.apply(false, before),
+    ]);
+    expect(local.publication, isNull);
+    expect(stopped, contains('mic-2'));
+    expect(captures, hasLength(2));
+  });
+
   test('only a hard interruption relinquishes an already muted recorder', () async {
     var allowed = true;
     mic = LiveKitMicrophone(local, windows: false, publisher: () => peer, canEnable: () => allowed);

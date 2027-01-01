@@ -351,7 +351,9 @@ class RealLiveKitAdapter
     );
     final recovery = _directRecovery = DirectRecovery(() async {
       if (_generation != generation || _intentionalDisconnect ||
-          _room?.connectionState != lk.ConnectionState.connected) return null;
+          _room?.connectionState != lk.ConnectionState.connected) {
+        return null;
+      }
       final route = await directNetwork.forVoice(url);
       if (route == null) return null;
       final clock = Stopwatch()..start();
@@ -795,7 +797,9 @@ class RealLiveKitAdapter
         final track = pub.track;
         if (track is lk.RemoteAudioTrack) {
           if (previous != null && previous[id] == _lastVolumes[id] &&
-              _volumeApplied[track.mediaStreamTrack] != null) continue;
+              _volumeApplied[track.mediaStreamTrack] != null) {
+            continue;
+          }
           await applySingleRemoteTrackVolume(participant.identity, track);
         }
       }

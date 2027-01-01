@@ -115,7 +115,9 @@ class _ChannelChatState extends State<ChannelChat> {
       if(mounted && identical(owner,_images) && _editable && !_sending && !_reading){
         try{_stage(files);return;}catch(e){error(e);}
       }
-      for(final file in files)unawaited(file.release());
+      for(final file in files) {
+        unawaited(file.release());
+      }
     },onError:error);
   }
   bool _queued=false;
@@ -600,7 +602,7 @@ class _ChannelChatState extends State<ChannelChat> {
       return;
     }
     if(action=='mention'){
-      final v=_text.text+'@${widget.authors[m.author]?.name??m.name} ';
+      final v='${_text.text}@${widget.authors[m.author]?.name??m.name} ';
       _text.value=TextEditingValue(text:v,selection:TextSelection.collapsed(offset:v.length));
       _focus.requestFocus();
       return;

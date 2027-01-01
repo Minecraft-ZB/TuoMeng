@@ -19,10 +19,14 @@ class WindowsShell {
   void acceptLink(Object? value) {
     if (value is! String || value.length > 4096 ||
         !value.startsWith('tuomeng://join?') ||
-        value.contains(RegExp(r'[\x00-\x1f"]'))) return;
+        value.contains(RegExp(r'[\x00-\x1f"]'))) {
+      return;
+    }
     final uri = Uri.tryParse(value);
     if (uri == null || uri.host != 'join' || uri.userInfo.isNotEmpty ||
-        uri.hasPort || uri.path.isNotEmpty || !uri.queryParameters.containsKey('code')) return;
+        uri.hasPort || uri.path.isNotEmpty || !uri.queryParameters.containsKey('code')) {
+      return;
+    }
     invite.value = value;
   }
 

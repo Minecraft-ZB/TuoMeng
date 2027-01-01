@@ -15,6 +15,7 @@ const _peopleSub = TextStyle(
 
 class SpacePeople extends StatefulWidget {
   const SpacePeople({
+    super.key,
     required this.client,
     required this.data,
     required this.busy,

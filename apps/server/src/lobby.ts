@@ -1,4 +1,5 @@
 import { SpaceEvents } from './space-events.js';
+import { VoiceGateway } from './voice-gateway.js';
 import { bindVoicePersistence } from './voice-persistence.js';
 import { Monitor } from './monitor.js';
 import type { LiveKitGateway } from './livekit.js';
@@ -33,6 +34,7 @@ function loginPage(res: http.ServerResponse, success: boolean): void {
 }
 
 export class Lobby {
+  private readonly gateway: VoiceGateway;
   private readonly db: DatabaseSync;
   private readonly events = new SpaceEvents();
   private readonly uploadCleanup: NodeJS.Timeout;
@@ -46,6 +48,7 @@ export class Lobby {
   readonly monitor: Monitor;
 
   constructor(private readonly config: ServerConfig, private readonly rooms: RoomService, livekit: LiveKitGateway, now?: () => number) {
+    this.gateway = new VoiceGateway(config.publicBaseUrl);
     if (config.identityDb !== ':memory:') mkdirSync(dirname(config.identityDb), { recursive: true });
     this.db = new DatabaseSync(config.identityDb);
     this.db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL;');
@@ -96,6 +99,10 @@ export class Lobby {
     const local = this.config.providers.length === 0 &&
       (this.config.devMode || Boolean(this.config.betaPasscode));
     if (req.method === 'GET' && path === '/auth/options') {
+      if (req.headers['x-tuomeng-route'] === '1') {
+        const address = await this.gateway.get();
+        if (address) res.setHeader('X-TuoMeng-Gateway', address);
+      }
       return sendJson(res, 200, {
         service: 'tuomeng-server', providers: this.config.providers.map(p => p.name),
         ...(this.config.publicBaseUrl ? { inviteBaseUrl: this.config.publicBaseUrl } : {}),

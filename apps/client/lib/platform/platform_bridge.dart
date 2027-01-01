@@ -193,10 +193,22 @@ class PttKeyBinding {
   const PttKeyBinding({
     required this.virtualKeyCode,
     required this.displayName,
+    this.modifiers=0,
   });
 
   final int virtualKeyCode;
   final String displayName;
+  static const ctrl=1, shift=2, alt=4;
+  final int modifiers;
+
+  bool get conflictsWithCallShortcut => modifiers==(ctrl|shift) &&
+    const {0x4d,0x44,0x4f,0x4c}.contains(virtualKeyCode);
+
+  bool matches(bool Function(int vk) isDown) =>
+    isDown(virtualKeyCode) &&
+    (modifiers&ctrl==0||isDown(0x11)) &&
+    (modifiers&shift==0||isDown(0x10)) &&
+    (modifiers&alt==0||isDown(0x12));
 
   /// 常见游戏开黑 PTT 热键预设（键盘 + 鼠标侧键）。
   static const List<PttKeyBinding> presets = <PttKeyBinding>[
@@ -216,7 +228,18 @@ class PttKeyBinding {
     displayName: 'V 键',
   );
 
-  static PttKeyBinding fromVirtualKeyCode(int vkCode) {
+  static PttKeyBinding fromVirtualKeyCode(int vkCode,{int modifiers=0}) {
+    modifiers&=ctrl|shift|alt;
+    if(modifiers!=0){
+      final key=fromVirtualKeyCode(vkCode);
+      return PttKeyBinding(virtualKeyCode:vkCode,modifiers:modifiers,
+        displayName:[
+          if(modifiers&ctrl!=0)'Ctrl',
+          if(modifiers&shift!=0)'Shift',
+          if(modifiers&alt!=0)'Alt',
+          key.displayName,
+        ].join(' + '));
+    }
     for (final preset in presets) {
       if (preset.virtualKeyCode == vkCode) {
         return preset;

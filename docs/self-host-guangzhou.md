@@ -284,3 +284,37 @@ node packaging/updates/verify-manifest.mjs \
    docker compose logs --tail=100 tuomeng-server
    docker compose logs --tail=100 livekit
    ```
+
+### 8. 可选的 TURN/TLS 备用语音通道
+
+普通网络优先用原有的语音连接。如果玩家所在的网络挡住了 UDP 和 7881 端口，LiveKit 可以提供一条加密的 443 中继线路。这个选项默认关闭。客户端通过原有的 LiveKit 会话获取短期中继凭证，无需手填地址和密码。
+
+本例由 LiveKit 直接处理 TLS。需要另一个能独占 443/TCP 的本机 IPv4 地址，以及专用域名和匹配的受信任证书。只加一个指向原本服务器的域名无法解决端口占用。如果已有网页服务监听所有地址的 443，请先规划独立入口，勿直接覆盖网页、更新或语音信令入口。普通 HTTP 反代无法转发这条连接。
+
+1. 保留原部署配置。将专用域名解析到独立公网入口，让它的 443/TCP 到达准备好的本机地址。为该域名签发证书。将完整证书链 `fullchain.pem` 和对应 `privkey.pem` 放进仅管理员和 LiveKit 可读的独立目录，避免挂载整个证书仓库或放入 Git。
+2. 给现有部署环境添加以下三个值。下例均为文档示例，实际部署时换成自己的域名、可绑定的本机地址以及上述目录的绝对路径。
+
+   ```dotenv
+   LIVEKIT_TURN_DOMAIN=turn.example.com
+   LIVEKIT_TURN_BIND_IP=192.0.2.20
+   LIVEKIT_TURN_CERT_DIR=/etc/tuomeng/turn-tls
+   ```
+
+3. 在仓库根目录检查组合后的配置。需要保留原先使用的项目名、部署环境和已有的生产覆盖文件。下列命令适用于只用基础模板的部署。第二条会重建语音容器，应安排在无人通话时执行。
+
+   ```bash
+   docker compose --env-file /opt/tuomeng/.env -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.turn.yml config --quiet
+   docker compose --env-file /opt/tuomeng/.env -f deploy/docker/docker-compose.yml -f deploy/docker/docker-compose.turn.yml up -d --no-deps livekit
+   ```
+
+4. 从服务外部用下列命令确认域名、证书链和握手。证书换新后要重启或重建 LiveKit 以加载新证书。再在限制 UDP 和 7881 的测试网络中使用两个账号通话，确认实际选用的连接类型为 `relay`，并检查双向语音。如果只验证了 TLS 握手，仍无法确认媒体已通过中继。
+
+   ```bash
+   openssl s_client -brief -verify_return_error -verify_hostname turn.example.com -connect turn.example.com:443 -servername turn.example.com </dev/null
+   ```
+
+5. 回退时去掉 `-f deploy/docker/docker-compose.turn.yml`，以原部署参数重建 `livekit`。基础模板和原有的 7880、7881、7882 端口均保留。
+
+本地回归可运行 `node scripts/test-turn-relay.mjs`。测试使用已缓存的 LiveKit 镜像和带 OpenSSL 的 Flutter 构建镜像，在禁用外部网络的临时容器里检查端口、原有配置和真实 TLS 握手。参数可指定另一份已缓存且含 `sh` 和 `openssl` 的工具镜像。测试不会发布主机端口。
+
+详细配置见 [LiveKit 自托管说明](https://docs.livekit.io/transport/self-hosting/deployment/) 和 [本项目所用的 LiveKit 1.8.4 配置样例](https://github.com/livekit/livekit/blob/v1.8.4/config-sample.yaml)。

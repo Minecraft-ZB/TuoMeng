@@ -631,7 +631,7 @@ class VoiceRoomController extends ChangeNotifier {
   Future<bool> openSystemAppSettings() => _bridge.openAppSettings();
 
   void showAudioSettings(bool visible) {
-    if (_disposed || _windowsAudio == null) return;
+    if (_disposed || _bridge.platformName!='windows' || _settingsVisible==visible) return;
     _settingsVisible = visible;
     _watchDevices();
     if (visible) unawaited(refreshAudioDevices());
@@ -1355,9 +1355,19 @@ class VoiceRoomController extends ChangeNotifier {
   /// 配置 Windows 全局 PTT 热键与松手延尾。
   Future<void> setPttBinding(PttKeyBinding binding) async {
     if (!supportsPushToTalk) return;
-    _settings = _settings.copyWith(pttVirtualKeyCode: binding.virtualKeyCode);
-    await _profileStore.save(_settings);
+    if(_policy.inputMode==VoiceInputMode.ptt){
+      _pttReleaseTimer?.cancel();
+      _pttDown=false;
+      _policy.setPttTransmitting(false);
+      _syncMicFeedback();
+    }
+    _settings = _settings.copyWith(pttVirtualKeyCode: binding.virtualKeyCode,pttModifiers:binding.modifiers);
     await _configureGlobalPttIfSupported();
+    if(isInRoom&&_policy.inputMode==VoiceInputMode.ptt){
+      await _applyMicPolicyToLiveKit();
+      await _broadcastLocalState();
+    }
+    await _profileStore.save(_settings);
     _safeNotify();
   }
 

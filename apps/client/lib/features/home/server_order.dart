@@ -23,7 +23,7 @@ class ServerOrder{
   List<Space> ordered(List<Space> spaces){
     final available={for (final s in spaces)s.id:s};
     final ordered=<Space>[
-      for(final id in _ids) if(available.remove(id) case final space?) space,
+      for(final id in _ids) ?available.remove(id),
       ...available.values,
     ];
     final entries=groups(ordered);

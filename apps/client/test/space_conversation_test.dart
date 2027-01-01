@@ -136,6 +136,37 @@ class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
 }
 
 void main() {
+  testWidgets('phone composer and history stay usable with portrait and landscape keyboards',(t)async{
+    t.view.devicePixelRatio=1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    addTearDown(t.view.resetViewInsets);
+    t.view.physicalSize=const Size(360,780);
+    await t.pumpWidget(MaterialApp(home:Scaffold(body:SpacePanelView(
+      client:_Chat(),current:'default',initialChannel:'chat',call:_Call()..roster(),
+      dock:(_)=>const SizedBox(height:48),
+    ))));
+    await t.pumpAndSettle();
+    final input=find.byKey(const Key('chat_input_field'));
+    final history=find.byKey(const Key('channel_history'));
+    expect(t.getSize(history).height,greaterThanOrEqualTo(780*.75));
+    await t.enterText(input,'切换方向时保留的草稿');
+    for(final (size,insets,minHeight) in [
+      (const Size(360,780),310.0,230.0),
+      (const Size(844,390),195.0,90.0),
+      (const Size(740,360),208.0,55.0)
+    ]){
+      t.view.physicalSize=size;
+      t.view.viewInsets=FakeViewPadding(bottom:insets);
+      await t.pumpAndSettle();
+      expect(t.takeException(),isNull);
+      expect(t.getSize(history).height,greaterThanOrEqualTo(minHeight));
+      expect(input.hitTestable(),findsOneWidget);
+      expect(find.text('切换方向时保留的草稿'),findsOneWidget);
+      expect(t.getRect(input).bottom,lessThanOrEqualTo(size.height-insets));
+    }
+  });
+
   testWidgets('missing ping explains compatibility until a report arrives', (
     t,
   ) async {

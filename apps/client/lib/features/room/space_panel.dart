@@ -1221,7 +1221,8 @@ class _SpacePanelState extends State<SpacePanelView> {
     final showRoster = !drawerRoster && !_hideRoster;
     final compact = narrow || box.maxHeight < 374;
     final short = box.maxHeight < 265 || landscapePhone;
-    final tiny = box.maxHeight < 190;
+    final textOpen=data!=null && _channel(data,_selected)?.isText==true;
+    final tiny = box.maxHeight < (textOpen?245:190);
     final left = (box.maxWidth * .207).clamp(240.0, 276.0);
     final right = (box.maxWidth * .202).clamp(219.0, 255.0);
     final roster = data == null
@@ -1317,8 +1318,8 @@ class _SpacePanelState extends State<SpacePanelView> {
             ],
           ),
         ),
-        if (compact && widget.dock != null && box.maxHeight >= 126)
-          CompactChatVoiceBar(active: data!=null && _channel(data,_selected)?.isText==true,child:widget.dock!(true)),
+        if (compact && widget.dock != null && box.maxHeight >= 126 && !(tiny && textOpen))
+          CompactChatVoiceBar(active:textOpen,child:widget.dock!(true)),
       ],
     );
     return CallbackShortcuts(
