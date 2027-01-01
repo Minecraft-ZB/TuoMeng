@@ -18,6 +18,9 @@ class VoiceChannel {
   VoiceChannel(SpaceJson d)
     : id = d['id'] as String,
       name = d['name'] as String,
+      unread = d['unread'] as int?,
+      latestMessageId = d['latestMessageId'] as int?,
+      latestMentionId = (d['latestMentionId'] as int?)??0,
       people = (d['voiceCount'] as int?) ?? 0,
       isDefault = d['isDefault'] == true,
       kind = d['kind'] as String? ?? 'voice',
@@ -31,6 +34,9 @@ class VoiceChannel {
       writeRoles = _names(d['writeRoles']);
   final String id, name;
   final int people;
+  final int? unread;
+  final int? latestMessageId;
+  final int latestMentionId;
   final bool isDefault;
   final bool locked, unlocked, allowed, canWrite;
   final String kind, access, writeAccess;
@@ -176,11 +182,12 @@ class HistoryPage {
           .toList(),
       changes=(d['changes'] as List? ?? const []).cast<SpaceJson>().map(SpaceMessage.new).toList(),
       revision=d['revision'] as int?,
+      moreChanges = d['moreChanges'] == true,
       more = d['hasMore'] == true,
       textMuted = d['textMuted'] == true;
   final List<SpaceMessage> messages,changes;
   final int? revision;
-  final bool more, textMuted;
+  final bool more, moreChanges, textMuted;
 }
 
 /// Bound to the logged-in account and space. Never expose the token to a
@@ -269,6 +276,9 @@ class SpaceClient {
       'channelId': ?channelId,
     }),
   );
+  Future<void> markRead(String channel, int cursor) async {
+    await _call('${_channel(channel)}/seen', {'cursor':cursor});
+  }
   final _revisions=<String,int>{};
   Future<List<SpaceMessage>> search(String channel,String keyword) async =>
     HistoryPage(await _call('${_channel(channel)}/messages',{'search':keyword})).messages;

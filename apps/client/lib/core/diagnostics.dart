@@ -43,6 +43,16 @@ class Diagnostics extends ChangeNotifier {
     instance?.record(kind, data, level: level);
   }
 
+  static final _warnings = <String,DateTime>{};
+  static void issue(String reason,Object error) {
+    if (instance?.enabled!=true) return;
+    final now=DateTime.now();
+    final last=_warnings[reason];
+    if(last!=null && now.difference(last)<const Duration(minutes:1)) return;
+    _warnings[reason]=now;
+    event('app.error',{'phase':'failed','code':code(error),'reason':reason},level:'warn');
+  }
+
   static String code(Object? error) => _errorCode(error);
   static String operation(Uri uri) => _operation(uri.pathSegments);
   static String _digest(String s) =>

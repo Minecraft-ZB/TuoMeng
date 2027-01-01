@@ -3,12 +3,14 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../../core/chat_cache.dart';
 import '../../core/models.dart';
 import '../../core/room_controller.dart';
 import '../../core/space_client.dart';
 import '../dream_ui.dart';
 import '../space_join_id.dart';
 import 'channel_chat.dart';
+import 'channel_mentions.dart';
 import 'latency.dart';
 import 'voice_avatar.dart';
 import 'voice_dock.dart';
@@ -94,6 +96,26 @@ class _SpacePanelState extends State<SpacePanelView> {
   SpaceEvents? _events;
   StreamSubscription<String>? _signals;
   int _failedPolls = 0;
+  bool _refreshAgain = false;
+  Timer? _unreadDelay;
+  final _mentions = ChannelMentions();
+  (String,int)? _mentionNotice;
+  Timer? _mentionTimer;
+  void _notifyMention(VoiceChannel channel) {
+    // Always present the in-app banner. A system notification is an optional
+    // extra, and a slow or denied OS request must never block this UI.
+    _mentionNotice=(channel.id,channel.latestMentionId);
+    _mentionTimer?.cancel();
+    _mentionTimer=Timer(const Duration(seconds:7),_dismissMention);
+    final state=WidgetsBinding.instance.lifecycleState;
+    if (state!=null && state!=AppLifecycleState.resumed && state!=AppLifecycleState.detached) {
+      unawaited(sendSystemMention());
+    }
+  }
+  void _dismissMention(){
+    _mentionTimer?.cancel();
+    if(mounted)setState(()=>_mentionNotice=null);
+  }
   void _watch(){
     _signals?.cancel();
     _events?.dispose();
@@ -104,6 +126,14 @@ class _SpacePanelState extends State<SpacePanelView> {
       if(signal=='ready' || signal=='space'){
         unawaited(_refresh());
         if(widget.call!=null)unawaited(widget.call!.refreshRoomState());
+      }
+      if (signal.startsWith('chat/')) {
+        // Mentions include the selected channel, even while minimized.
+        // Coalesce events without fetching any other channel's chat bodies.
+        _unreadDelay ??= Timer(const Duration(milliseconds:450),(){
+          _unreadDelay=null;
+          if(mounted) unawaited(_refresh());
+        });
       }
       if(signal=='offline'||signal=='ready')_schedule();
     });
@@ -138,6 +168,8 @@ class _SpacePanelState extends State<SpacePanelView> {
   void dispose() {
     HardwareKeyboard.instance.removeHandler(_searchShortcut);
     _searchField.dispose();
+    _unreadDelay?.cancel();
+    _mentionTimer?.cancel();
     if(_events!=null)widget.call?.setSpaceUpdates(false);
     _poll?.cancel();
     _signals?.cancel();
@@ -147,7 +179,18 @@ class _SpacePanelState extends State<SpacePanelView> {
 
   void _apply(SpaceDetail data, {String? preferred}) {
     _failedPolls=0;
+    final previous=_data;
+    if(previous!=null && previous.self==data.self){
+      for(final old in previous.channels.where((c)=>c.isText && c.allowed && c.unlocked)){
+        final next=_channel(data,old.id);
+        if(next==null || !next.isText || !next.allowed || !next.unlocked){
+          unawaited(ChatCache.clear(ChatCache.owner(client.service,data.self),space:client.id,
+            scope:client.imageScope(data.self,old.id)));
+        }
+      }
+    }
     if(data.events && _events==null)_watch();
+    final mentioned=_mentions.receive(client.id,data);
     final current =
         _channel(data, preferred ?? _selected) ??
         _channel(data, widget.current) ??
@@ -158,6 +201,7 @@ class _SpacePanelState extends State<SpacePanelView> {
         data.channels.firstOrNull;
     setState(() {
       _data = data;
+      if(mentioned!=null)_notifyMention(mentioned);
       _selected = current?.id;
       if (current != null) widget.onChat?.call(current.id);
       _problem = null;
@@ -165,7 +209,10 @@ class _SpacePanelState extends State<SpacePanelView> {
   }
 
   Future<void> _refresh() async {
-    if (_busy || _refreshing) return;
+    if (_busy || _refreshing) {
+      _refreshAgain = true;
+      return;
+    }
     _refreshing = true;
     final revision = _revision;
     final generation = widget.call?.callGeneration;
@@ -184,6 +231,12 @@ class _SpacePanelState extends State<SpacePanelView> {
       setState(() {
         _problem = spaceError(e);
         if (e is ApiException && [401, 403, 404].contains(e.statusCode)) {
+          final user=_data?.self;
+          if(user!=null && (e.statusCode==403 || e.statusCode==404)){
+            unawaited(ChatCache.clear(ChatCache.owner(client.service,user),space:client.id));
+          }
+          _mentions.clear();
+          _mentionNotice=null;
           _data = null;
           _selected = null;
           _frame.currentState?.closeDrawer();
@@ -199,6 +252,10 @@ class _SpacePanelState extends State<SpacePanelView> {
     } finally {
       _refreshing = false;
       _schedule();
+      if(_refreshAgain && mounted && !_busy) {
+        _refreshAgain=false;
+        scheduleMicrotask(() { if(mounted) unawaited(_refresh()); });
+      }
     }
   }
 
@@ -851,6 +908,12 @@ class _SpacePanelState extends State<SpacePanelView> {
                           ),
                         ),
                       ),
+                      if (usable && !selected && c.isText && (c.unread??0)>0)
+                        Padding(
+                          padding: const EdgeInsets.only(left: 6),
+                          child: Badge.count(key:ValueKey('unread_${c.id}'),count:c.unread!,maxCount:99,
+                            backgroundColor:voiceGreen,textColor:const Color(0xff122027)),
+                        ),
                       if (!usable || c.locked || c.access != 'member')
                         Padding(
                           padding: const EdgeInsets.only(left: 5),
@@ -1052,7 +1115,14 @@ class _SpacePanelState extends State<SpacePanelView> {
                     IconButton(
                       tooltip: '频道列表',
                       onPressed: () => _frame.currentState?.openDrawer(),
-                      icon: const Icon(Icons.menu_rounded),
+                      icon: Badge(
+                        key:const Key('channel_drawer_badge'),
+                        backgroundColor:dreamMint,
+                        isLabelVisible:data.channels.any((channel)=>channel.isText &&
+                            channel.id!=_selected && channel.allowed && channel.unlocked &&
+                            (channel.unread??0)>0),
+                        child:const Icon(Icons.menu_rounded),
+                      ),
                     ),
                   if (c != null && (!narrow || !short)) ...[
                     Icon(
@@ -1157,6 +1227,11 @@ class _SpacePanelState extends State<SpacePanelView> {
                   key: ValueKey((client.id, c.id)),
                   draftScope: client.imageScope(data.self, c.id),
                   events: _events,
+                  initialUnread: c.unread??0,
+                  markRead: c.unread==null ? null : (cursor) async {
+                    await client.markRead(c.id,cursor);
+                    if (mounted && (c.unread??0)>0) unawaited(_refresh());
+                  },
                   client: client,
                   channel: c.id,
                   self: data.self,
@@ -1236,6 +1311,8 @@ class _SpacePanelState extends State<SpacePanelView> {
           );
     final active = data == null ? null : _channel(data, widget.current);
     final sidebar = _channelPane(data, narrow: narrow, compact: compact);
+    final mention=data?.channels.where((c)=>
+        c.isText && c.allowed && c.unlocked && _mentionNotice==(c.id,c.latestMentionId)).firstOrNull;
     final content = Column(
       children: [
         if (_problem != null && !tiny)
@@ -1385,7 +1462,16 @@ class _SpacePanelState extends State<SpacePanelView> {
                 ),
               )
             : null,
-        body: SafeArea(child: content),
+        body: SafeArea(child:Stack(fit:StackFit.expand,children:[
+          content,
+          if(mention!=null)Positioned(
+            top:8,left:8,right:8,
+            child:Center(child:MentionNotice(channel:mention.name,onClose:_dismissMention,onOpen:(){
+              _dismissMention();
+              if(!_busy)_select(mention);
+            })),
+          ),
+        ])),
       ),
     );
   }

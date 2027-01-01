@@ -10,6 +10,7 @@ import '../../core/space_client.dart';
 import '../dream_ui.dart';
 import 'attachment_view.dart';
 import 'chat_paste.dart';
+import 'channel_mentions.dart';
 import 'message_text.dart';
 
 const _composerColor = Color(0xff33343e);
@@ -20,6 +21,8 @@ class ChannelChat extends StatefulWidget {
     super.key,
     this.draftScope,
     this.events,
+    this.markRead,
+    this.initialUnread = 0,
     required this.client,
     required this.channel,
     this.title = '频道聊天',
@@ -32,6 +35,8 @@ class ChannelChat extends StatefulWidget {
   final String? self, channelName;
   final String? draftScope;
   final SpaceEvents? events;
+  final Future<void> Function(int cursor)? markRead;
+  final int initialUnread;
   final Map<String, SpaceMember> authors;
   @override
   State<ChannelChat> createState() => _ChannelChatState();
@@ -43,10 +48,33 @@ class _ChannelChatState extends State<ChannelChat> {
   int _unread = 0;
   SpaceMessage? _reply;
   bool _away=false;
+  int _seen = 0;
+  int? _unreadStart;
+  Timer? _readDelay;
+  void _acknowledgeVisible() {
+    final cursor = _lastReceived;
+    final mark = widget.markRead;
+    if (mark==null || cursor==null || cursor<=_seen || _away || _denied) return;
+    _readDelay?.cancel();
+    _readDelay=Timer(const Duration(milliseconds:350),() async {
+      if(!mounted || _denied || _away) return;
+      final scope=_images;
+      try {
+        await mark(cursor);
+        if(mounted && identical(scope,_images) && cursor>_seen) _seen=cursor;
+      } on Exception {
+        // Failed receipts are retried with the next successful history read.
+        if(mounted && identical(scope,_images)) _refreshError='已读状态暂未同步';
+      }
+    });
+  }
   void _scrollChanged(){
     if(!mounted||!_scroll.hasClients)return;
     final away = _scroll.offset>100;
-    if(away!=_away)setState((){_away=away;if(!away)_unread=0;});
+    if (away!=_away) {
+      setState((){_away=away;if(!away)_unread=0;});
+      if(!away) _acknowledgeVisible();
+    }
   }
   DateTime? _nextPoll;
   void _storeDraft(ChannelChat source) {
@@ -159,6 +187,7 @@ class _ChannelChatState extends State<ChannelChat> {
 
   @override
   void dispose() {
+    _readDelay?.cancel();
     _timer?.cancel();
     _stopDrops();
     _signals?.cancel();
@@ -220,6 +249,11 @@ class _ChannelChatState extends State<ChannelChat> {
         if(!older && !initial && _away && m.author!=widget.self && !_messages.containsKey(m.id))_unread++;
         _messages[m.id] = m;
       }
+      if (initial && widget.initialUnread>0) {
+        _unreadStart=page.messages.reversed
+            .where((m)=>!m.deleted && m.author!=widget.self)
+            .take(widget.initialUnread).lastOrNull?.id;
+      }
       if (initial || older) _more = page.more;
       if (!older) {
         // Backfill can arrive after a newer poll. Only a forward poll can
@@ -236,6 +270,11 @@ class _ChannelChatState extends State<ChannelChat> {
         // A local send can arrive before another person's earlier message.
         // Only advance the cursor after an ordered server page.
         _lastReceived = page.messages.lastOrNull?.id ?? after;
+        if(page.moreChanges || (!initial && page.more && page.messages.isNotEmpty)){
+          _queued=true;
+        } else {
+          _acknowledgeVisible();
+        }
       }
       _refreshError = null;
       _misses = 0;
@@ -300,6 +339,9 @@ class _ChannelChatState extends State<ChannelChat> {
       _messages.clear();
       _dragRows = null;
       _dragPointer = null;
+      _readDelay?.cancel();
+      _seen = 0;
+      _unreadStart = null;
       _lastReceived = null;
       _denied = _more = _done = _muted = _older = _polling = false;
       _timer?.cancel();
@@ -602,7 +644,11 @@ class _ChannelChatState extends State<ChannelChat> {
       return;
     }
     if(action=='mention'){
-      final v='${_text.text}@${widget.authors[m.author]?.name??m.name} ';
+      final member=widget.authors[m.author];
+      if(member==null)return;
+      final tag=mentionTag(member,widget.authors.values);
+      final prefix=_text.text;
+      final v='$prefix${prefix.isNotEmpty&&!prefix.endsWith(' ')?' ':''}$tag ';
       _text.value=TextEditingValue(text:v,selection:TextSelection.collapsed(offset:v.length));
       _focus.requestFocus();
       return;
@@ -643,7 +689,7 @@ class _ChannelChatState extends State<ChannelChat> {
         content:SizedBox(width:420,child:ListView.builder(shrinkWrap:true,itemCount:matches.length,itemBuilder:(_,i){
           final m=matches[i];
           return ListTile(title:Text('${m.name} · ${_day(m.at)} ${_clock(m.at)}'),
-            subtitle:SelectableText(m.file?.name??m.text));
+            subtitle:SelectableText(m.file?.longMessage==true?m.text:m.file?.name??m.text));
         })),actions:[TextButton(onPressed:()=>Navigator.pop(d),child:const Text('完成'))]));
     }catch(e){if(mounted&&identical(scope,_images))setState(()=>_sendError=spaceError(e));}
   }
@@ -656,7 +702,7 @@ class _ChannelChatState extends State<ChannelChat> {
       constraints:const BoxConstraints(minWidth:140),
       onSelected:(s)=>_action(m,s),itemBuilder:(_)=>[
         if(_editable) const PopupMenuItem(value:'reply',child:Text('回复')),
-        if(_editable && !mine) const PopupMenuItem(value:'mention',child:Text('提及成员')),
+        if(_editable && !mine && widget.authors.containsKey(m.author)) const PopupMenuItem(value:'mention',child:Text('提及成员')),
         if(m.text.isNotEmpty && m.file==null) const PopupMenuItem(value:'copy',child:Text('复制文字')),
         if(mine && m.file==null && _editable)const PopupMenuItem(value:'edit',child:Text('编辑消息')),
         if(mine||me?.role=='admin'||me?.role=='owner') PopupMenuItem(value:'delete',child:Text(mine?'撤回消息':'删除消息')),
@@ -672,7 +718,7 @@ class _ChannelChatState extends State<ChannelChat> {
     // Keep consecutive posts separate selectable rows (including files). A
     // display name alone does not identify an author, even within one minute.
     final grouped =
-        sameDay &&
+        m.id!=_unreadStart && sameDay &&
         prev.author == m.author &&
         prev.name == m.name &&
         !m.at.isBefore(prev.at) &&
@@ -684,6 +730,16 @@ class _ChannelChatState extends State<ChannelChat> {
       key: ValueKey(m.id),
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        if (m.id==_unreadStart)
+          const Padding(
+            padding:EdgeInsets.fromLTRB(16,10,16,0),
+            child:Row(children:[
+              Expanded(child:Divider(color:dreamCoral)),
+              Padding(padding:EdgeInsets.symmetric(horizontal:8),
+                child:Text('以下是新消息',style:TextStyle(color:dreamCoral,fontSize:12))),
+              Expanded(child:Divider(color:dreamCoral)),
+            ]),
+          ),
         if (showDay)
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 14, 16, 3),
@@ -781,7 +837,7 @@ class _ChannelChatState extends State<ChannelChat> {
                         style: TextStyle(
                           fontSize: compact ? 14 : 15,
                           height: 1.4,
-                          color: widget.authors[widget.self]?.name!=null && m.text.contains('@${widget.authors[widget.self]!.name}') ? _highlight : const Color(0xffe2e3e9),
+                          color: m.author!=widget.self && mentionsMe(m.text,widget.self,widget.authors) ? _highlight : const Color(0xffe2e3e9),
                         ),
                       ),
                     if (m.file case final file?)

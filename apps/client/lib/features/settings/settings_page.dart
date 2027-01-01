@@ -226,6 +226,26 @@ class SettingsPage extends StatelessWidget {
                                       ap.copyWith(noiseSuppression: v),
                                     ),
                               ),
+                              if (windows)
+                                SwitchListTile(
+                                  key: const Key('windows_enhanced_noise'),
+                                  contentPadding: EdgeInsets.zero,
+                                  title: const Text('增强降噪'),
+                                  subtitle: const Text(
+                                    '在本机用 RNNoise 进一步压低键盘和环境杂音。约增加 10 毫秒处理时间，轻声说话时可能影响清晰度。',
+                                  ),
+                                  value: settings.enhancedNoiseSuppression,
+                                  onChanged: (enabled) async {
+                                    final error = await controller
+                                        .setEnhancedNoiseSuppression(enabled);
+                                    if (error != null && context.mounted) {
+                                      ScaffoldMessenger.of(context)
+                                          .showSnackBar(
+                                        SnackBar(content: Text(error)),
+                                      );
+                                    }
+                                  },
+                                ),
                               SwitchListTile(
                                 contentPadding: EdgeInsets.zero,
                                 title: const Text('自动调节音量'),

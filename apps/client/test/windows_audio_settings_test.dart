@@ -11,6 +11,7 @@ import 'package:tuomeng/features/room/room_page.dart';
 import 'package:tuomeng/features/settings/settings_page.dart';
 import 'package:tuomeng/platform/platform_bridge.dart';
 import 'package:tuomeng/platform/playback_suppression.dart';
+import 'package:tuomeng/platform/windows_audio.dart';
 
 class _Bridge extends FallbackPlatformBridge {
   _Bridge(this.platformName);
@@ -216,6 +217,31 @@ Future<_Room> _open(
 }
 
 void main() {
+  testWidgets('enhanced noise is opt-in, persistent, and needs native acknowledgement',
+      (tester) async {
+    final initial = UserProfileSettings.fromJson({}, fallbackClientId: 'local');
+    expect(initial.enhancedNoiseSuppression, isFalse);
+    final selected = initial.copyWith(enhancedNoiseSuppression: true);
+    expect(
+      UserProfileSettings.fromJson(selected.toJson(), fallbackClientId: 'local')
+          .enhancedNoiseSuppression,
+      isTrue,
+    );
+    const channel = MethodChannel('tuomeng/windows_audio');
+    final messenger = tester.binding.defaultBinaryMessenger;
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    messenger.setMockMethodCallHandler(channel, (_) async {
+      throw MissingPluginException();
+    });
+    expect(await requestEnhancedNoiseSuppression(true), isFalse);
+    messenger.setMockMethodCallHandler(channel, (call) async {
+      expect(call.method, 'setEnhancedNoiseSuppression');
+      expect(call.arguments, true);
+      return true;
+    });
+    expect(await requestEnhancedNoiseSuppression(true), isTrue);
+  });
+
   testWidgets('local echo test requires consent, replays both versions and clears on close', (tester) async {
     await tester.binding.setSurfaceSize(const Size(1000, 820));
     addTearDown(() => tester.binding.setSurfaceSize(null));
@@ -351,6 +377,7 @@ void main() {
     testWidgets('$platform voice settings keep quality without push-to-talk', (tester) async {
       await _open(tester, platform: platform);
       expect(find.byKey(const Key('playback_suppression')), findsNothing);
+      expect(find.byKey(const Key('windows_enhanced_noise')), findsNothing);
       expect(find.byKey(const Key('playback_mode')), findsNothing);
       expect(find.text('语音音质'), findsOneWidget);
       expect(find.textContaining('按键说话'), findsNothing);
@@ -431,6 +458,7 @@ void main() {
       final room = await _open(tester);
       final slider = find.byKey(const Key('microphone_gain'));
       expect(find.byKey(const Key('playback_suppression')), findsOneWidget);
+      expect(find.byKey(const Key('windows_enhanced_noise')), findsOneWidget);
       expect(find.textContaining('参考声音不会保存或上传'), findsOneWidget);
       await tester.ensureVisible(slider);
       await tester.pumpAndSettle();

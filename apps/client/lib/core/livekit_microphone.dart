@@ -16,11 +16,12 @@ lk.AudioPublishOptions microphonePublishOptions(VoiceQuality quality) =>
       red: false,
     );
 
-// flutter_webrtc 1.8.0 Windows merges the supplied fields into native
-// GetParameters(). The normal Dart encoding map would also write defaults
-// for active and video fields, and a cached SSRC may predate negotiation.
-class _WindowsBitratePatch extends rtc.RTCRtpParameters {
-  _WindowsBitratePatch(this.bitrate);
+// flutter_webrtc 1.8.0's Android, Darwin and desktop implementations merge
+// supplied fields into the current native sender. A complete Dart encoding
+// would also rewrite active, SSRC and video fields, which may reject a valid
+// audio change or undo a concurrent mute. Only touch this one audio limit.
+class _BitratePatch extends rtc.RTCRtpParameters {
+  _BitratePatch(this.bitrate);
 
   final int bitrate;
 
@@ -183,12 +184,8 @@ class LiveKitMicrophone {
     }
 
     final active = await readSender();
-    if (_windows) {
-      if (!await active.setParameters(_WindowsBitratePatch(bitrate))) {
-        throw StateError('语音发送端没有接受新的码率');
-      }
-    } else {
-      await _setMobileBitrate(active, bitrate);
+    if (!await active.setParameters(_BitratePatch(bitrate))) {
+      throw StateError('语音发送端没有接受新的码率');
     }
     final verified = await readSender();
     final actual = verified.parameters.encodings!.single.maxBitrate;
@@ -200,28 +197,6 @@ class LiveKitMicrophone {
       throw StateError('语音发送端的码率没有更新');
     }
     sender.parameters.encodings = verified.parameters.encodings;
-  }
-
-  static Future<void> _setMobileBitrate(
-    rtc.RTCRtpSender sender,
-    int bitrate,
-  ) async {
-    final params = sender.parameters;
-    final layers = params.encodings;
-    if (layers == null || layers.length != 1) {
-      throw StateError('没有可用的语音发送通道');
-    }
-    final layer = layers.single;
-    final previous = layer.maxBitrate;
-    layer.maxBitrate = bitrate;
-    try {
-      if (!await sender.setParameters(params)) {
-        throw StateError('语音发送端没有接受新的码率');
-      }
-    } catch (_) {
-      layer.maxBitrate = previous;
-      rethrow;
-    }
   }
 
   Future<void> apply(
@@ -380,10 +355,10 @@ class LiveKitMicrophone {
     for (final input in stream.getAudioTracks()) {
       try {
         await input.stop();
-      } catch (_) {}
+      } catch (error) { Diagnostics.issue('deviceStop',error); }
     }
     try {
       await stream.dispose();
-    } catch (_) {}
+    } catch (error) { Diagnostics.issue('mediaRelease',error); }
   }
 }

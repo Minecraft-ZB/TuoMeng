@@ -1,0 +1,363 @@
+#pragma once
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <memory>
+
+#include "acoustic_processor.h"
+#include "modules/audio_processing/utility/pffft_wrapper.h"
+
+namespace tuomeng {
+// The main echo canceller remains WebRTC AEC3. This independent, full-band
+// partitioned adaptive filter estimates what AEC3 may have removed during
+// overlapping speech. Its residual is only eligible after independent echo
+// predictions explain most of the mic power. No raw bypass on a missed lock.
+class ReferenceModel {
+  using Block = AcousticProcessor::Block;
+  static constexpr int hop = 480, size = 960, partitions = 12;
+  using Frame = std::array<float, size>;
+  std::array<float, 48000> ring{};
+  std::array<Frame, partitions> history{}, filters{};
+  Frame echo{}, error{}, update{}, power{};
+  int head = 0, slot = 0, lead_ms = -1, trained = 0;
+  webrtc::Pffft fft{size, webrtc::Pffft::FftType::kReal};
+  std::unique_ptr<webrtc::Pffft::FloatBuffer> buffer = fft.CreateBuffer(),
+                                              spectrum = fft.CreateBuffer();
+  void Forward(Frame& f) {
+    std::copy(f.begin(), f.end(), buffer->GetView().begin());
+    fft.ForwardTransform(*buffer, spectrum.get(), true);
+    std::copy_n(spectrum->GetView().begin(), size, f.begin());
+  }
+  void Inverse(Frame& f) {
+    std::copy(f.begin(), f.end(), buffer->GetView().begin());
+    fft.BackwardTransform(*buffer, spectrum.get(), true);
+    std::copy_n(spectrum->GetView().begin(), size, f.begin());
+    for (float& v : f) v /= size;
+  }
+
+ public:
+  int lost = 0;
+  float confidence = 0, smooth_input = 0, smooth_error = 0;
+  bool ready() const { return trained > 34; }
+  Block Estimate(const Block& input, const Block& render, int ms) {
+    for (float v : render) {
+      ring[head] = v;
+      head = (head + 1) % 48000;
+    }
+    // Keep the 120 ms echo tail inside the ring. A changed coarse delay
+    // invalidates the old filter; silence alone never invalidates it.
+    if (ms > 0 && ms < 780 && (lead_ms < 0 || std::abs(ms - lead_ms) > 22)) {
+      lead_ms = std::max(ms - 2, 0);
+      trained = 0;
+      confidence = smooth_input = smooth_error = 0;
+      for (auto& f : filters) f.fill(0);
+    }
+    if (lead_ms < 0) return input;
+    slot = (slot + 1) % partitions;
+    auto& current = history[slot];
+    for (int j = 0; j < size; ++j)
+      current[j] = ring[(head + 48000 - size - lead_ms * 48 + j) % 48000];
+    Forward(current);
+    echo.fill(0);
+    power.fill(.002f);
+    for (int i = 0; i < partitions; ++i) {
+      const auto& signal = history[(slot + partitions - i) % partitions];
+      auto& filter = filters[i];
+      for (int j = 2; j < size; j += 2) {
+        echo[j] += signal[j] * filter[j] - signal[j + 1] * filter[j + 1];
+        echo[j + 1] += signal[j] * filter[j + 1] + signal[j + 1] * filter[j];
+        power[j] += signal[j] * signal[j] + signal[j + 1] * signal[j + 1];
+      }
+    }
+    Inverse(echo);
+    Block clean{};
+    float error_energy = 0, input_energy = 0, echo_energy = 0;
+    error.fill(0);
+    for (int j = 0; j < hop; ++j) {
+      float estimate = echo[j + hop];
+      float delta = input[j] - estimate;
+      error_energy += delta * delta;
+      input_energy += input[j] * input[j];
+      echo_energy += estimate * estimate;
+      error[j + hop] = delta;
+      clean[j] = delta;
+    }
+    if (error_energy > input_energy * 1.4f) clean = input;
+    // A predicted echo with little correlation to the mic is evidence
+    // of a path change, even before AEC3 posts its next delay estimate.
+    if (echo_energy > .1f && echo_energy > .24f * input_energy &&
+        input_energy + echo_energy - error_energy <
+            std::sqrt(input_energy * echo_energy) * .5f) {
+      if (++lost >= 3) confidence = 0;
+    } else if (lost > 0)
+      --lost;
+    if (echo_energy > .0001f &&
+        (input_energy > .0004f || error_energy > .0004f)) {
+      smooth_input = .50f * smooth_input + input_energy;
+      smooth_error = .50f * smooth_error + error_energy;
+      const float quality = 1.f - smooth_error / (smooth_input + .0001f);
+      confidence = std::max(.99993f * confidence, quality);
+    }
+    // Do not learn the local speaker as part of the acoustic path.
+    if (trained > 120 && confidence > .9f && error_energy > .2f * echo_energy)
+      return clean;
+    // Frequency-domain normalized LMS. The first half of each update
+    // contains causal taps. Drop wraparound before updating the weights.
+    Forward(error);
+    if (input_energy > .002f) ++trained;
+    float step =
+        trained < 110
+            ? .83f
+            : std::clamp(echo_energy / (error_energy + .00001f) * .075f, .023f,
+                         .43f);
+    for (int j = 2; j < size; j += 2) {
+      float lambda = step / (power[j] + 2.f * (error[j] * error[j] +
+                                               error[j + 1] * error[j + 1]));
+      error[j] *= lambda;
+      error[j + 1] *= lambda;
+    }
+    for (int i = 0; i < partitions; i++) {
+      const auto& signal = history[(slot + partitions - i) % partitions];
+      auto& filter = filters[i];
+      update.fill(0.f);
+      for (int j = 2; j < size; j += 2) {
+        update[j] = signal[j] * error[j] + signal[j + 1] * error[j + 1];
+        update[j + 1] = signal[j] * error[j + 1] - signal[j + 1] * error[j];
+      }
+      Inverse(update);
+      std::fill(update.begin() + hop, update.end(), 0.f);
+      Forward(update);
+      for (int k = 2; k < size; k++)
+        filter[k] = .99996f * filter[k] + update[k];
+    }
+    return clean;
+  }
+};
+
+// AEC3's residual suppressor can remove quiet local speech, especially
+// consonants above 4 kHz. Use a 20 ms sine window with 50% overlap to mix
+// back independently predicted local bins. Gains are continuous per bin,
+// never a half-duplex decision for a whole frame.
+class SpeechRecovery {
+  using Block = AcousticProcessor::Block;
+  // The pinned 48 kHz APM with both AEC and NS active introduces 718
+  // samples before overlap-add. The native regression test measures it.
+  static constexpr int size = 960, hop = size / 2, delay = 718;
+  using Frame = std::array<float, size>;
+  Frame linear{}, filtered{}, window{};
+  alignas(32) std::array<float, delay> residual_delay{};
+  std::array<float, hop> overlap{};
+  int cursor = 0;
+  Frame echo{};
+  std::array<float, delay> echo_delay{};
+  ReferenceModel model;
+  webrtc::Pffft fft{size, webrtc::Pffft::FftType::kReal};
+  std::unique_ptr<webrtc::Pffft::FloatBuffer> scratch = fft.CreateBuffer(),
+                                              residual_bins =
+                                                  fft.CreateBuffer(),
+                                              apm_bins = fft.CreateBuffer(),
+                                              echo_ptr = fft.CreateBuffer();
+
+  static constexpr int lags = 70, bands = 100;
+  using Magnitudes = std::array<float, hop>;
+  std::array<Magnitudes, lags> spectra{};
+  std::array<float, lags> strengths{}, weights{};
+  Frame playback{};
+  int winner = 0;
+  int latest = 0;
+  int age = 0;
+  int stable = 0;
+  float render_average = 0, strong_reference = 0;
+  Magnitudes fallback{};
+  float fallback_weight = 0;
+  std::unique_ptr<webrtc::Pffft::FloatBuffer> render_fft = fft.CreateBuffer();
+  // When clock drift or packet jitter prevents a sample-level delay lock,
+  // compare spectral envelopes over the last 700 ms. Only use this path
+  // after the same lag repeatedly wins by a clear margin. It cannot
+  // replace AEC3 when no useful playback reference exists.
+  void Envelope(const Block& ref, bool enabled) {
+    latest = (latest + 1) % lags;
+    if (age < 90) ++age;
+    std::copy(playback.begin() + hop, playback.end(), playback.begin());
+    std::copy(ref.begin(), ref.end(), playback.begin() + hop);
+    Forward(playback, render_fft.get());
+    auto far_bins = render_fft->GetView();
+    auto residual = residual_bins->GetView();
+    float mic_energy = .0001f, ref_energy = .0001f;
+    Magnitudes magnitude{};
+    for (int k = 2; k < hop; k++) {
+      int p = k * 2;
+      float ref_bin =
+          far_bins[p] * far_bins[p] + far_bins[p + 1] * far_bins[p + 1];
+      float mic_bin =
+          residual[p] * residual[p] + residual[p + 1] * residual[p + 1];
+      magnitude[k] = std::sqrt(mic_bin);
+      spectra[latest][k] = std::sqrt(ref_bin);
+      if (k < bands) {
+        mic_energy += mic_bin;
+        ref_energy += ref_bin;
+      }
+    }
+    strengths[latest] = std::sqrt(ref_energy);
+    if (!enabled) {
+      fallback_weight = 0;
+      stable = 0;
+      weights.fill(0);
+      return;
+    }
+    float best_score = 0, average = 0;
+    int best = 0;
+    for (int t = 0; t < lags; t++) {
+      int j = (latest + lags - t) % lags;
+      float v = 0;
+      if (strengths[j] > .1f && mic_energy > .5f) {
+        for (int k = 2; k < bands; k++) v += magnitude[k] * spectra[j][k];
+        v /= std::sqrt(mic_energy) * strengths[j];
+      }
+      if (mic_energy > .2f) weights[t] = .98f * weights[t] + .02f * v;
+      average += weights[t];
+      if (weights[t] > best_score) {
+        best = t;
+        best_score = weights[t];
+      }
+    }
+    average /= lags;
+    if (best_score > average + .05f && best_score > .55f) {
+      if (std::abs(winner - best) > 2)
+        stable = 0;
+      else if (stable < 10)
+        ++stable;
+      winner = best;
+    }
+    auto pos = (latest + lags - winner) % lags;
+    fallback_weight = (age < 90 || stable < 10 || winner == 0 ||
+                       strengths[pos] < .1f || best_score < .45f)
+                          ? 0
+                          : 1.f;
+    if (fallback_weight > 0)
+      for (int k = 2; k < hop; k++) {
+        const float r0 = spectra[pos][k], r1 = spectra[(pos + 1) % lags][k],
+                    r2 = spectra[(pos + lags - 1) % lags][k];
+        const float echo_bin = .5f * r0 * r0 + .25f * (r1 * r1 + r2 * r2);
+        const float local = magnitude[k] * magnitude[k];
+        fallback[k] = 1.35f * std::clamp((local - 1.35f * echo_bin - .001f) /
+                                             (local + .75f * echo_bin + .005f),
+                                         0.f, 1.f);
+      }
+  }
+  void Forward(Frame& frame, webrtc::Pffft::FloatBuffer* spectrum) {
+    auto temp = scratch->GetView();
+    for (int i = 0; i < size; i++) temp[i] = frame[i] * window[i];
+    fft.ForwardTransform(*scratch, spectrum, true);
+  }
+
+ public:
+  int EnvelopeDelay() const {
+    return fallback_weight > 0 ? std::max(0, winner * 10 - 15) : -1;
+  }
+  SpeechRecovery() {
+    for (int i = 0; i < size; i++)
+      window[i] = std::sin(3.141592653589793 * (i + .5) / size);
+  }
+  void Apply(const Block& capture, Block& output, const Block& render, int ms) {
+    auto input = model.Estimate(capture, render, ms);
+    if (ms <= 0) input = capture;
+    std::copy(echo.begin() + hop, echo.end(), echo.begin());
+    std::copy(linear.begin() + hop, linear.end(), linear.begin());
+    std::copy(filtered.begin() + hop, filtered.end(), filtered.begin());
+    for (int i = 0; i < hop; i++) {
+      echo[i + hop] = echo_delay[cursor];
+      echo_delay[cursor] = capture[i] - input[i];
+      linear[i + hop] = residual_delay[cursor];
+      residual_delay[cursor] = input[i];
+      cursor = (cursor + 1) % delay;
+      filtered[i + hop] = output[i];
+    }
+    Forward(linear, residual_bins.get());
+    Forward(filtered, apm_bins.get());
+    Envelope(render, ms <= 0);
+    auto residual = residual_bins->GetView();
+    auto apm = apm_bins->GetView();
+    auto predicted = echo_ptr->GetView();
+    Forward(echo, echo_ptr.get());
+    // 50 Hz per bin. Compare speech and consonant bands independently
+    // against predicted echo and the noise floor of the analysis window.
+    float mid_power = 0, mid_echo = 0, high_power = 0, high_echo = 0,
+          apm_power = 0;
+    for (int i = 4; i < 920; i++) apm_power += apm[i] * apm[i];
+    for (int i = 6; i < 170; i++) {
+      mid_power += residual[i] * residual[i];
+      mid_echo += predicted[i] * predicted[i];
+    }
+    for (int i = 170; i < 920; i++) {
+      high_power += residual[i] * residual[i];
+      high_echo += predicted[i] * predicted[i];
+    }
+    const float consonant = std::clamp(
+        (high_power - .20f * high_echo - 1.4f) / (.35f * high_echo + 1.6f), 0.f,
+        1.f);
+    const float speech = std::clamp(
+        (mid_power - .11f * mid_echo - 1.f) / (.14f * mid_echo + 2.f), 0.f,
+        1.f);
+
+    float trust = std::clamp((model.confidence - .845f) * 10.f, 0.f, 1.f);
+    const float local_voice =
+        std::max(consonant, speech) *
+        std::min(1.f, .12f + 150.f * std::sqrt(apm_power / (mid_power + 1.f))) *
+        std::clamp((model.confidence - .55f) * 3.f, 0.f, 1.f);
+    trust *= std::max(consonant, local_voice);
+    float activity = std::clamp(
+        10.f * (mid_power - .2f * mid_echo - 2.f) / (mid_echo + 3.f), 0.f, 1.f);
+    if (ms <= 0 || mid_power < .01f || mid_echo + high_echo < .06f) trust = 0;
+    // On quiet reference signals, the extra full-band model can be dominated
+    // by local room noise and mistake echo for near speech. Retain AEC3 only
+    // until a sustained, sufficiently strong far signal has been observed.
+    float render_power = 0;
+    for (float v : render) render_power += v * v;
+    render_average = .99f * render_average + .01f * render_power / hop;
+    strong_reference = std::max(.995f * strong_reference, render_average);
+    if (strong_reference < .006f) {
+      trust = 0;
+      fallback_weight = 0;
+    }
+    const float retained =
+        std::sqrt(apm_power / (mid_power + high_power + 1.f));
+    residual[0] = apm[0] * (1.f - trust);
+    residual[1] = apm[1] * (1.f - trust);
+    for (int k = 1; k < hop; k++) {
+      int p = k * 2;
+      float residual_power =
+          residual[p] * residual[p] + residual[p + 1] * residual[p + 1];
+      float wet_power = apm[p] * apm[p] + apm[p + 1] * apm[p + 1];
+      float ratio = std::sqrt(wet_power / (residual_power + .000002f));
+      float echo_power =
+          predicted[p] * predicted[p] + predicted[p + 1] * predicted[p + 1];
+      float presence =
+          std::clamp((residual_power - .005f * echo_power - .0004f) /
+                         (residual_power + .005f * echo_power + .00042f),
+                     0.f, 1.f);
+      float mix = k >= 90
+                      ? trust
+                      : trust * std::max(activity,
+                                         std::min(1.f, .06f + 20.f * retained));
+      float gain = std::max(std::min(1.f, ratio * 1.3f), presence);
+      if (!model.ready()) gain = std::min(1.f, ratio);
+      if (k < 80) gain *= 1.34f;
+      if (k == 1) gain *= .86f;
+      if (k >= 90) gain = std::max(gain, presence * consonant);
+      if (fallback_weight > 0) {
+        gain = fallback[k];
+        mix = fallback_weight;
+      }
+      residual[p] = gain * residual[p] * mix + apm[p] * (1.f - mix);
+      residual[p + 1] = gain * residual[p + 1] * mix + apm[p + 1] * (1.f - mix);
+    }
+    fft.BackwardTransform(*residual_bins, scratch.get(), true);
+    auto temp = scratch->GetView();
+    for (int i = 0; i < hop; i++) {
+      output[i] = overlap[i] + temp[i] * window[i] / size;
+      overlap[i] = temp[i + hop] * window[i + hop] / size;
+    }
+  }
+};
+}  // namespace tuomeng

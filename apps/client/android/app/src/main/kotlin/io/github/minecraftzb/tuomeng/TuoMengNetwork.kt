@@ -334,7 +334,7 @@ internal class TuoMengNetwork(context: Context, messenger: BinaryMessenger) {
         for (callback in observers) {
             try {
                 manager?.unregisterNetworkCallback(callback)
-            } catch (_: RuntimeException) { }
+            } catch (_: RuntimeException) { android.util.Log.w("DreamLink", "listener.release.network") }
         }
         observers.clear()
         defaultNetwork = null

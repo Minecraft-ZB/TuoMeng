@@ -181,6 +181,7 @@ final _enums = <String, Set<String>>{
     for (final c in ApiErrorCode.values) c.wireCode,
   },
   'reason': {
+    'cacheRead', 'cacheWrite', 'cacheCleanup', 'fileCleanup', 'settingsRead', 'settingsWrite', 'deviceStop', 'mediaRelease', 'memberState', 'tray', 'window',
     'signal',
     'media_absent',
     'capture',

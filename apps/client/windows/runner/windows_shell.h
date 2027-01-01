@@ -68,16 +68,20 @@ inline std::optional<int64_t> AvailableBytes(const std::string& path) {
   return static_cast<int64_t>(free_bytes.QuadPart);
 }
 
-inline bool TrayHint(HWND window) {
+inline bool TrayHint(HWND window, bool mention = false) {
   NOTIFYICONDATAW data{};
   data.cbSize = sizeof(data);
   data.hWnd = window;
   data.uID = 1;  // tray_manager uses the runner HWND and notification id 1.
   data.uFlags = NIF_INFO;
-  data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+  data.dwInfoFlags = NIIF_INFO | (mention ? 0 : NIIF_NOSOUND);
   wcscpy_s(data.szInfoTitle, L"\u6258\u68a6");
-  wcscpy_s(data.szInfo, L"\u6258\u68a6\u4ecd\u5728\u540e\u53f0\u8fd0\u884c\uff0c"
+  if (mention) {
+    wcscpy_s(data.szInfo, L"\u6587\u5b57\u9891\u9053\u6709\u4eba\u63d0\u5230\u4e86\u4f60\u3002");
+  } else {
+    wcscpy_s(data.szInfo, L"\u6258\u68a6\u4ecd\u5728\u540e\u53f0\u8fd0\u884c\uff0c"
       L"\u70b9\u51fb\u6258\u76d8\u56fe\u6807\u53ef\u91cd\u65b0\u6253\u5f00\u3002");
+  }
   return ::Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
 }
 }  // namespace tuomeng::shell

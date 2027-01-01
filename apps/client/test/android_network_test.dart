@@ -69,6 +69,43 @@ void main() {
     }
   });
 
+  test('synthetic VPN DNS learns the HTTPS address once and keeps it on rejoin', () async {
+    final targets = <Uri>[];
+    final network = DirectNetwork(endpoint, '',
+      resolve: (_) async => [InternetAddress('198.18.0.3')],
+      routeRequest: (target) async {
+        targets.add(target);
+        return '203.0.113.29';
+      });
+    network.applyAndroidReport({'mode': 'system', 'systemLocal': wifi['local']});
+    expect(await network.forVoice('wss://other.example/dreamlink-signal'), isNull);
+    expect(targets, isEmpty);
+    expect((await network.forVoice(signal))?.gateway.address, '203.0.113.29');
+    await network.prepareRequest('POST', Uri.parse('$endpoint/api/v1/spaces/team/voice'));
+    network.applyAndroidReport({...wifi, 'gateway': '198.18.3.6', 'local': '192.168.4.7'});
+    final second = await network.forVoice(signal);
+    expect(second?.local.address, '192.168.4.7');
+    expect(second?.gateway.address, '203.0.113.29');
+    expect(targets, [Uri.parse('$endpoint/api/v1/auth/options')]);
+    network.enabled.value = false;
+    expect(await network.forVoice(signal), isNull);
+  });
+
+  test('invalid route headers are ignored and existing direct deployments stay independent', () async {
+    for (final answer in ['127.0.0.1', '192.168.3.2', '198.18.1.1', 'bad', null]) {
+      final network = DirectNetwork(endpoint, '', resolve: (_) async => [],
+          routeRequest: (_) async => answer);
+      network.applyAndroidReport({'mode': 'system', 'systemLocal': wifi['local']});
+      expect(await network.forVoice(signal), isNull);
+    }
+    var calls = 0;
+    final pinned = DirectNetwork(endpoint, '203.0.113.238', resolve: (_) async => [],
+        routeRequest: (_) async { calls++; return null; });
+    pinned.applyAndroidReport({'mode': 'system', 'systemLocal': wifi['local']});
+    expect((await pinned.forVoice(signal))?.gateway.address, '203.0.113.238');
+    expect(calls, 0);
+  });
+
   test('a late DNS reply cannot replace a new active network during join', () async {
     final first = Completer<List<InternetAddress>>();
     var attempts = 0;

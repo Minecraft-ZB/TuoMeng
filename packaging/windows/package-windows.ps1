@@ -89,7 +89,7 @@ $isccPath = Find-InnoSetupCompiler
 $issPath = Join-Path $PSScriptRoot "tuomeng.iss"
 
 if ($null -eq $isccPath) {
-  throw "Inno Setup compiler with Languages\ChineseSimplified.isl is required. Install Inno Setup 6.5 or newer with translations."
+  throw "Inno Setup compiler with Languages\ChineseSimplified.isl is required. Use the matching 6.7.4 translation from Files/Languages/Unofficial."
 }
 
 Write-Host "[package-windows] Compiling Inno Setup installer via ISCC..."

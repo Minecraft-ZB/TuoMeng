@@ -539,9 +539,11 @@ class LobbyController extends ChangeNotifier {
     return request();
   }
 
-  Future<List<Map<String,dynamic>>> devices({String? remove}) async {
+  Future<({List<Map<String,dynamic>> devices,DateTime? recoveredAt})> devices({String? remove}) async {
     final result = await _accountRequest('auth/sessions',body:remove==null?null:{'remove':remove});
-    return (result['devices'] as List).cast<Map<String,dynamic>>();
+    final used=result['recoveredAt'] as int?;
+    return (devices:(result['devices'] as List).cast<Map<String,dynamic>>(),
+        recoveredAt:used==null?null:DateTime.fromMillisecondsSinceEpoch(used));
   }
 
   Future<String?> rotateRecovery() async {
@@ -681,7 +683,7 @@ class LobbyController extends ChangeNotifier {
     activeSpace = null;
     activeChannel = 'default';
     if (current != null) pendingCode = null;
-    spaces = list;
+    _reconcileSpaces(list);
     signedIn = true;
     _bindDiagnostics(monitor:data['monitor'] == true);
     warning = null;
@@ -786,6 +788,19 @@ class LobbyController extends ChangeNotifier {
     if (changed) _refresh();
   }
 
+  void _reconcileSpaces(List<Space> list) {
+    final user=_userId;
+    if(user!=null) {
+      final current=list.map((s)=>s.id).toSet();
+      for(final old in spaces) {
+        if(!current.contains(old.id)) {
+          unawaited(ChatCache.clear(ChatCache.owner(endpoint,user),space:old.id));
+        }
+      }
+    }
+    spaces=list;
+  }
+
   Future<void> _fetch() async {
     final data = await _accountRequest('spaces');
     final name = data['user']['nickname'] as String;
@@ -811,7 +826,7 @@ class LobbyController extends ChangeNotifier {
     await _run(() async {
       final data=await room.api.lobby(endpoint,'spaces',token:_token);
       _checkIdentity(_userId,data['user']['id'] as String);
-      spaces=_readSpaces(data);
+      _reconcileSpaces(_readSpaces(data));
       _bindDiagnostics(monitor:data['monitor'] == true);
       _avatarVersion = data['user']['avatarVersion'] as String?;
     }, listOnly: true);
@@ -827,7 +842,7 @@ class LobbyController extends ChangeNotifier {
       final data = await room.api.lobby(endpoint, 'spaces', token: _token);
       if (_disposed || _revision != revision || room.isInRoom) return;
       _checkIdentity(_userId, data['user']['id'] as String);
-      spaces = _readSpaces(data);
+      _reconcileSpaces(_readSpaces(data));
       _bindDiagnostics(monitor:data['monitor'] == true);
       _avatarVersion = data['user']['avatarVersion'] as String?;
       final name = data['user']['nickname'] as String?;
@@ -876,7 +891,7 @@ class LobbyController extends ChangeNotifier {
       token: _token,
       body: {},
     );
-    spaces = spaces.where((item) => item.id != space.id).toList();
+    _reconcileSpaces(spaces.where((item) => item.id != space.id).toList());
   });
 
   Future<void> join(String raw, {String password = ''}) => _run(() async {

@@ -77,7 +77,10 @@ class _Journal {
             }
           }
         }
-      } catch (_) {}
+      } catch (error) {
+        // Never report a journal failure through the same journal.
+        debugPrint('diagnostic.restore: ${Diagnostics.code(error)}');
+      }
       ready(restored);
     });
   }

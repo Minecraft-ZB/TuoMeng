@@ -11,6 +11,12 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 /// time when a remote track starts. Preserve the previous transport defaults.
 Future<void> prepareAndroidCallAudio() async {
   if (!Platform.isAndroid) return;
+  await initializeAndroidAudioSession();
+}
+
+/// Keep the order explicit: TuoMeng owns focus and routing before WebRTC can
+/// open a stream or attach a remote participant.
+Future<void> initializeAndroidAudioSession() async {
   // Set this before creating the first remote track. AudioSwitch would
   // otherwise switch a deliberately chosen speaker back to a headset.
   await lk.AudioManager.instance.setAudioSessionManagementMode(

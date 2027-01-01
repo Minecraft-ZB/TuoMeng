@@ -1,3 +1,4 @@
+import 'diagnostics.dart';
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -291,7 +292,7 @@ class TuoMengUpdateService extends ChangeNotifier {
       if (await file.exists()) {
         await file.delete();
       }
-    } catch (_) {}
+    } catch (error) { Diagnostics.issue('fileCleanup',error); }
   }
 
   // 在独立线程读取并核对整个包，避免大文件校验卡住登录或进房。

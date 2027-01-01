@@ -10,7 +10,8 @@ const conversationBase = Color(0xff22242c);
 const raisedSurface = Color(0xff2a2c36);
 const workspaceLine = Color(0xff343641);
 const workspaceSubtle = Color(0xffacafbb);
-const dreamFonts = ['Microsoft YaHei UI', 'PingFang SC', 'Noto Sans CJK SC'];
+const dreamActionFont='Microsoft YaHei UI';
+const dreamFonts = [dreamActionFont, 'PingFang SC', 'Noto Sans CJK SC'];
 const voiceGreen = Color(0xff43d694);
 const linkPurple = Color(0xff6669e8);
 

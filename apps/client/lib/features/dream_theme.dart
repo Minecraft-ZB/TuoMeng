@@ -37,7 +37,7 @@ return ThemeData(
         fontFamilyFallback: dreamFonts,
         textButtonTheme: TextButtonThemeData(
           style: TextButton.styleFrom(
-            textStyle: const TextStyle(fontFamilyFallback: dreamFonts, fontSize: 14, fontWeight: FontWeight.w600),
+            textStyle: const TextStyle(fontFamily:dreamActionFont,fontFamilyFallback: dreamFonts, fontSize: 14, fontWeight: FontWeight.w600),
             minimumSize: const Size(64,40),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
           ),
@@ -45,7 +45,7 @@ return ThemeData(
         outlinedButtonTheme: OutlinedButtonThemeData(
           style: OutlinedButton.styleFrom(
             foregroundColor: moonlight,
-            textStyle: const TextStyle(fontFamilyFallback: dreamFonts, fontSize: 14, fontWeight: FontWeight.w600),
+            textStyle: const TextStyle(fontFamily:dreamActionFont,fontFamilyFallback: dreamFonts, fontSize: 14, fontWeight: FontWeight.w600),
             minimumSize: const Size(72,44),
             side: const BorderSide(color: Color(0xff525564)),
             shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(8)),
@@ -73,6 +73,7 @@ return ThemeData(
               borderRadius: BorderRadius.circular(8),
             ),
             textStyle: const TextStyle(
+              fontFamily:dreamActionFont,
               fontFamilyFallback: dreamFonts,
               fontSize: 14,
               fontWeight: FontWeight.w700,

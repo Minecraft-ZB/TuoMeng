@@ -397,18 +397,12 @@ Future<SpaceDetail?> editSpaceServer(
   final roles = data.roles.toSet();
   String name = '';
   String? error;
-  final roleInput= TextEditingController();
-  final roleFocus = FocusNode();
-  void releaseFields() {
-    WidgetsBinding.instance.addPostFrameCallback((_){
-      roleInput.dispose(); roleFocus.dispose();
-    });
-  }
   return showSpaceEditor<SpaceDetail>(
     context,
     title: '服务器设置与身份',
     fields: (change, submit) {
-      void add() => change(() {
+      bool add() {
+        change(() {
         final role = name.trim();
         if (role.isEmpty) {
           error = '请先输入身份名';
@@ -425,9 +419,9 @@ Future<SpaceDetail?> editSpaceServer(
         error = null;
         roles.add(role);
         name = '';
-        roleInput.clear();
-        roleFocus.requestFocus();
-      });
+        });
+        return error==null;
+      }
       return [
         ...password.fields(change, server: true),
         _rule('谁可以查看并分享加入 ID', invite, (v) => change(() => invite = v)),
@@ -457,28 +451,7 @@ Future<SpaceDetail?> editSpaceServer(
           ],
         ),
         const SizedBox(height: 10),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                key: const ValueKey('role-name-0'),
-                controller:roleInput,
-                focusNode:roleFocus,
-                maxLength: 24,
-                decoration: InputDecoration(
-                  labelText: '新身份名称',
-                  hintText: '例如  固定队',
-                  errorText: error,
-                  counterText: '',
-                ),
-                onChanged: (s) => name = s,
-                onEditingComplete: () {},
-                onSubmitted: (_) { if (roleInput.value.composing.isCollapsed) add(); },
-              ),
-            ),
-            TextButton(onPressed: add, child: const Text('添加')),
-          ],
-        ),
+        _RoleEditor(error:error,onChanged:(s)=>name=s,onAdd:add),
       ];
     },
     save: () {
@@ -494,7 +467,40 @@ Future<SpaceDetail?> editSpaceServer(
             : null,
       );
     },
-  ).whenComplete(releaseFields);
+  );
+}
+
+/// Keep the controller and focus alive until the dialog's reverse animation
+/// disposes this field. The Navigator completes the route result earlier.
+class _RoleEditor extends StatefulWidget {
+  const _RoleEditor({required this.error,required this.onChanged,required this.onAdd});
+  final String? error;
+  final ValueChanged<String> onChanged;
+  final bool Function() onAdd;
+  @override State<_RoleEditor> createState()=>_RoleEditorState();
+}
+
+class _RoleEditorState extends State<_RoleEditor>{
+  final _input=TextEditingController();
+  final _focus=FocusNode();
+  @override void dispose(){
+    _input.dispose();
+    _focus.dispose();
+    super.dispose();
+  }
+  void _add(){
+    if(!_input.value.composing.isCollapsed) return;
+    if(widget.onAdd()) _input.clear();
+    _focus.requestFocus();
+  }
+  @override Widget build(BuildContext context)=>Row(children:[
+    Expanded(child:TextField(
+      key:const ValueKey('role-name-0'),controller:_input,focusNode:_focus,maxLength:24,
+      decoration:InputDecoration(labelText:'新身份名称',hintText:'例如  固定队',errorText:widget.error,counterText:''),
+      onChanged:widget.onChanged,onEditingComplete:(){},onSubmitted:(_)=>_add(),
+    )),
+    TextButton(onPressed:_add,child:const Text('添加')),
+  ]);
 }
 
 Future<SpaceDetail?> editSpaceChannel(

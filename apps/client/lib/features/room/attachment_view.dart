@@ -1,4 +1,5 @@
 import 'dart:async';
+import '../../core/diagnostics.dart';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
@@ -339,7 +340,7 @@ class _SharedFileTileState extends State<SharedFileTile> {
       padding: const EdgeInsets.symmetric(horizontal: 6),
       minimumSize: Size(0, MediaQuery.sizeOf(context).width<650 ? 44 : 32),
       tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-      textStyle: const TextStyle(fontFamilyFallback:dreamFonts,fontSize: 12, fontWeight: FontWeight.w600),
+      textStyle: const TextStyle(fontFamily:dreamActionFont,fontFamilyFallback:dreamFonts,fontSize: 12, fontWeight: FontWeight.w600),
     );
     final links = Wrap(
       spacing: 2,
@@ -607,7 +608,9 @@ class _PreviewState extends State<_Preview> {
 
   @override
   void dispose() {
-    if(_animated)unawaited(MemoryImage(widget.data).evict());
+    if (_animated && _image!=null) {
+      unawaited(ResizeImage.resizeIfNeeded(_image!.width,null,MemoryImage(widget.data)).evict());
+    }
     _image?.dispose();
     super.dispose();
   }

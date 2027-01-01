@@ -1,3 +1,4 @@
+import '../core/diagnostics.dart';
 import 'dart:async';
 
 import 'package:flutter/foundation.dart';
@@ -135,7 +136,7 @@ class WindowsPlaybackSuppression extends ValueNotifier<PlaybackReport> {
       raw = await _channel
           .invokeMapMethod<Object?, Object?>('playbackSuppressionInfo')
           .timeout(const Duration(seconds: 2));
-    } catch (_) {}
+    } catch (error) { Diagnostics.issue('deviceStop',error); }
     if (revision != _revision) return;
     value = _decode(raw);
     if (revision == _revision && _target != null) {

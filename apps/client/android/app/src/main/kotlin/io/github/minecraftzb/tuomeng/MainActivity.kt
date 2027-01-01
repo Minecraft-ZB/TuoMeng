@@ -316,6 +316,7 @@ class MainActivity : FlutterActivity() {
             }
 
             "updateFreeBytes" -> result.success(filesDir.usableSpace)
+            "mention" -> result.success(TuoMengMentions.show(this))
 
             "prepareApk" -> {
                 val apkPath = call.argument<String>("apkPath")

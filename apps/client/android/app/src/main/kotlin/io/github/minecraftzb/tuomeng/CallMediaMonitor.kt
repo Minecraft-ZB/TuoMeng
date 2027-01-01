@@ -59,12 +59,12 @@ internal class CallMediaMonitor(
         handler.removeCallbacks(poll)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             playback?.let {
-                try { audio.unregisterAudioPlaybackCallback(it) } catch (_: RuntimeException) {}
+                try { audio.unregisterAudioPlaybackCallback(it) } catch (_: RuntimeException) { android.util.Log.w("DreamLink", "listener.release.playback") }
             }
             playback = null
         }
         recording?.let {
-            try { audio.unregisterAudioRecordingCallback(it) } catch (_: RuntimeException) {}
+            try { audio.unregisterAudioRecordingCallback(it) } catch (_: RuntimeException) { android.util.Log.w("DreamLink", "listener.release.recording") }
         }
         recording = null
     }

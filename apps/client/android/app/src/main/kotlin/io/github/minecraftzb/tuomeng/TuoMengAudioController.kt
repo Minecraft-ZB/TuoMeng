@@ -204,28 +204,24 @@ class TuoMengAudioController(
 
         try {
             audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
-        } catch (_: RuntimeException) {
-        }
+        } catch (_: RuntimeException) { android.util.Log.w("DreamLink", "listener.release.device") }
 
         try {
             appContext.unregisterReceiver(routeBroadcastReceiver)
-        } catch (_: RuntimeException) {
-        }
+        } catch (_: RuntimeException) { android.util.Log.w("DreamLink", "listener.release.route") }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             commDeviceListenerApi31?.let {
                 try {
                     audioManager.removeOnCommunicationDeviceChangedListener(it)
-                } catch (_: RuntimeException) {
-                }
+                } catch (_: RuntimeException) { android.util.Log.w("DreamLink", "listener.release.communication") }
             }
             commDeviceListenerApi31 = null
 
             modeChangedListenerApi31?.let {
                 try {
                     audioManager.removeOnModeChangedListener(it)
-                } catch (_: RuntimeException) {
-                }
+                } catch (_: RuntimeException) { android.util.Log.w("DreamLink", "listener.release.mode") }
             }
             modeChangedListenerApi31 = null
         }

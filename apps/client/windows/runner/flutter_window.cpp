@@ -9,6 +9,9 @@
 #include "echo_test.h"
 #include "flutter/generated_plugin_registrant.h"
 #include "microphone_gain.h"
+#ifdef TUOMENG_USE_APM
+#include "acoustic_processor.h"
+#endif
 #include "windows_cue.h"
 #include "playback_suppression.h"
 #include "physical_interfaces.h"
@@ -149,6 +152,14 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     result->Success(Value(TakeMicrophoneActivity()));
     return;
   }
+#ifdef TUOMENG_USE_APM
+  if (call.method_name() == "setEnhancedNoiseSuppression") {
+    const auto* enable = std::get_if<bool>(call.arguments());
+    result->Success(Value(enable &&
+        tuomeng::AcousticProcessor::SetEnhancedNoiseSuppression(*enable)));
+    return;
+  }
+#endif
   if (call.method_name() == "setMicrophoneGain") {
     const auto* percent = std::get_if<int32_t>(call.arguments());
     if (!percent || *percent < 0 || *percent > 200) {
@@ -199,8 +210,8 @@ bool FlutterWindow::OnCreate() {
       const auto* value = std::get_if<bool>(call.arguments());
       bool enabled = value && *value;
       reply->Success(Value(value && tuomeng::shell::Startup(&enabled)));
-    } else if (method == "trayHint") {
-      reply->Success(Value(tuomeng::shell::TrayHint(GetHandle())));
+    } else if (method == "trayHint" || method == "mention") {
+      reply->Success(Value(tuomeng::shell::TrayHint(GetHandle(), method == "mention")));
     } else if (method == "freeBytes") {
       const auto* path = std::get_if<std::string>(call.arguments());
       const auto bytes = path ? tuomeng::shell::AvailableBytes(*path) : std::nullopt;

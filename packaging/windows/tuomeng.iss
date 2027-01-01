@@ -65,7 +65,7 @@ UninstallDisplayName={#AppName}
 UninstallDisplayIcon={app}\{#AppExeName}
 
 [Languages]
-; Official Simplified Chinese messages ship with Inno Setup 6.5 and newer.
+; See prepare-inno.ps1 for the matching version of this language file.
 Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
 
 [Registry]

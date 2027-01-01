@@ -205,13 +205,19 @@ Uri effectiveHttpUri(Uri uri) {
 class DirectNetwork extends HttpOverrides {
   DirectNetwork(String service, String hint, {
     Future<List<InternetAddress>> Function(String name)? resolve,
+    Future<String?> Function(Uri target)? routeRequest,
   })
     : endpoint = Uri.tryParse(service),
       gateway = publicGateway(hint),
+      _routeRequest = routeRequest,
       _resolve = resolve ?? ((host) => InternetAddress.lookup(host, type: InternetAddressType.IPv4));
   final Uri? endpoint;
   final InternetAddress? gateway;
   final Future<List<InternetAddress>> Function(String name) _resolve;
+  final Future<String?> Function(Uri target)? _routeRequest;
+  Future<InternetAddress?>? _loadingHint;
+  InternetAddress? _hint;
+  DateTime? _hintExpires;
   Future<InternetAddress?>? _resolving;
   InternetAddress? _resolved;
   DateTime? _expires;
@@ -231,6 +237,8 @@ class DirectNetwork extends HttpOverrides {
       (Platform.isWindows || Platform.isAndroid) &&
       endpoint?.scheme == 'https' &&
       endpoint!.host.isNotEmpty &&
+      endpoint!.userInfo.isEmpty &&
+      !endpoint!.hasQuery && !endpoint!.hasFragment &&
       endpoint!.port == 443;
   bool matches(Uri uri) {
     final target = endpoint;
@@ -341,10 +349,14 @@ class DirectNetwork extends HttpOverrides {
           !local.isLoopback &&
           !local.isLinkLocal &&
           !local.isMulticast &&
-          local.rawAddress.first != 0 &&
-          target != null &&
-          target != local) {
-        _androidRoute = (local: local, index: 0, gateway: target);
+          local.rawAddress.first != 0 && target != local) {
+        if (target != null) {
+          _androidRoute = (local: local, index: 0, gateway: target);
+        } else if (supported || _routeRequest != null) {
+          // The native probe passed TLS on this network, but its DNS can
+          // still be synthetic. Retain the interface, not the fake address.
+          _androidSystemLocal = local;
+        }
       }
     }
     androidStatus.value = switch (mode) {
@@ -383,6 +395,52 @@ class DirectNetwork extends HttpOverrides {
     });
   }
 
+  Future<String?> _requestServiceHint(Uri target) async {
+    // Bypass this override to avoid a recursive connectionFactory. This
+    // bootstrap may use the system route, but never a supplied proxy URL.
+    // Only a small, credential-free, same-origin HTTPS request is allowed.
+    final client = super.createHttpClient(null)
+      ..connectionTimeout = const Duration(milliseconds: 1100)
+      ..findProxy = (_) => 'DIRECT';
+    try {
+      final request = await client.getUrl(target);
+      request.followRedirects = false;
+      request.headers.set('X-TuoMeng-Route', '1');
+      final response = await request.close().timeout(const Duration(milliseconds: 1450));
+      final valid = response.statusCode == HttpStatus.ok && response.redirects.isEmpty;
+      await response.listen(null).cancel();
+      return valid ? response.headers.value('X-TuoMeng-Gateway') : null;
+    } finally {
+      client.close(force: true);
+    }
+  }
+
+  Future<InternetAddress?> _trustedHint() async {
+    final service = endpoint;
+    if (service == null || (!supported && _routeRequest == null) ||
+        service.scheme != 'https' || service.port != 443 || service.host.isEmpty ||
+        service.userInfo.isNotEmpty || service.hasQuery || service.hasFragment) {
+      return null;
+    }
+    if (_hintExpires?.isAfter(DateTime.now()) == true) return _hint;
+    // This cache belongs to this one fixed authority, survives a NIC change
+    // and never leaves the process. All TLS dials still verify the hostname.
+    final root = service.path.replaceFirst(RegExp(r'/+$'), '');
+    final target = service.replace(path: '$root/api/v1/auth/options');
+    return _loadingHint ??= Future<InternetAddress?>(() async {
+      String? value;
+      try {
+        value = await (_routeRequest ?? _requestServiceHint)(target)
+            .timeout(const Duration(milliseconds: 2300));
+      } catch (_) {
+        // Old deployments may not publish an address. Normal ICE still runs.
+      }
+      _hint = publicGateway(value ?? '');
+      _hintExpires = DateTime.now().add(Duration(seconds: _hint == null ? 8 : 600));
+      return _hint;
+    }).whenComplete(() => _loadingHint = null);
+  }
+
   Future<InternetAddress?> _resolveService(int revision) async {
     final host = endpoint?.host;
     if (host == null || host.isEmpty) return null;
@@ -395,7 +453,9 @@ class DirectNetwork extends HttpOverrides {
       // Fall back only to the trusted build-time hint on synthetic or failed DNS.
     }
     if (revision != _revision || !enabled.value) return null;
-    _resolved = serviceAddress ?? gateway;
+    final address = serviceAddress ?? gateway ?? await _trustedHint();
+    if (revision != _revision || !enabled.value) return null;
+    _resolved = address;
     _expires = DateTime.now().add(Duration(seconds: serviceAddress == null ? 5 : 30));
     return _resolved;
   }
@@ -420,7 +480,7 @@ class DirectNetwork extends HttpOverrides {
       if (ids == null || ids.isEmpty) return const [];
       // Normal HTTP can use native routing. Voice still needs the 443 path
       // when a cellular network or router filters both native media ports.
-      if (!voice && ip != gateway && interfaces.every((n) => ids.contains(n.index))) {
+      if (!voice && ip != gateway && ip != _hint && interfaces.every((n) => ids.contains(n.index))) {
         return const [];
       }
       return [

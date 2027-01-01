@@ -4,7 +4,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:url_launcher/url_launcher.dart';
-import '../dream_ui.dart' show dreamFonts;
+import '../dream_ui.dart' show dreamFonts,dreamActionFont;
 
 /// A separate selection per post. Never include a nickname or an adjacent
 /// message in Select All, even when messages from one author are grouped.
@@ -92,7 +92,7 @@ class _MessageTextState extends State<MessageText> {
     if(urls.isEmpty)return body;
     return Column(crossAxisAlignment:CrossAxisAlignment.start,children:[body,
       for(final uri in urls)
-        TextButton.icon(style:TextButton.styleFrom(textStyle:const TextStyle(fontFamilyFallback:dreamFonts)),onPressed:()async{
+        TextButton.icon(style:TextButton.styleFrom(textStyle:const TextStyle(fontFamily:dreamActionFont,fontFamilyFallback:dreamFonts)),onPressed:()async{
           try{if(await launchUrl(uri,mode:LaunchMode.externalApplication))return;}catch(_){
             // The link is still selectable in the original message.
           }

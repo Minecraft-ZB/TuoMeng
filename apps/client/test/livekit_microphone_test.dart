@@ -165,15 +165,11 @@ void main() {
         expect(call.arguments['rtpSenderId'], sender.senderId);
         final params = call.arguments['parameters'];
         final value = params['encodings'].single['maxBitrate'] as int;
-        if (params.length == 1) {
-          expect(params, {
-            'encodings': [
-              {'maxBitrate': value},
-            ],
-          });
-        } else {
-          expect(params['encodings'].single['ssrc'], 42123);
-        }
+        expect(params, {
+          'encodings': [
+            {'maxBitrate': value},
+          ],
+        }, reason: 'No branch may rewrite SSRC or active while changing bitrate');
         sender.updates.add(value);
         if (!sender.writing.isCompleted) sender.writing.complete();
         await sender.wait?.future;

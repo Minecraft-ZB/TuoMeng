@@ -76,12 +76,8 @@ internal class ChatSave(private val activity: Activity, messenger: BinaryMesseng
         val document = target
         output = null
         target = null
-        var complete = false
-        try {
-            stream?.close()
-            complete = success && stream != null
-        } finally {
-            if (!complete && document != null) {
+        completeDocument(stream, success) {
+            if (document != null) {
                 // ACTION_CREATE_DOCUMENT always creates a new document rather
                 // than returning an existing file. Never delete arbitrary URIs.
                 val resolver = activity.contentResolver

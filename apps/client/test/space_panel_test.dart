@@ -7,6 +7,7 @@ import 'package:tuomeng/core/space_client.dart';
 import 'package:tuomeng/features/room/space_panel.dart';
 
 class _SpaceApi extends TuoMengApiClient {
+  int? mention;
   String role = 'owner';
   bool unlocked = false, denied = false;
   bool teamIsText = false;
@@ -63,6 +64,10 @@ class _SpaceApi extends TuoMengApiClient {
       'channels': [
         {'id': 'default', 'name': '语音大厅', 'kind': 'voice', 'isDefault': true},
         {'id': 'chat', 'name': '闲聊', 'kind': 'text'},
+        if(mention!=null){
+          'id':'news','name':'这是一个名字特别长的提醒频道','kind':'text',
+          'unread':100,'latestMessageId':mention,'latestMentionId':mention,
+        },
         {'id': 'staff', 'name': '管理员频道', 'allowed': false},
         {
           'id': 'team',
@@ -165,6 +170,29 @@ void main() {
   }
 
   final submit = find.byKey(const Key('space_editor_submit'));
+  testWidgets('mobile counters stay visible and new mention opens the right channel once',(tester)async{
+    api.mention=5;
+    await mount(tester,width:320,height:568);
+    expect(find.textContaining('提到了你'),findsNothing);
+    expect(tester.widget<Badge>(find.byKey(const Key('channel_drawer_badge'))).isLabelVisible,isTrue);
+    await tap(tester,find.byTooltip('频道列表'));
+    final badge=find.byKey(const Key('unread_news'));
+    expect(badge,findsOneWidget);
+    expect(find.text('99+'),findsOneWidget);
+    expect(tester.getRect(badge).right,lessThan(320));
+    expect(tester.takeException(),isNull);
+    await tester.tapAt(const Offset(309,260));
+    await tester.pumpAndSettle();
+    api.mention=6;
+    await tester.pump(const Duration(seconds:4));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('提到了你'),findsOneWidget);
+    await tap(tester,find.text('查看'));
+    expect(api.history.last,'news');
+    await tester.pump(const Duration(seconds:4));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('提到了你'),findsNothing);
+  });
   testWidgets(
     'in-call mic and headphones are reachable on a compact screen without opening a voice channel',
     (tester) async {
@@ -334,8 +362,16 @@ void main() {
       await tap(tester, find.text('管理员和房主').last);
       await tester.enterText(find.byKey(const ValueKey('role-name-0')), '新朋友');
       await tap(tester, find.text('添加'));
+      for(final role in ['嘉宾','策划']){
+        final field=find.descendant(of:find.byKey(const ValueKey('role-name-0')),matching:find.byType(EditableText));
+        expect(tester.widget<EditableText>(field).focusNode.hasFocus,isTrue);
+        tester.testTextInput.enterText(role);
+        await tester.testTextInput.receiveAction(TextInputAction.done);
+        await tester.pump();
+        expect(tester.widget<EditableText>(field).controller.text,isEmpty);
+      }
       await tap(tester, submit);
-      expect(api.actions.single, containsPair('roles', ['队长', '后勤', '新朋友']));
+      expect(api.actions.single, containsPair('roles', ['队长', '后勤', '新朋友','嘉宾','策划']));
       expect(api.actions.single, containsPair('password', '测试口令'));
       expect(api.actions.single, containsPair('inviteRole', 'admin'));
       await tap(tester, find.byTooltip('管理 小雨'));

@@ -5,6 +5,8 @@ import io.github.minecraftzb.tuomeng.CallAudioFocus.Event.*
 import io.github.minecraftzb.tuomeng.CallAudioFocus.MediaDecision
 
 import org.junit.Test
+import java.io.IOException
+import java.io.OutputStream
 
 class CallAudioFocusTest {
     @Test fun focusAndModeOrdering() {
@@ -152,6 +154,31 @@ class CallAudioFocusTest {
         }
         for (prefix in listOf("//other", "/../private", "/%2e%2e", "/app?override", "path")) {
             check(!TuoMengNetwork.validServicePath(prefix))
+        }
+    }
+
+    @Test fun incompleteDownloadsRemoveOnlyThePickedDocument() {
+        var removed = 0
+        val discard = { removed++; Unit }
+        // Aborted before the provider even returned an output stream.
+        completeDocument(null, false, discard)
+        check(removed == 1)
+        for (failure in listOf("write", "close", "none")) {
+            var closed = false
+            val output = object : OutputStream() {
+                override fun write(b: Int) {
+                    if (failure == "write") throw IOException("provider full")
+                }
+                override fun close() {
+                    closed = true
+                    if (failure == "close") throw IOException("provider retired")
+                }
+            }
+            val saved = runCatching { output.write(1) }.isSuccess
+            val result = runCatching { completeDocument(output, saved, discard) }
+            check(result.isSuccess == (failure != "close"))
+            check(closed)
+            check(removed == (if (failure == "write") 2 else 3))
         }
     }
 }

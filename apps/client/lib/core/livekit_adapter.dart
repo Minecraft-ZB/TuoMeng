@@ -905,7 +905,7 @@ class RealLiveKitAdapter
       }
       try {
         await room.dispose();
-      } catch (_) {}
+      } catch (error) { Diagnostics.issue('mediaRelease',error); }
     }
   }
 

@@ -1,3 +1,4 @@
+import 'diagnostics.dart';
 import 'dart:convert';
 import 'dart:io';
 
@@ -31,6 +32,7 @@ class UserProfileSettings {
     this.callHotkeys = false,
     this.pttReleaseDelayMs = 180,
     this.audioProcessing = const AudioProcessingSettings(),
+    this.enhancedNoiseSuppression = false,
     bool? playbackSuppressionEnabled,
     this.playbackMode = PlaybackMode.auto,
     this.speakerModes=const {},
@@ -62,6 +64,7 @@ class UserProfileSettings {
   final bool gameHud,gameHudPassthrough,callHotkeys;
   final int pttReleaseDelayMs;
   final AudioProcessingSettings audioProcessing;
+  final bool enhancedNoiseSuppression;
   final bool? _playbackSuppressionEnabled;
   bool get playbackSuppressionEnabled =>
       _playbackSuppressionEnabled ?? audioProcessing.echoCancellation;
@@ -96,6 +99,7 @@ class UserProfileSettings {
     bool? gameHud, bool? gameHudPassthrough, bool? callHotkeys,
     int? pttReleaseDelayMs,
     AudioProcessingSettings? audioProcessing,
+    bool? enhancedNoiseSuppression,
     bool? playbackSuppressionEnabled,
     PlaybackMode? playbackMode,
     Map<String,PlaybackMode>? speakerModes,
@@ -129,6 +133,8 @@ class UserProfileSettings {
       callHotkeys:callHotkeys??this.callHotkeys,
       pttReleaseDelayMs: pttReleaseDelayMs ?? this.pttReleaseDelayMs,
       audioProcessing: audioProcessing ?? this.audioProcessing,
+      enhancedNoiseSuppression:
+          enhancedNoiseSuppression ?? this.enhancedNoiseSuppression,
       playbackSuppressionEnabled:
           playbackSuppressionEnabled ?? this.playbackSuppressionEnabled,
       playbackMode: playbackMode ?? this.playbackMode,
@@ -168,6 +174,7 @@ class UserProfileSettings {
         'callHotkeys':callHotkeys,
         'pttReleaseDelayMs': pttReleaseDelayMs,
         'audioProcessing': audioProcessing.toJson(),
+        'enhancedNoiseSuppression': enhancedNoiseSuppression,
         'playbackSuppressionEnabled': playbackSuppressionEnabled,
         'playbackMode': playbackMode.name,
         'speakerModes':speakerModes.map((id,v)=>MapEntry(id,v.name)),
@@ -223,6 +230,7 @@ class UserProfileSettings {
             ? json['audioProcessing'] as Map<String, dynamic>
             : null,
       ),
+      enhancedNoiseSuppression: json['enhancedNoiseSuppression'] == true,
       playbackSuppressionEnabled: json['playbackSuppressionEnabled'] is bool
           ? json['playbackSuppressionEnabled'] as bool
           : null,
@@ -284,7 +292,8 @@ class FileBackedProfileStore implements ProfileStore {
         await dir.create(recursive: true);
       }
       return File(p.join(dir.path, 'profile_settings.json'));
-    } catch (_) {
+    } catch (error) {
+        Diagnostics.issue('settingsRead',error);
       return null;
     }
   }
@@ -307,14 +316,17 @@ class FileBackedProfileStore implements ProfileStore {
           final interrupted = await File('${file.path}.tmp').exists();
           try {
             _fallback = (await SharedPreferences.getInstance()).containsKey(_prefsKey);
-          } catch (_) {
-            // Preferences may not be available on desktop.
+          } catch (error) {
+            // A fully written profile remains authoritative when the secondary
+            // preferences provider is unavailable (including desktop tests).
+            Diagnostics.issue('settingsRead',error);
           }
           return interrupted || _fallback
               ? settings.copyWith(manualMuted: true)
               : settings;
         }
-      } catch (_) {
+      } catch (error) {
+        Diagnostics.issue('settingsRead',error);
         // 文件损坏时继续尝试 SharedPreferences 或初始化默认配置。
       }
     }
@@ -335,7 +347,8 @@ class FileBackedProfileStore implements ProfileStore {
           return safe;
         }
       }
-    } catch (_) {
+    } catch (error) {
+        Diagnostics.issue('settingsRead',error);
       // 无关紧要，返回新生成的隔离身份配置。
     }
 
@@ -367,7 +380,8 @@ class FileBackedProfileStore implements ProfileStore {
           _fallback = !await prefs.remove(_prefsKey);
         }
         return;
-      } catch (_) {
+      } catch (error) {
+        Diagnostics.issue('settingsWrite',error);
         // 退回到 SharedPreferences。
       }
     }
@@ -375,8 +389,10 @@ class FileBackedProfileStore implements ProfileStore {
     try {
       final prefs = await SharedPreferences.getInstance();
       _fallback = await prefs.setString(_prefsKey, encoded);
-    } catch (_) {
-      // 测试环境或只读环境静默忽略。
+      if (!_fallback) Diagnostics.issue('settingsWrite',StateError('Preferences unavailable'));
+    } catch (error) {
+        Diagnostics.issue('settingsWrite',error);
+      // Keep the pending in-memory choice even when neither store is writable.
     }
   }
 }

@@ -11,10 +11,19 @@ class ChatCache {
     if(!_hash.hasMatch(owner))throw const FormatException();
     return Directory(p.join((await getApplicationCacheDirectory()).path,'channel-images-v2',owner));
   }
-  static Future<void> clear(String owner,{String? scope}) async{
+  static String spaceKey(String space) => sha256.convert(utf8.encode(space)).toString();
+  static Future<Directory> spaceRoot(String owner,String space) async =>
+      Directory(p.join((await root(owner)).path,spaceKey(space)));
+
+  // Permission loss can race thumbnail encoders after the tile has scrolled
+  // away. Invalidate outstanding disk writes as well as existing copies.
+  static int _generation=0;
+  static int get generation=>_generation;
+  static Future<void> clear(String owner,{String? space,String? scope}) async{
+    _generation++;
     if(scope!=null&&!_hash.hasMatch(scope))return;
     try{
-      final base=await root(owner);
+      final base=space==null ? await root(owner) : await spaceRoot(owner,space);
       final dir=scope==null?base:Directory(p.join(base.path,scope));
       if(!await dir.exists() || await FileSystemEntity.isLink(dir.path))return;
       final dirs=<Directory>[];

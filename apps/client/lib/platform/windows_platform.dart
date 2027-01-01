@@ -264,7 +264,7 @@ class WindowsPlatformBridge extends PlatformBridge
           ],
         ),
       );
-    } catch (_) {}
+    } catch (error) { Diagnostics.issue('window',error); }
   }
 
   @override
@@ -335,13 +335,13 @@ class WindowsPlatformBridge extends PlatformBridge
     try {
       await trayManager.destroy().timeout(const Duration(milliseconds: 600));
       _trayReady = false;
-    } catch (_) {}
+    } catch (error) { Diagnostics.issue('tray',error); }
     if (_windowReady) {
       try {
         await windowManager.setPreventClose(false);
         await windowManager.destroy().timeout(const Duration(milliseconds: 900));
         return;
-      } catch (_) {}
+      } catch (error) { Diagnostics.issue('window',error); }
     }
     exit(0);
   }
@@ -681,7 +681,7 @@ class WindowsPlatformBridge extends PlatformBridge
       trayManager.removeListener(this);
       try {
         await trayManager.destroy();
-      } catch (_) {}
+      } catch (error) { Diagnostics.issue('tray',error); }
     }
     await _lifecycleController.close();
     await _pttController.close();

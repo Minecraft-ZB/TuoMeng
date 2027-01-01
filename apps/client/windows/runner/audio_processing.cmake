@@ -15,8 +15,26 @@ FetchContent_Declare(dreamlink_absl
 FetchContent_Declare(dreamlink_apm
   URL https://freedesktop.org/software/pulseaudio/webrtc-audio-processing/webrtc-audio-processing-2.1.tar.gz
   URL_HASH SHA256=35e86b986d02ea15f3d04741a1a5a735ba399bc0fac0ee089c39480e35fc3253)
-FetchContent_MakeAvailable(dreamlink_absl dreamlink_apm)
+FetchContent_Declare(dreamlink_rnnoise
+  URL https://codeload.github.com/xiph/rnnoise/tar.gz/refs/tags/v0.1.1
+  URL_HASH SHA256=1641712c9ae31f3b364e8b2f2e0ec3ce24330e76055c151f695941b0ea5d3987)
+FetchContent_MakeAvailable(dreamlink_absl dreamlink_apm dreamlink_rnnoise)
 set(apm_root "${dreamlink_apm_SOURCE_DIR}/webrtc")
+
+# Xiph's complete 48 kHz denoiser, distinct from WebRTC's VAD-only weights.
+# The original embedded model ships statically. No per-user model downloads.
+set(noise_dir "${dreamlink_rnnoise_SOURCE_DIR}")
+add_library(tuomeng_rnnoise STATIC
+  "${noise_dir}/src/denoise.c" "${noise_dir}/src/rnn.c"
+  "${noise_dir}/src/rnn_data.c" "${noise_dir}/src/rnn_reader.c"
+  "${noise_dir}/src/pitch.c" "${noise_dir}/src/kiss_fft.c"
+  "${noise_dir}/src/celt_lpc.c")
+target_include_directories(tuomeng_rnnoise PRIVATE "${noise_dir}/include")
+target_compile_definitions(tuomeng_rnnoise PRIVATE _USE_MATH_DEFINES
+  _CRT_SECURE_NO_WARNINGS)
+set_target_properties(tuomeng_rnnoise PROPERTIES C_STANDARD 11)
+set_property(SOURCE "${CMAKE_CURRENT_LIST_DIR}/acoustic_processor.cpp"
+  APPEND PROPERTY INCLUDE_DIRECTORIES "${noise_dir}/include")
 
 # Only the x64 translation units of this exact upstream release. Keep AVX2
 # local to its runtime-dispatched kernels so ordinary x64 CPUs stay supported.
@@ -52,7 +70,7 @@ add_library(tuomeng_apm STATIC ${apm_src}
 target_include_directories(tuomeng_apm PRIVATE "${apm_root}")
 target_compile_definitions(tuomeng_apm PRIVATE WEBRTC_LIBRARY_IMPL
   WEBRTC_ENABLE_AVX2 WEBRTC_APM_DEBUG_DUMP=0 NDEBUG)
-target_link_libraries(tuomeng_apm PRIVATE absl::base absl::flags absl::strings
+target_link_libraries(tuomeng_apm PRIVATE tuomeng_rnnoise absl::base absl::flags absl::strings
   absl::numeric absl::synchronization absl::bad_optional_access)
 if(WIN32)
   target_compile_definitions(tuomeng_apm PRIVATE WEBRTC_WIN NOMINMAX
@@ -78,3 +96,5 @@ foreach(license LICENSE PATENTS common_audio/third_party/ooura/LICENSE
 endforeach()
 file(READ "${dreamlink_absl_SOURCE_DIR}/LICENSE" notice)
 file(APPEND "${apm_notices}" "\nAbseil 20240722.0\n${notice}\n")
+file(READ "${noise_dir}/COPYING" notice)
+file(APPEND "${apm_notices}" "\nXiph RNNoise 0.1.1\n${notice}\n")

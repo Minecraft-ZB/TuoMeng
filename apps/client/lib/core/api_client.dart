@@ -123,7 +123,10 @@ class TuoMengApiClient {
       Map<String,dynamic> error = {};
       try {
         error = jsonDecode(utf8.decode(data)) as Map<String,dynamic>;
-      } catch (_) {}
+      } catch (_) {
+        // A non-JSON response still has an authoritative HTTP status.
+        error = const {};
+      }
       throw parseErrorResponse(response.statusCode, error);
     }
     return data;

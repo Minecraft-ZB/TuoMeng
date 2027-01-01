@@ -44,6 +44,8 @@ struct Capture {
   HANDLE worker = nullptr;
   std::array<int16_t, 480> mono{};
   size_t used = 0;
+  bool packet_muted = false;
+  int flush_blocks = 0;
 
   Capture(const char* device, int options, void* audio, void* owner)
       : source(static_cast<libwebrtc::RTCAudioSource*>(audio)),
@@ -63,14 +65,31 @@ struct Capture {
 
   bool Send(CaptureFrame& frame, int64_t tick) {
     if (!Starting()) return false;
-    if (!track->enabled()) {
-      // Never enqueue captured samples while muted, including the handshake
-      // of a replacement track. Continue sending timing silence to WebRTC.
+    if (packet_muted || !track->enabled()) {
+      // A 10 ms frame may span a packet recorded while push-to-talk was off.
+      // Never deliver a partial muted frame. Flush the DSP's lookahead with
+      // zeroes and discard its tail before enabling the sender again.
+      packet_muted = false;
       mono.fill(0);
+      if (flush_blocks > 0) {
+        if (!frame.Process(tick, mono.data(), gain_percent.load())) return false;
+        --flush_blocks;
+      }
       source->CaptureFrame(mono.data(), 16, 48000, 1, 480);
       return true;
     }
+    if (flush_blocks > 0 && flush_blocks < 4) {
+      // Fast taps shorter than the processing delay can otherwise replay the
+      // previous syllable when the user unmutes.
+      std::array<int16_t, 480> silence{};
+      while (flush_blocks > 0) {
+        if (!frame.Process(tick - flush_blocks * 480, silence.data(),
+                           gain_percent.load())) return false;
+        --flush_blocks;
+      }
+    }
     if (!frame.Process(tick, mono.data(), gain_percent.load())) return false;
+    flush_blocks = 4;
     std::array<float, 480> level{};
     if (!frame.far_only)
       std::copy(frame.output.begin(), frame.output.end(), level.begin());
@@ -101,6 +120,8 @@ struct Capture {
     LARGE_INTEGER frequency{};
     QueryPerformanceFrequency(&frequency);
     used = 0;
+    packet_muted = false;
+    flush_blocks = 0;
     while (Starting()) {
       const auto signal = WaitForMultipleObjects(2, handles, FALSE, 1500);
       if (signal != WAIT_OBJECT_0 + 1) break;
@@ -121,9 +142,12 @@ struct Capture {
               48000. / static_cast<double>(frequency.QuadPart)) - size;
         }
         const auto* input = reinterpret_cast<const int16_t*>(data);
+        const bool muted = !track->enabled();
         bool ok = true;
         for (UINT32 j = 0; j < size && ok; ++j) {
-          mono[used++] = !data || (status & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : input[j];
+          packet_muted |= muted;
+          mono[used++] = muted || !data ||
+              (status & AUDCLNT_BUFFERFLAGS_SILENT) ? 0 : input[j];
           if (used == mono.size()) {
             used = 0;
             ok = Send(*frame, tick + j + 1);

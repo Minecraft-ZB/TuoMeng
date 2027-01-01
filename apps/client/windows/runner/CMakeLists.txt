@@ -30,6 +30,21 @@ if(TUOMENG_USE_APM)
   target_sources(${BINARY_NAME} PRIVATE "wasapi_microphone.cpp")
   target_link_libraries(${BINARY_NAME} PRIVATE tuomeng_apm)
   target_compile_definitions(${BINARY_NAME} PRIVATE TUOMENG_USE_APM)
+  if(NOT CMAKE_CROSSCOMPILING)
+    # This executable neither touches devices nor ships in the application.
+    add_executable(test_capture_chain EXCLUDE_FROM_ALL
+      "${CMAKE_CURRENT_SOURCE_DIR}/../../../../packaging/windows/test-acoustic-processor.cpp")
+    target_include_directories(test_capture_chain PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(test_capture_chain PRIVATE tuomeng_apm)
+    target_compile_definitions(test_capture_chain PRIVATE NOMINMAX TUOMENG_USE_APM)
+    set_target_properties(test_capture_chain PROPERTIES
+      RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/native-tests")
+    add_custom_command(TARGET test_capture_chain POST_BUILD
+      COMMAND $<TARGET_FILE:test_capture_chain>
+      COMMENT "Verifying echo, double talk, gain, long pauses and delay changes"
+      VERBATIM)
+    add_dependencies(${BINARY_NAME} test_capture_chain)
+  endif()
 else()
   target_sources(${BINARY_NAME} PRIVATE "microphone_gain.cpp")
 endif()

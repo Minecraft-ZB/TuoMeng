@@ -24,7 +24,7 @@ import 'profile_editor.dart';
 import '../settings/settings_page.dart';
 import '../secret_toggle.dart';
 import 'entry_dialog.dart';
-import '../space_join_id.dart';
+import 'server_list_item.dart';
 import '../update/update_dialog.dart';
 
 class HomePage extends StatefulWidget {
@@ -422,11 +422,19 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     String? remove;
     while(mounted){
       try{
-        final list = await lobby.devices(remove:remove);
+        final snapshot = await lobby.devices(remove:remove);
+        final list = snapshot.devices;
+        final recovered = snapshot.recoveredAt;
         if(!mounted)return;
         remove = await showDialog<String>(context:context,builder:(dialog)=>SimpleDialog(
           title:const Text('登录设备'),
           children:[
+            if (recovered!=null)
+              ListTile(
+                leading:const Icon(Icons.key),
+                title:Text('上次使用恢复码  ${recovered.toString().substring(0,16)}'),
+                subtitle: const Text('如果不是你操作的，请退出其他设备，重新生成恢复码。'),
+              ),
             for(final d in list)
               ListTile(
                 title: Text(d['current']==true ? '当前设备' : '其他设备 · ${(d['id'] as String).substring(0,6)}'),
@@ -559,8 +567,20 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  List<Widget> _notices() {
+  Widget? _updateBanner(){
     final update = widget.updateService.state;
+    if (!update.shouldPrompt(room.settings.dismissedUpdateBuild))return null;
+    return _UpdateBanner(
+      versionLabel:'v${update.availableRelease!.version}',
+      onOpenDialog:()=>showDialog<void>(
+        context:context,
+        builder:(_)=>UpdateDialog(roomController:room,updateService:widget.updateService),
+      ),
+    );
+  }
+
+  List<Widget> _notices({bool updates=true}) {
+    final banner=updates?_updateBanner():null;
     final problem = lobby.error ?? room.errorMessage ?? lobby.warning;
     final notice = room.statusMessage;
     return [
@@ -584,17 +604,8 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ),
           ),
         ),
-      if (update.shouldPrompt(room.settings.dismissedUpdateBuild)) ...[
-        _UpdateBanner(
-          versionLabel: 'v${update.availableRelease!.version}',
-          onOpenDialog: () => showDialog<void>(
-            context: context,
-            builder: (_) => UpdateDialog(
-              roomController: room,
-              updateService: widget.updateService,
-            ),
-          ),
-        ),
+      if (banner!=null) ...[
+        banner,
         const SizedBox(height: 12),
       ],
       if (room.micPermission == MicPermissionState.permanentlyDenied)
@@ -699,9 +710,10 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   );
 
   Widget _welcome(BoxConstraints bounds) {
-    final wide = bounds.maxWidth >= 740 || (bounds.maxWidth >= 645 && bounds.maxHeight < 530);
+    final wide = bounds.maxWidth >= 740 || (bounds.maxWidth >= 645 && bounds.maxWidth>bounds.maxHeight);
     final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-    final compact = bounds.maxHeight < 530;
+    final compact = bounds.maxHeight < (wide ? 665 : 530);
+    final update=compact && wide ? _updateBanner() : null;
     final panoramaHeight = keyboard || compact
         ? 60.0
         : (bounds.maxHeight * .31).clamp(172.0, 276.0);
@@ -731,7 +743,11 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             ],
           ),
         ),
-        if (wide && !compact)
+        if(update!=null)
+          Positioned(left:20,right:20,bottom:22,child:Material(
+            color:channelBase,borderRadius:BorderRadius.circular(12),child:update,
+          ))
+        else if (wide && bounds.maxHeight>475)
           Positioned(
             left: inset,
             bottom: 37,
@@ -758,7 +774,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           mainAxisSize: MainAxisSize.min,
-          children: _login(compact:compact),
+          children: _login(compact:compact,moveUpdate:update!=null),
         ),
       ),
     );
@@ -810,7 +826,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  List<Widget> _login({bool compact=false}) {
+  List<Widget> _login({bool compact=false,bool moveUpdate=false}) {
     final saved = lobby.savedName;
     final waiting = lobby.waiting;
     final busy = lobby.busy;
@@ -846,7 +862,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         ],
       ),
       SizedBox(height: compact ? 10:24),
-      if (!compact || !lobby.ready || lobby.error != null) ..._notices(),
+      if (!compact || !lobby.ready || lobby.error != null) ..._notices(updates:!moveUpdate),
       if(lobby.usingCustomService)
         Padding(padding:const EdgeInsets.only(bottom:10),child:Text('自建服务 · ${lobby.endpoint}',maxLines:3,overflow:TextOverflow.ellipsis,style:const TextStyle(color:dreamLilac,fontSize:12))),
       if (Diagnostics.instance case final log?)
@@ -986,7 +1002,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
               textInputAction: TextInputAction.done,
               onSubmitted: (_) => _loginWithNickname(),
               decoration: InputDecoration(
-                hintText: '粘贴服主发来的内测码',
+                hintText: '请输入内测码',
                 prefixIcon: const Icon(Icons.lock_outline_rounded, size: 20),
                 suffixIcon: Row(mainAxisSize:MainAxisSize.min,children:[
                   SecretToggle(hidden:_hideBeta,toggle:()=>setState(()=>_hideBeta=!_hideBeta)),
@@ -1069,7 +1085,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
         if (!lobby.local && lobby.providers.isEmpty)
           const Text('服主还没有启用登录方式，请联系服主。', textAlign: TextAlign.center),
       ],
-      if (compact && lobby.ready && lobby.error == null) ..._notices(),
+      if (compact && lobby.ready && lobby.error == null) ..._notices(updates:!moveUpdate),
       if (!lobby.waiting) ...[
         const SizedBox(height: 14),
         if (!lobby.fixedService) TextButton.icon(
@@ -1576,12 +1592,9 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
                       const SizedBox(height: 22),
                       for (final s in _order.ordered(lobby.spaces)) ...[
                         const Divider(height: 1, color: workspaceLine),
-                        Material(
-                          color: Colors.transparent,
-                          child: InkWell(
-                            onTap: () => _browse(s),
-                            child: _space(s, wide, busy),
-                          ),
+                        ServerListItem(
+                          key:ValueKey(s.id),space:s,photo:lobby.serverPortrait(s),wide:wide,busy:busy,
+                          onOpen:()=>_browse(s), onVoice:()=>_talk(s),onAction:(v)=>_spaceAction(s,v),
                         ),
                       ],
                       if (lobby.spaces.isEmpty)
@@ -1624,163 +1637,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
     );
   }
 
-  Widget _space(Space s, bool wide, bool busy) {
-    void open() => _browse(s);
-    final details = InkWell(
-      onTap:busy ? null : open,
-      borderRadius:BorderRadius.circular(8),
-      child:Row(
-      children: [
-        InkWell(
-          borderRadius: BorderRadius.circular(30),
-          onTap: busy ? null : open,
-          child: ServerMark(
-            space: s,
-            size: wide ? 46 : 36,
-            photo: lobby.serverPortrait(s),
-          ),
-        ),
-        const SizedBox(width: 12),
-        Expanded(
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              InkWell(
-                onTap: busy ? null : open,
-                child: Row(
-                  children: [
-                    if (s.locked)
-                      const Padding(
-                        padding: EdgeInsets.only(right: 5),
-                        child: Tooltip(
-                          message: '加入需密码',
-                          child: Icon(
-                            Icons.lock_rounded,
-                            size: 16,
-                            color: dreamLilac,
-                          ),
-                        ),
-                      ),
-                    Flexible(
-                      child: Text(
-                        s.name,
-                        maxLines: wide?1:2,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          fontSize: 17,
-                          color: moonlight,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 4),
-              Text(
-                '${s.members} 位成员 · 累计 ${s.totalMembers} 人${s.owner
-                    ? ' · 房主'
-                    : s.admin
-                    ? ' · 管理员'
-                    : ''}',
-                maxLines: 2,
-                overflow: TextOverflow.ellipsis,
-                style: const TextStyle(fontSize: 12, color: starlight),
-              ),
-              if (wide && s.invite != null) _joinId(s, busy),
-            ],
-          ),
-        ),
-      ],
-    ));
-    final menu = PopupMenuButton<String>(
-      tooltip: '服务器管理',
-      enabled: !busy,
-      onSelected: (v) => _spaceAction(s, v),
-      /* Server grouping is local to the signed-in account. */
-      icon: const Icon(Icons.more_horiz_rounded, color: starlight),
-      itemBuilder: (_) => [
-        const PopupMenuItem(value:'folder',child:Text('整理服务器分组')),
-        if (s.invite != null) ...const [
-          PopupMenuItem(value: 'code', child: Text('复制加入 ID')),
-          PopupMenuItem(value: 'link', child: Text('复制邀请链接')),
-        ],
-        if (s.owner) ...[
-          const PopupMenuItem(value: 'appearance', child: Text('服务器名称与头像')),
-          const PopupMenuItem(value: 'rotate', child: Text('更换邀请码')),
-          const PopupMenuItem(
-            value: 'delete',
-            child: Text('删除服务器', style: TextStyle(color: dreamCoral)),
-          ),
-        ] else
-          const PopupMenuItem(value: 'leave', child: Text('退出服务器')),
-      ],
-    );
-    final invite = OutlinedButton.icon(
-      onPressed: busy ? null : () => _spaceAction(s, 'link'),
-      icon: const Icon(Icons.person_add_alt_rounded, size: 17),
-      label: const Text('邀请好友'),
-      style: OutlinedButton.styleFrom(
-        padding: EdgeInsets.symmetric(horizontal: wide ? 16 : 5),
-        foregroundColor: moonlight,
-        minimumSize: const Size(0, 42),
-      ),
-    );
-    final talk = FilledButton.icon(
-      onPressed: busy ? null : () => _talk(s),
-      icon: const SoundGlyph(size: 16),
-      label: const Text('加入语音'),
-      style: FilledButton.styleFrom(
-        backgroundColor: const Color(0xFF163B40),
-        foregroundColor: dreamMint,
-        minimumSize: const Size(0, 42),
-        padding: EdgeInsets.symmetric(horizontal: wide ? 18 : 5),
-      ),
-    );
-    return Padding(
-      key: ValueKey(s.id),
-      padding: EdgeInsets.fromLTRB(wide ? 22 : 15, 16, wide ? 10 : 15, 16),
-      child: wide
-          ? Row(
-              children: [
-                Expanded(child: details),
-                if (s.invite != null) ...[invite, const SizedBox(width: 12)],
-                talk,
-                const SizedBox(width: 4),
-                menu,
-              ],
-            )
-          : Column(
-              children: [
-                Row(
-                  children: [
-                    Expanded(child: details),
-                    menu,
-                  ],
-                ),
-                if (s.invite != null)
-                  Align(
-                    alignment: Alignment.centerLeft,
-                    child: _joinId(s, busy),
-                  ),
-                const SizedBox(height: 12),
-                Row(
-                  children: [
-                    if (s.invite != null) ...[
-                      Expanded(child: invite),
-                      const SizedBox(width: 10),
-                    ],
-                    Expanded(child: talk),
-                  ],
-                ),
-              ],
-            ),
-    );
-  }
 
-  Widget _joinId(Space space,bool busy)=>Padding(padding:const EdgeInsets.only(top:7),
-    child:SpaceJoinIdChip(space.invite!, actionKey:ValueKey('join-id-${space.id}'),
-      onCopy:busy?null:()=>_copy(space.invite!,'加入 ID'),large:MediaQuery.sizeOf(context).width < 740));
 }
 
 class _UpdateBanner extends StatelessWidget {

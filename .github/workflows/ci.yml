@@ -57,6 +57,9 @@ jobs:
       - name: Run Shift Left open-source hygiene check
         run: node scripts/hygiene-check.mjs --all
 
+      - name: Reject silent exception handlers
+        run: node scripts/check-error-handling.mjs
+
       - name: Check the bundled HTTPS service before building
         run: node packaging/updates/verify-service.mjs config
 
@@ -127,6 +130,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Inno Setup and the Chinese installer
+        shell: pwsh
+        run: ./packaging/windows/prepare-inno.ps1
+
       - name: Verify the native Windows audio path without opening devices
         shell: pwsh
         run: |
@@ -195,16 +202,6 @@ jobs:
 
       - name: Verify the service inside the Windows program
         run: node packaging/updates/verify-service.mjs windows
-
-      - name: Ensure Inno Setup (iscc) is available
-        shell: pwsh
-        run: |
-          $hasIscc = (Get-Command iscc -ErrorAction SilentlyContinue) -or
-            (Test-Path (Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\ISCC.exe"))
-          $lang = Join-Path ${env:ProgramFiles(x86)} "Inno Setup 6\Languages\ChineseSimplified.isl"
-          if (-not $hasIscc -or !(Test-Path -LiteralPath $lang)) {
-            choco upgrade innosetup -y --no-progress
-          }
 
       - name: Test Windows installer packaging
         run: node --test packaging/updates/windows-installer.test.mjs
