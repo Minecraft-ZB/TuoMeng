@@ -78,6 +78,20 @@ export class AttachmentStorage {
     }
     return count;
   }
+  private writers = 0;
+  private removing?: Promise<void>;
+  // A reused block may be older than the grace period. Never unlink it
+  // between linking the file and committing the corresponding reference.
+  async whileWriting<T>(work: () => Promise<T>): Promise<T> {
+    this.writers++;
+    try {
+      if (this.removing) await this.removing;
+      return await work();
+    } finally {
+      this.writers--;
+    }
+  }
+
   // Leave a grace period for interrupted writes and backup snapshots.
   async collect(graceMs = 24*3600000) {
     if (!this.root) return 0;
@@ -89,10 +103,16 @@ export class AttachmentStorage {
       for (const item of await readdir(base,{withFileTypes:true})) {
         if(!item.isFile() || !/^[a-f0-9]{64}(?:\.[a-f0-9-]{36}\.part)?$/.test(item.name)) continue;
         const path=join(base,item.name);
-        if ((await stat(path)).mtimeMs >= before) continue;
+        const info = await stat(path).catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+          return undefined;
+        });
+        if (!info || info.mtimeMs >= before || this.writers || this.removing) continue;
+        if (!this.db.isOpen) return count;
         if(!this.db.prepare('SELECT 1 FROM space_file_blocks WHERE digest=? LIMIT 1').get(item.name)){
-          await unlink(path);
-          count++;
+          this.removing = unlink(path);
+          try { await this.removing; count++; }
+          finally { this.removing = undefined; }
         }
       }
     }

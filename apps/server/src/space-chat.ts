@@ -139,7 +139,19 @@ export class SpaceChat {
     this.parts = new ChatParts(db);
   }
 
-  public expireUploads() { this.parts.sweep(); }
+  private nextCollect = 0;
+  private collecting = false;
+  public async expireUploads() {
+    this.parts.sweep();
+    if (this.collecting || Date.now() < this.nextCollect) return;
+    this.collecting = true;
+    try {
+      await this.parts.storage.collect();
+      this.nextCollect = Date.now() + 6 * 3600_000;
+    } finally {
+      this.collecting = false;
+    }
+  }
 
   // Called only after channel authorization. Saturate the label at 99+,
   // so a long absence is never a full history scan for every channel.

@@ -888,6 +888,55 @@ test('HTTP beta admits invited users without enabling development or legacy anon
   assert.equal(left.status, 200);
 });
 
+test('a queued channel broadcast yields and rechecks permission for every remaining receiver', async t => {
+  const { SpaceEvents } = await import('../space-events.js');
+  const { EventEmitter } = await import('node:events');
+  const events = new SpaceEvents();
+  t.after(() => events.close());
+  const done = new EventEmitter();
+  const received: number[] = [];
+  let allowed = true;
+  for (let i=0; i<16; i++) {
+    const res = Object.assign(new EventEmitter(), {
+      writeHead() {}, end() {}, writableLength:0,
+      write(data:string) {
+        if (data !== 'data: chat/public\n\n') return;
+        received.push(i);
+        if (i===0) setImmediate(() => { allowed=false; });
+        if (i===15) done.emit('last');
+      },
+    });
+    events.open({res:res as unknown as import('node:http').ServerResponse,
+      account:String(i), space:'group', check:channel => !channel || allowed || i===15});
+  }
+  events.notify('group','public');
+  const timeout = setTimeout(() => done.emit('error', new Error('notification timeout')), 2000);
+  try { await EventEmitter.once(done,'last'); }
+  finally { clearTimeout(timeout); }
+  assert.equal(received[0],0);
+  assert.equal(received.at(-1),15);
+  assert.ok(received.length<=9);
+});
+
+test('successful friends on one network have independent join and sign-in attempts', async t => {
+  const betaCode = crypto.randomUUID();
+  const server = await startTestServer({betaPasscode: betaCode, joinRateLimitMaxAttempts: 1});
+  t.after(() => server.close());
+  const post = (path:string, body:object, token?:string) => jsonRequest(
+    server.baseUrl,'POST','/api/v1/'+path,{body, headers:token ? bearer(token) : {}});
+  const login = async (nickname:string) => {
+    const result = await post('auth/local',{nickname,betaCode});
+    assert.equal(result.status,201);
+    return result.body.token;
+  };
+  const [owner,a,b] = await Promise.all(['房主','甲','乙'].map(login));
+  const {inviteCode} = (await post('spaces',{name:'同网'},owner)).body;
+  for(const user of [a,b]){
+    assert.equal((await post('spaces/join',{inviteCode},user)).status,200);
+    assert.equal((await post('spaces/join',{inviteCode},user)).status,429);
+  }
+});
+
 test('HTTP beta local sign-in shares the configured attempt limit', async t => {
   const server = await startTestServer(loadConfig({
     ...productionSettings(), TUOMENG_BETA_PASSCODE: crypto.randomUUID(), JOIN_RATE_LIMIT_MAX_ATTEMPTS: '1',

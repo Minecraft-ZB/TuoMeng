@@ -4,13 +4,37 @@ type Client = { res:ServerResponse; account:string; space:string; check:(channel
 export class SpaceEvents {
   private clients=new Set<Client>();
   private pending=new Map<string,NodeJS.Timeout>();
-  private ping=setInterval(()=>{
-    for(const c of this.clients)this.emit(c,'ping');
-  },15000).unref();
+  private queue: Array<{receivers:Client[]; offset:number; event:string; channel?:string}> = [];
+  private work?: NodeJS.Immediate;
+  private ping=setInterval(()=>this.broadcast('ping'),15000).unref();
+  // Bound synchronous SQLite and socket work per tick. Check access at
+  // delivery, including for clients waiting behind an earlier broadcast.
+  private broadcast(event:string, space?:string, channel?:string){
+    const receivers = [...this.clients].filter(c => !space || space === c.space);
+    if (!receivers.length) return;
+    this.queue.push({receivers,offset:0,event,...(channel ? {channel} : {})});
+    this.work ??= setImmediate(this.flush);
+  }
+  private flush = () => {
+    const until = performance.now() + 2;
+    for(let i=0; i<8 && this.queue.length; i++){
+      const job = this.queue[0]!;
+      const client = job.receivers[job.offset++]!;
+      if(this.clients.has(client) && !client.res.writableEnded) {
+        this.emit(client,job.event,job.channel);
+      }
+      if(job.offset === job.receivers.length) this.queue.shift();
+      if(performance.now() >= until) break;
+    }
+    this.work = this.queue.length ? setImmediate(this.flush) : undefined;
+  };
   private emit(c:Client, event:string, channel?:string){
     try{
-      if(!c.check() || c.res.writableLength>16384){ c.res.end(); return; }
-      if(channel && !c.check(channel))return;
+      if(c.res.writableLength>16384){ c.res.end(); return; }
+      if(!c.check(channel)){
+        if(!channel)c.res.end();
+        return;
+      }
       c.res.write('data: '+event+'\n\n');
     }catch{ c.res.end(); }
   }
@@ -33,13 +57,13 @@ export class SpaceEvents {
     if(this.pending.has(key))return;
     this.pending.set(key,setTimeout(()=>{
       this.pending.delete(key);
-      for(const c of this.clients)if(!space||space===c.space){
-        this.emit(c,channel?'chat/'+channel:'space',channel);
-      }
+      this.broadcast(channel?'chat/'+channel:'space',space,channel);
     },120).unref());
   }
   close(){
     clearInterval(this.ping);
+    if(this.work)clearImmediate(this.work);
+    this.queue.length=0;
     for(const timer of this.pending.values())clearTimeout(timer);
     this.pending.clear();
     for(const c of this.clients)c.res.end();

@@ -136,6 +136,10 @@ function table(target: AvatarTarget) {
 export class Avatars {
   private readonly writes = new SlidingWindowRateLimiter(60_000, 12);
   private readonly busy = new Set<string>();
+  // Buffer and decode at most three uploads at once. Unrelated accounts
+  // wait with the request stream paused, without holding a decoded frame.
+  private active = 0;
+  private waiters: Array<() => void> = [];
 
   constructor(private readonly db: DatabaseSync) {}
 
@@ -150,7 +154,7 @@ export class Avatars {
     clear: boolean, authorize: () => void) {
     const rate = this.writes.checkAndConsume(actorId);
     if (!rate.allowed) throw Errors.rateLimited(rate.retryAfterSeconds);
-    if (this.busy.has(actorId) || this.busy.size >= 3) throw Errors.rateLimited(2);
+    if (this.busy.has(actorId)) throw Errors.rateLimited(2);
     authorize();
     const name = table(target);
     if (clear) {
@@ -158,8 +162,15 @@ export class Avatars {
       return { avatarVersion: null };
     }
     this.busy.add(actorId);
-    const deadline = setTimeout(()=>req.destroy(),30_000).unref();
+    const deadline = setTimeout(() => req.destroy(), 30_000).unref();
     try {
+      if (this.active === 3) {
+        await new Promise<void>(resolve => this.waiters.push(resolve));
+        if (req.destroyed) throw Errors.invalidInput('头像上传已中断，请重试。');
+        authorize();
+      } else {
+        this.active++;
+      }
       const output = await encodeAvatar(await receiveImage(req));
       // The session or space may have disappeared during upload or decoding.
       authorize();
@@ -171,6 +182,9 @@ export class Avatars {
     } finally {
       clearTimeout(deadline);
       this.busy.delete(actorId);
+      const next = this.waiters.shift();
+      if (next) next();
+      else this.active--;
     }
   }
 }

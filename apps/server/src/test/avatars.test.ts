@@ -67,6 +67,30 @@ test('a highly compressed AVIF must fit the decoder budget before resizing', asy
   await assert.rejects(encodeAvatar(encoded), { code: 'INVALID_INPUT' });
 });
 
+test('ten accounts changing avatars at once queue instead of rejecting unrelated users', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const identity = new IdentityService(db, []);
+  const avatars = new Avatars(db);
+  const bytes = await sharp(still).png().toBuffer();
+  let readers = 0, peak = 0;
+  const changes = Array.from({ length: 10 }, (_, i) => {
+    const { user, token } = identity.local('成员' + i);
+    const req = Object.assign(Readable.from((async function* () {
+      peak = Math.max(++readers, peak);
+      await new Promise<void>(resolve => setImmediate(resolve));
+      readers--;
+      yield bytes;
+    })()), { headers: {} }) as IncomingMessage;
+    return avatars.change(user.id, { kind: 'user', id: user.id }, req, false,
+      () => { identity.authenticate(token); });
+  });
+  const results = await Promise.all(changes);
+  assert.equal(peak, 3);
+  assert.equal(new Set(results.map(r => r.avatarVersion)).size, 10);
+  assert.equal(db.prepare('SELECT COUNT(*) n FROM user_avatars').get()?.n, 10);
+});
+
 test('avatar save rechecks identity after decoding, rejects overlap and limits writes per account', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());

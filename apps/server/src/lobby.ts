@@ -61,18 +61,30 @@ export class Lobby {
     this.avatars = new Avatars(this.db);
     this.presence = setInterval(()=>void Promise.all([rooms.checkPresence(),this.spaces.expireLimits()]).catch(()=>console.warn('voice.presence.failed')),10_000).unref();
     this.uploadCleanup = setInterval(() => {
-      try { this.spaces.chat.expireUploads(); }
-      catch { /* retry on the next sweep, without logging database details */ }
+      void this.spaces.chat.expireUploads().catch(() => console.warn('chat.upload_cleanup.failed'));
     }, 5 * 60_000).unref();
     this.attempts = new SlidingWindowRateLimiter(config.joinRateLimitWindowMs, config.joinRateLimitMaxAttempts);
   }
 
   close(): void { this.events.close(); clearInterval(this.uploadCleanup); clearInterval(this.presence); this.rooms.close(); this.monitor.close(); this.db.close(); }
 
+  // Allow friends on one Wi-Fi to share a coarse request budget while
+  // preserving the configured threshold for failed sign-in attempts.
+  private countFailedLogin<T>(path: string, ip: string, login: () => T): T {
+    const key = path + ':' + ip;
+    const limit = this.attempts.checkAndConsume(key, Date.now(), false);
+    if (!limit.allowed) throw Errors.rateLimited(limit.retryAfterSeconds);
+    try { return login(); }
+    catch (error) {
+      this.attempts.checkAndConsume(key);
+      throw error;
+    }
+  }
+
   async handle(req: http.IncomingMessage, res: http.ServerResponse, url: URL, ctx: RequestEndpointContext): Promise<void> {
     const path = url.pathname.slice('/api/v1'.length);
     const post = req.method === 'POST';
-    if (post && ['/auth/logout', '/auth/poll', '/auth/device'].includes(path)) {
+    if (post && ['/auth/logout', '/auth/poll', '/auth/device', '/auth/local', '/auth/renew'].includes(path)) {
       const r = this.deviceRequests.checkAndConsume(path + ':' + ctx.clientIp);
       if (!r.allowed) throw Errors.rateLimited(r.retryAfterSeconds);
     }
@@ -111,7 +123,7 @@ export class Lobby {
         createSecretRequired: Boolean(this.config.roomCreateSecret),
       });
     }
-    if (post && ['/auth/local', '/auth/start', '/auth/recover', '/auth/renew', '/auth/recovery', '/spaces', '/spaces/join'].includes(path)) {
+    if (post && ['/auth/start', '/auth/recover'].includes(path)) {
       const limit = this.attempts.checkAndConsume(path + ':' + ctx.clientIp);
       if (!limit.allowed) throw Errors.rateLimited(limit.retryAfterSeconds);
     }
@@ -125,11 +137,14 @@ export class Lobby {
     if (post && path === '/auth/local') {
       if (!local) throw Errors.unauthorized('当前服务不支持本地试用');
       const { nickname, betaCode } = await readJsonBody(req);
-      if (this.config.betaPasscode && (typeof betaCode !== 'string' ||
-          !timingSafeStringEqual(betaCode.trim(), this.config.betaPasscode))) {
-        throw Errors.unauthorized('请填写正确的内测邀请码');
-      }
-      return sendJson(res, 201, this.identities.local(nickname));
+      const login = this.countFailedLogin(path, ctx.clientIp, () => {
+        if (this.config.betaPasscode && (typeof betaCode !== 'string' ||
+            !timingSafeStringEqual(betaCode.trim(), this.config.betaPasscode))) {
+          throw Errors.unauthorized('请填写正确的内测邀请码');
+        }
+        return this.identities.local(nickname);
+      });
+      return sendJson(res, 201, login);
     }
 
     if (post && local && path === '/auth/recover') {
@@ -144,12 +159,16 @@ export class Lobby {
       return sendJson(res, 200, this.identities.remember(token));
     }
     if (post && local && path === '/auth/renew') {
-      return sendJson(res, 200, this.identities.renew(token));
+      return sendJson(res, 200, this.countFailedLogin(path, ctx.clientIp, () => this.identities.renew(token)));
+    }
+    const actor = this.identities.authenticate(token);
+    if (post && ['/auth/recovery', '/spaces', '/spaces/join'].includes(path)) {
+      const limit = this.attempts.checkAndConsume(path + ':' + actor.id);
+      if (!limit.allowed) throw Errors.rateLimited(limit.retryAfterSeconds);
     }
     if (post && local && path === '/auth/recovery') {
       return sendJson(res, 200, this.identities.rotateRecovery(token));
     }
-    const actor = this.identities.authenticate(token);
     if(post && (path.startsWith('/spaces/') || path==='/auth/profile' || path.startsWith('/auth/avatar'))) {
       res.once('finish',()=>{
         if(res.statusCode!==200 && res.statusCode!==201)return;

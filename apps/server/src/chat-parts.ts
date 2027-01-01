@@ -132,6 +132,10 @@ export class ChatParts {
       if (text.trim()) t.nonblank = 1;
       if (!t.received) t.preview = text.slice(0, 512).replace(/[\uD800-\uDBFF]$/, '');
     }
+    return this.storage.whileWriting(() => this.writePart(t, data, next, check));
+  }
+
+  private async writePart(t: Transfer, data: Buffer, next: number, check: () => unknown) {
     const hash = await this.storage.stage(data);
     check();
     this.db.exec('BEGIN IMMEDIATE');

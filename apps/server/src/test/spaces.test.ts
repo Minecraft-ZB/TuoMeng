@@ -867,6 +867,15 @@ test('disk uploads survive bad chunks, lost responses, rollback, and checksum fa
   chat.cancel(owner,id,channel,aborted.uploadId);
   assert.equal(db.prepare('SELECT count(*) n FROM space_file_parts').get()?.n,0);
   const store=new AttachmentStorage(db);
+  const unused = Buffer.from('unreferenced test block');
+  const digest = (await store.stage(unused))!;
+  const unusedPath = join(store.root!, digest.slice(0, 2), digest);
+  const { utimesSync, existsSync } = await import('node:fs');
+  utimesSync(unusedPath, 1, 1);
+  assert.equal(await store.whileWriting(() => store.collect()), 0);
+  assert.equal(existsSync(unusedPath), true);
+  await chat.expireUploads();
+  assert.equal(existsSync(unusedPath), false);
   assert.equal(await store.convert('verify'),2);
   assert.equal(await store.convert('inline'),2);
   assert.ok(bytes.equals(db.prepare('SELECT content FROM space_file_parts WHERE pos=0').get()?.content as Uint8Array));

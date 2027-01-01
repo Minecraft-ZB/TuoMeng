@@ -179,7 +179,7 @@ export class SlidingWindowRateLimiter {
     this.maxBuckets = maxBuckets;
   }
 
-  public checkAndConsume(key: string, nowMs = Date.now()): { allowed: boolean; retryAfterSeconds: number } {
+  public checkAndConsume(key: string, nowMs = Date.now(), consume = true): { allowed: boolean; retryAfterSeconds: number } {
     const cutoff = nowMs - this.windowMs;
     let timestamps = this.buckets.get(key);
     if (timestamps) {
@@ -204,6 +204,7 @@ export class SlidingWindowRateLimiter {
       };
     }
 
+    if (!consume) return { allowed: true, retryAfterSeconds: 0 };
     timestamps.push(nowMs);
     this.buckets.set(key, timestamps);
 
