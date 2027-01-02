@@ -30,6 +30,7 @@ const allowed = new Set([
   'voice.gap',
   'voice.leave',
   'voice.disconnect',
+  'share.state',
   'audio.state',
   'audio.issue',
   'network.route',
@@ -43,6 +44,7 @@ const keys = new Set(
     'quality voiceMode deviceCount direct background connected missing maxBitrate red packetLoss sampleMs call seq elapsedMs ' +
     'category stalled endpoint uptimeMs skipped trace p50Ms p95Ms transport candidate captureFrames referenceFrames echoDelayMs ' +
     'captureSession inputDbfs referenceDbfs apmDbfs filteredDbfs outputDbfs matchedFrames voicedFrames mutedFrames discontinuities reopens recoveries recoveryReason gainPercent ' +
+    'sharing watching shareAudio videoWidth videoHeight videoFps videoDrops videoLimitKbps viewers videoSendKbps videoRecvKbps ' +
     'point autoGain echoCancellation noiseSuppression enhancedNoise legacyEcho suppressPlayback balance'
   ).split(' '),
 );

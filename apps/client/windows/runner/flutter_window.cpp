@@ -16,6 +16,7 @@
 #include "windows_cue.h"
 #include "playback_suppression.h"
 #include "physical_interfaces.h"
+#include "screen_source.h"
 #include "windows_shell.h"
 
 namespace {
@@ -34,6 +35,32 @@ void HandleNetworkMethod(const flutter::MethodCall<Value>& call,
 
 void HandleAudioMethod(const flutter::MethodCall<Value>& call,
                        std::unique_ptr<flutter::MethodResult<Value>> result) {
+  if (call.method_name() == "prepareDesktopSource") {
+    const auto* args = std::get_if<flutter::EncodableMap>(call.arguments());
+    if (!args || !args->count(Value("id")) || !args->count(Value("window"))) {
+      result->Error("desktop", "Missing source");
+      return;
+    }
+    const auto* id = std::get_if<std::string>(&args->at(Value("id")));
+    const auto* window = std::get_if<bool>(&args->at(Value("window")));
+    if (!id || !window) {
+      result->Error("desktop", "Invalid source");
+      return;
+    }
+    RECT bounds{};
+    if (*window) {
+      if (!tuomeng::ScreenWindowPid(*id, &bounds)) {
+        result->Error("desktop", "Window unavailable");
+        return;
+      }
+    } else {
+      bounds = tuomeng::ScreenSizeHint(*id);
+    }
+    result->Success(Value(flutter::EncodableList{
+        Value(static_cast<int>(bounds.right - bounds.left)),
+        Value(static_cast<int>(bounds.bottom - bounds.top))}));
+    return;
+  }
   if (call.method_name() == "playChannelSound") {
     const auto* wav = std::get_if<std::vector<uint8_t>>(call.arguments());
     result->Success(Value(wav && tuomeng::PlayCue(*wav)));

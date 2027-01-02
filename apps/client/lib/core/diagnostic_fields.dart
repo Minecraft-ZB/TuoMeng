@@ -16,6 +16,7 @@ const _kinds = {
   'voice.gap',
   'voice.leave',
   'voice.disconnect',
+  'share.state',
   'audio.state',
   'audio.issue',
   'network.route',
@@ -23,6 +24,14 @@ const _kinds = {
   'app.update',
 };
 const _numbers = {
+  'videoWidth',
+  'videoHeight',
+  'videoFps',
+  'videoDrops',
+  'videoLimitKbps',
+  'viewers',
+  'videoSendKbps',
+  'videoRecvKbps',
   'maxBitrate',
   'attempt',
   'durationMs',
@@ -66,6 +75,9 @@ const _numbers = {
   'skipped',
 };
 const _flags = {
+  'sharing',
+  'watching',
+  'shareAudio',
   'autoGain',
   'echoCancellation',
   'noiseSuppression',

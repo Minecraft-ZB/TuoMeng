@@ -148,6 +148,8 @@ async function handleRequest(
   }
 
   const ctx = resolveRequestEndpoints(req, config);
+  // Capability only. Admission and channel moderation still apply.
+  ctx.screenShare = req.headers['x-tm-share'] === '1';
   if (pathname === '/api/v1/diagnostics' || pathname === '/api/v1/monitor' ||
       pathname.startsWith('/api/v1/monitor/') || pathname.startsWith('/api/v1/auth/') || pathname === '/api/v1/spaces' ||
       pathname.startsWith('/api/v1/spaces/')) {

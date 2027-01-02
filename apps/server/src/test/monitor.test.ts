@@ -51,6 +51,26 @@ const current: Sample = {
   apiErrors: 1,
   slowMs: 86,
 };
+test('screen statistics are separate from voice quality and never log a window, frame or source', t => {
+  const store = new MonitorStore(':memory:');
+  t.after(() => store.close());
+  const stats = { videoFps:30, viewers:4, videoWidth:1280, videoHeight:720, videoDrops:3,
+    videoLimitKbps:2500, videoSendKbps:1640, videoRecvKbps:590, sharing:true, watching:true, shareAudio:false };
+  const events = readEvents({ device:'abcdefff01234567', platform:'windows', version:'0.4.2+26',
+    events: [{ at:now, id:'screen_case_1', kind:'share.state', level:'info',
+      data:{...stats, title:'hidden', frame:'private', sourceId:'secret'} }] }, 'u_x', now);
+  assert.equal(store.put(events),1);
+  store.sample(current);
+  const report = monitorData(store.db, '', current, now);
+  assert.deepEqual(report.events[0]?.data,stats);
+  const row: Record<string,unknown> = report.series[0]!;
+  assert.equal(row.videoSendKbps,1640);
+  assert.equal(row.viewers,4);
+  assert.equal(row.sendKbps,undefined);
+  const other: Record<string,unknown> = monitorData(store.db, 'device=77777777', current, now).series[0]!;
+  assert.equal(other.viewers,undefined);
+});
+
 function batch(at: number, offset: number, n: number) {
   return readEvents(
     {

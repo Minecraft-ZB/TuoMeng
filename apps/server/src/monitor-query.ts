@@ -111,6 +111,16 @@ export function monitorData(db: DatabaseSync, search: string, current: Sample, n
     const { bucket: at, ...fields } = row;
     series.set(Number(at), { ...series.get(Number(at)), ...fields, at: Number(at) });
   }
+  for (const row of db
+    .prepare(
+      `SELECT ${bucket} AS bucket,
+    ${summaries('viewers videoDrops', 'max')},${summaries('videoSendKbps videoRecvKbps videoFps', 'avg')}
+    FROM events WHERE kind='share.state' AND ${voiceWhere} GROUP BY bucket`,
+    )
+    .all(...qualityArgs)) {
+    const { bucket: at, ...fields } = row;
+    series.set(Number(at), { ...series.get(Number(at)), ...fields, at: Number(at) });
+  }
   return {
     now,
     from,

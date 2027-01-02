@@ -232,6 +232,8 @@ dd{overflow-wrap:anywhere}
        <optgroup label="客户端语音">
         <option value="rttMs">往返延迟</option><option value="p50Ms">常见延迟</option><option value="p95Ms">延迟高位值（95%）</option><option value="lossPct">丢包率</option><option value="jitterMs">抖动</option>
         <option value="sendKbps">发送码率</option><option value="recvKbps">接收码率</option>
+        <option value="videoSendKbps">视频发送码率</option><option value="videoRecvKbps">视频接收码率</option>
+        <option value="viewers">分享观看人数</option><option value="videoFps">画面帧率</option><option value="videoDrops">视频丢帧数</option>
        </optgroup>
        <optgroup label="房间服务">
         <option value="cpuPct">主机 CPU</option><option value="ramPct">主机内存</option><option value="inKbps">主机下行</option><option value="outKbps">主机上行</option><option value="memoryMB">房间进程内存</option><option value="lagMs">调度延迟</option>
@@ -304,7 +306,7 @@ const kinds = {
  'app.start':'启动应用','app.lifecycle':'应用状态','app.error':'应用异常','account.session':'账号会话',
  'api.request':'接口请求','voice.join':'加入语音','voice.leave':'离开语音','voice.state':'通话状态',
  'voice.renew':'语音续期','voice.reconnect':'语音重连','voice.transport':'语音线路','voice.disconnect':'语音断开',
- 'voice.quality':'通话采样','voice.gap':'语音中断','audio.state':'音频状态','audio.issue':'音频异常',
+ 'voice.quality':'通话采样','voice.gap':'语音中断','share.state':'屏幕分享','audio.state':'音频状态','audio.issue':'音频异常',
  'network.route':'网络路线','chat.transfer':'消息传输','app.update':'应用更新','server.start':'服务启动',
  'server.stop':'服务停止','server.health':'服务健康','media.gap':'语音包中断','media.disconnect':'转发连接断开',
  'media.warning':'语音转发警告'
@@ -319,6 +321,8 @@ const names = {
  voicedFrames:'人声帧数',mutedFrames:'静音帧数',discontinuities:'采集断层次数',reopens:'重开次数',
  recoveries:'恢复次数',recoveryReason:'上次恢复原因',sampleMs:'采样距今',
  echoDelayMs:'回声延迟',maxBitrate:'发送码率上限',red:'冗余发送',transport:'传输协议',candidate:'连接类型',
+ sharing:'正在分享',watching:'正在观看',shareAudio:'共享声音',viewers:'观看人数',videoWidth:'画面宽',videoHeight:'画面高',
+ videoFps:'画面帧率',videoDrops:'视频丢帧数',videoLimitKbps:'画面码率上限',videoSendKbps:'视频发送码率',videoRecvKbps:'视频接收码率',
  route:'线路',rttMs:'往返延迟',lossPct:'丢包率',jitterMs:'抖动',sendKbps:'发送码率',recvKbps:'接收码率',
  operation:'操作',status:'状态码',method:'请求方法',count:'次数',bytes:'字节数',muted:'闭麦',
  deafened:'闭耳',hostMuted:'管理员禁麦',interrupted:'音频中断',publishing:'正在发送',permission:'权限',
@@ -495,6 +499,7 @@ function supplemental(c){
 const units = {
  p50Ms:['ms','中位数'],p95Ms:['ms','95% 高位值'],rttMs:['ms','峰值'], lossPct:['%','峰值'], jitterMs:['ms','峰值'],
  sendKbps:['kbps','平均'],recvKbps:['kbps','平均'],
+ videoSendKbps:['kbps','平均'],videoRecvKbps:['kbps','平均'],viewers:['人','峰值'],videoFps:['帧/秒','平均'],videoDrops:['帧','峰值'],
  ramPct:['%','平均'],inKbps:['kbps','平均'],outKbps:['kbps','平均'],mediaSeats:['人','峰值'],cpuPct:['%','平均'],memoryMB:['MB','平均'], lagMs:['ms','峰值'],
  seats:['人','峰值'],slowMs:['ms','峰值'],apiErrors:['次','合计']
 };
@@ -504,7 +509,7 @@ function renderChart() {
   if (!snapshot) return;
   const metric = $('metric').value;
   const [unit,stat] = units[metric];
-  const client = ['rttMs','p50Ms','p95Ms','jitterMs','lossPct','sendKbps','recvKbps'].includes(metric);
+  const client = ['rttMs','p50Ms','p95Ms','jitterMs','lossPct','sendKbps','recvKbps','viewers','videoSendKbps','videoRecvKbps','videoFps','videoDrops'].includes(metric);
   const scope = client ? ($('device').value || '全部设备') : '服务主机';
   const rows = snapshot.series.filter(row => finite(row.at)).slice().sort((a,b)=>a.at-b.at);
   points = rows.filter(row=>finite(row[metric]));

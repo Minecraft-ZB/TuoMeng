@@ -17,6 +17,7 @@ import {
 type VoiceDevice = 'mobile' | 'desktop';
 
 export interface RoomMember {
+  screenShare?: boolean;
   deviceKind?: VoiceDevice;
   participantId: string;
   clientId: string;
@@ -64,6 +65,7 @@ export interface RoomRecord {
 }
 
 export interface RequestEndpointContext {
+  screenShare?: boolean;
   deviceKind?: VoiceDevice;
   baseUrl: string;
   livekitUrl: string;
@@ -487,7 +489,7 @@ export class RoomService {
     member.textMuted = textMuted;
     member.deafened = deafened;
     try {
-      await this.livekit.setParticipantHostMuted(room.roomId, member.participantId, voiceMuted, textMuted, deafened);
+      await this.livekit.setParticipantHostMuted(room.roomId, member.participantId, voiceMuted, textMuted, deafened, member.screenShare);
     } catch (error) {
       // A partially applied media grant must not survive a failed change.
       if (room.members.get(member.participantId) === member) await this.detachMember(room, member);
@@ -517,6 +519,7 @@ export class RoomService {
 
     const firstMember: RoomMember = {
       deviceKind: ctx.deviceKind,
+      screenShare: ctx.screenShare,
       participantId,
       clientId,
       nickname,
@@ -555,6 +558,7 @@ export class RoomService {
       nickname,
       role: firstMember.role,
       isHostMuted: firstMember.isHostMuted,
+      screenShare: firstMember.screenShare,
       textMuted: firstMember.textMuted,
       deafened: firstMember.deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
@@ -672,6 +676,7 @@ export class RoomService {
     }
 
     member.deviceKind = ctx.deviceKind;
+    member.screenShare = ctx.screenShare;
     const session = signSessionToken(
       { sub: member.participantId, roomId: room.roomId, clientId: member.clientId, role: member.role },
       this.config.sessionSigningSecret,
@@ -685,6 +690,7 @@ export class RoomService {
       nickname: member.nickname,
       role: member.role,
       isHostMuted: member.isHostMuted,
+      screenShare: member.screenShare,
       textMuted: member.textMuted,
       deafened: member.deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
@@ -792,6 +798,7 @@ export class RoomService {
       nickname: member.nickname,
       role: member.role,
       isHostMuted,
+      screenShare: member.screenShare,
       textMuted, deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
@@ -1053,7 +1060,7 @@ export class RoomService {
     const previousState = target.isHostMuted;
     target.isHostMuted = muted;
     try {
-      await this.livekit.setParticipantHostMuted(room.roomId, target.participantId, muted);
+      await this.livekit.setParticipantHostMuted(room.roomId, target.participantId, muted, target.textMuted, target.deafened, target.screenShare);
     } catch (err) {
       target.isHostMuted = previousState;
       throw err;

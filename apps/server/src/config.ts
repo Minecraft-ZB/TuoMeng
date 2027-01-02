@@ -266,7 +266,7 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): ServerConfig {
   return {
     host,
     port,
-    serverVersion: env.SERVER_VERSION?.trim() || '0.4.1',
+    serverVersion: env.SERVER_VERSION?.trim() || '0.4.2',
     identityDb: env.TUOMENG_IDENTITY_DB?.trim() || path.resolve('data/identity.sqlite'),
     providers: configuredProviders(env, publicBaseUrl),
     betaPasscode,

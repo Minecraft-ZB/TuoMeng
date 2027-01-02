@@ -1,6 +1,6 @@
 {
   "name": "tuomeng-server",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "private": true,
   "description": "TuoMeng room, invite, short-lived LiveKit credential, host control, and self-hosted update manifest service",
   "type": "module",

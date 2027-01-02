@@ -677,6 +677,34 @@ test('only owners appoint admins, moves require live members and preserve calls 
   await assert.rejects(spaces.changeChannel(member, id, create), forbidden);
 });
 
+test('screen sharing is negotiated per device and renewal cannot upgrade a voice-only call', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const signer = new LiveKitServiceGateway(ctx.baseUrl, config.livekitApiKey, config.livekitApiSecret);
+  const verifier = new TokenVerifier(config.livekitApiKey, config.livekitApiSecret);
+  const { rooms, spaces } = setup(db, {
+    async issueParticipantToken(params) { return signer.issueParticipantToken(params); },
+  });
+  const { id, inviteCode } = spaces.create(owner, '一起看');
+  spaces.join(member, inviteCode);
+  const modern = { ...ctx, screenShare: true };
+  const legacy = await spaces.voice(owner, id, ctx);
+  const call = await spaces.voice(member, id, modern);
+  for (const ticket of [legacy, await rooms.renewSession(legacy.sessionToken, modern)]) {
+    const claims = await verifier.verify(ticket.livekitToken);
+    assert.equal(JSON.parse(claims.metadata!).screenShare, false);
+    assert.deepEqual(claims.video?.canPublishSources, ['microphone']);
+  }
+  for (const ticket of [call, await rooms.renewSession(call.sessionToken, ctx)]) {
+    const claims = await verifier.verify(ticket.livekitToken);
+    assert.equal(JSON.parse(claims.metadata!).screenShare, true);
+    assert.deepEqual(claims.video?.canPublishSources, ['microphone','screen_share','screen_share_audio']);
+  }
+  await spaces.changeMember(owner, id, {action:'voiceMute',userId:member.id,enabled:true});
+  const muted = await rooms.renewSession(call.sessionToken, modern);
+  assert.equal((await verifier.verify(muted.livekitToken)).video?.canPublish, false);
+});
+
 test('admin mutes immediately reach media, survive renew and rejoin, and blocking revokes access', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());

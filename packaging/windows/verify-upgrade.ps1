@@ -4,7 +4,7 @@ $ErrorActionPreference = 'Stop'
 if (!$IsWindows -or $env:GITHUB_ACTIONS -ne 'true' -or $env:TUOMENG_EPHEMERAL_RUNNER -ne 'github-hosted') {
   throw 'Upgrade verification requires a disposable GitHub-hosted Windows runner'
 }
-$old = '0.4.0'
+$old = '0.4.1'
 $probe = Join-Path $env:RUNNER_TEMP 'DreamLink previous install'
 $baseline = Join-Path $env:RUNNER_TEMP 'baseline-setup.exe'
 $setup = (Resolve-Path "updates-staging/windows-ci/TuoMeng-$Version-windows-x64-setup.exe").Path
@@ -23,7 +23,7 @@ function Install-VerifiedSetup([string]$File, [string]$Expected, [string]$Extra 
 }
 if ((Test-Path $probe) -or (Get-Registration)) { throw 'Runner is not clean' }
 Invoke-WebRequest "https://github.com/Minecraft-ZB/TuoMeng/releases/download/$old/TuoMeng-$old-windows-x64-setup.exe" -OutFile $baseline -MaximumRetryCount 2
-if ((Get-FileHash $baseline -Algorithm SHA256).Hash -ne '1da67cb101b5231c13cad879b6575f5205a1a4180528a3b73329b6ca9dfa0f6c') {
+if ((Get-FileHash $baseline -Algorithm SHA256).Hash -ne '1faf3ec7b7dce77e59b5018a4770f50926b46f64e257e65b96f3469fd28e170b') {
   throw 'Unexpected baseline setup hash'
 }
 Install-VerifiedSetup $baseline $old ('/DIR="' + $probe + '"')

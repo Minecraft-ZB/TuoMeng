@@ -87,4 +87,23 @@ file(WRITE "${copy}.in" "${media}")
 configure_file("${copy}.in" "${copy}" COPYONLY)
 list(FILTER webrtc_src EXCLUDE REGEX "flutter_media_stream\\.cc$")
 list(APPEND webrtc_src "${copy}")
+# Verify the selected source before opening loopback. Never let a stale HWND
+# broaden window-only audio into capture of every other application.
+file(READ "${webrtc_dir}/../common/cpp/src/flutter_screen_capture.cc" media)
+string(REPLACE "\r\n" "\n" media "${media}")
+replace_audio("  if (capture_audio) {" [=[
+  const auto selected = FindSource(source_id);
+  if (!selected.get()) {
+    result->Error("Bad Arguments", "Desktop source unavailable");
+    return;
+  }
+  if (capture_audio) {]=])
+replace_audio("CreateLoopbackCapturer(source_id);" [=[CreateLoopbackCapturer(
+        selected->type() == kWindow ? source_id : std::string("display"));]=])
+set(screen_copy "${CMAKE_CURRENT_BINARY_DIR}/dreamlink_screen_capture.cc")
+file(WRITE "${screen_copy}.in" "${media}")
+configure_file("${screen_copy}.in" "${screen_copy}" COPYONLY)
+list(FILTER webrtc_src EXCLUDE REGEX "(flutter_screen_capture|loopback_capturer_factory)\\.cc$")
+list(APPEND webrtc_src "${screen_copy}" "${CMAKE_CURRENT_LIST_DIR}/share_loopback.cc")
+target_include_directories(flutter_webrtc_plugin PRIVATE "${CMAKE_CURRENT_LIST_DIR}")
 set_property(TARGET flutter_webrtc_plugin PROPERTY SOURCES "${webrtc_src}")

@@ -50,6 +50,7 @@ export class MonitorStore {
       CREATE INDEX IF NOT EXISTS events_issue ON events(at DESC) WHERE incident=1;
       CREATE INDEX IF NOT EXISTS events_quality ON events(at DESC) WHERE kind='voice.quality';
       CREATE INDEX IF NOT EXISTS events_keep ON events(keep);
+      CREATE INDEX IF NOT EXISTS events_share ON events(at DESC) WHERE kind='share.state';
       CREATE TABLE IF NOT EXISTS samples(at INTEGER PRIMARY KEY, data TEXT NOT NULL) STRICT;
       CREATE TABLE IF NOT EXISTS devices(
         user TEXT NOT NULL,device TEXT NOT NULL,platform TEXT NOT NULL,version TEXT NOT NULL,at INTEGER NOT NULL,

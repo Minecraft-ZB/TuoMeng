@@ -1,8 +1,17 @@
-import { AccessToken, ParticipantInfo_State, RoomServiceClient, ServerError } from 'livekit-server-sdk';
+import { AccessToken, ParticipantInfo_State, RoomServiceClient, ServerError, TrackSource } from 'livekit-server-sdk';
 import type { RoomRole } from './security.js';
 import { Errors } from './errors.js';
 
+// Only microphone and screen sharing are valid live sources. A manually
+// muted mic is independent of the share. A moderator's mute blocks both.
+function allowedSources(screenShare?: boolean) {
+  return screenShare
+    ? [TrackSource.MICROPHONE, TrackSource.SCREEN_SHARE, TrackSource.SCREEN_SHARE_AUDIO]
+    : [TrackSource.MICROPHONE];
+}
+
 export interface IssueLiveKitTokenParams {
+  screenShare?: boolean;
   roomId: string;
   participantId: string;
   nickname: string;
@@ -21,7 +30,7 @@ export interface LiveKitGateway {
   removeParticipant(roomId: string, participantId: string): Promise<void>;
   participantConnected?(roomId: string, participantId: string): Promise<boolean | undefined>;
   renameParticipant?(roomId: string, participantId: string, nickname: string): Promise<void>;
-  setParticipantHostMuted(roomId: string, participantId: string, muted: boolean, textMuted?: boolean, deafened?:boolean): Promise<void>;
+  setParticipantHostMuted(roomId: string, participantId: string, muted: boolean, textMuted?: boolean, deafened?:boolean, screenShare?:boolean): Promise<void>;
   issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string>;
 }
 
@@ -163,12 +172,14 @@ export class LiveKitServiceGateway implements LiveKitGateway {
     muted: boolean,
     textMuted = false,
     deafened = false,
+    screenShare = false,
   ): Promise<void> {
     try {
       await withTimeout(
         this.client.updateParticipant(roomId, participantId, {
           permission: {
             canPublish: !muted,
+            canPublishSources: muted ? [] : allowedSources(screenShare),
             canSubscribe: !deafened,
             canPublishData: !textMuted,
             canUpdateMetadata: false,
@@ -227,6 +238,7 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       metadata: JSON.stringify({
         role: params.role,
         isHostMuted: params.isHostMuted,
+        screenShare: params.screenShare === true,
       }),
       ttl: params.ttlSeconds,
     });
@@ -236,6 +248,7 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       room: params.roomId,
       roomRecord: false,
       canPublish: !params.isHostMuted,
+      canPublishSources: params.isHostMuted ? [] : allowedSources(params.screenShare),
       canSubscribe: !params.deafened,
       canPublishData: !params.textMuted,
       canUpdateOwnMetadata: false,
