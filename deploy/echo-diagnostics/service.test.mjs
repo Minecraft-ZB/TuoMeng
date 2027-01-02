@@ -67,7 +67,7 @@ test('replaced, stale, forged and oversized frames cannot enter the new stream',
     { audio: '' },
     { flags: '!' },
     { gain: 201 },
-    { at: stamp + 12000 },
+    { at: stamp + 120001 },
     { file: 'no' },
   ]) {
     assert.throws(() => t.write({ ...body, ...bad }, 1, stamp));
@@ -78,6 +78,21 @@ test('replaced, stale, forged and oversized frames cannot enter the new stream',
   assert.throws(() => t.write(sample(id, 2, stamp + 12001), 1, stamp + 12001));
   t.erase();
   assert.equal(t.list(stamp).blocks.length, 0);
+});
+test('time offset separates local capture time and server lifetime, scopes timeline to operator', () => {
+  const t = new Trace();
+  const actor = '0123456789ab';
+  const { id } = t.write({ op: 'start' }, actor, stamp);
+  t.write(sample(id, 1, stamp - 9800), actor, stamp);
+  const event = { at: stamp - 9000, user: actor.slice(0, 10), platform: 'windows', kind: 'audio.issue' };
+  const rows = t.list(stamp, [
+    event,
+    { ...event, user: 'someoneelse' },
+    { ...event, platform: 'android' },
+  ]).blocks;
+  assert.equal(rows[0].events.length, 1);
+  assert.equal(rows[0].receivedAt, stamp);
+  assert.equal(rows[0].expires, stamp + 1200000);
 });
 async function boot(server) {
   server.listen(0, '127.0.0.1');
@@ -94,7 +109,7 @@ test('private same-origin receiver, monitor and client grants cannot substitute 
     const grant = req.headers.authorization;
     if (req.url === '/api/v1/spaces' && (grant === member || grant === actor))
       return res.end(JSON.stringify({ monitor: grant === actor && !revoked, user: { id: 'test' } }));
-    if (req.url === '/api/v1/monitor/data?minutes=15' && grant === consoleSession && !revoked)
+    if (req.url === '/api/v1/monitor/data?minutes=60' && grant === consoleSession && !revoked)
       return res.end('{"events":[]}');
     res.writeHead(403).end();
   });

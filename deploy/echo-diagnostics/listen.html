@@ -111,12 +111,12 @@
         ><label
           >从此处播放
           <select id="duration">
-            <option>5</option>
-            <option selected>10</option>
-            <option>20</option>
-            <option>30</option>
-          </select>
-          秒</label
+            <option value="1200" selected>连续听到本段结束</option>
+            <option value="5">5 秒</option>
+            <option value="10">10 秒</option>
+            <option value="20">20 秒</option>
+            <option value="30">30 秒</option>
+          </select></label
         >
       </div>
       <input id="cursor" type="range" min="0" value="0" max="0" disabled aria-label="选择开始时间" />
@@ -151,6 +151,7 @@
         paused = false,
         context = null,
         source = null,
+        queued = null,
         serial = 0,
         skew = 0;
       async function call(path, body, raw = false) {
@@ -171,6 +172,12 @@
       const read = (op, data = {}, binary = false) => call(here + '/read', { op, ...data }, binary);
       function stop() {
         ++serial;
+        if (queued) {
+          queued.stop();
+          queued.disconnect();
+          queued.buffer = null;
+          queued = null;
+        }
         if (source) {
           source.stop();
           source.disconnect();
@@ -201,6 +208,7 @@
         for (const id of tracks) $(id).disabled = !r;
         $('stats').textContent = r
           ? [
+              '云端收到 ' + clock(r.receivedAt),
               r.members + ' 人',
               '麦克风 ' + r.gain + '%',
               '播放余量 ' + r.margin + ' ms',
@@ -225,6 +233,23 @@
             if (p.render !== r.render) notes.push('播放参照切换');
             if (p.members !== r.members) notes.push('人数变化');
             if (!nearby(p, r)) notes.push('与上段不连续');
+          }
+          const labels = {
+            'voice.join': '进房',
+            'voice.leave': '退房',
+            'voice.reconnect': '重连',
+            'voice.gap': '语音中断',
+            'voice.disconnect': '连接断开',
+            'audio.issue': '音频异常',
+            'audio.state': '音频采样',
+            'network.route': '线路变化',
+            'voice.state': '语音状态',
+          };
+          for (const e of r.events) {
+            if (e.kind === 'audio.state' && typeof e.muted !== 'boolean') continue;
+            notes.push(
+              labels[e.kind] + (typeof e.muted === 'boolean' ? (e.muted ? ' · 闭麦' : ' · 开麦') : ''),
+            );
           }
           if (p?.empty >= 90 !== r.empty >= 90) notes.push(r.empty >= 90 ? '参照中断或停止播放' : '参照恢复');
           if (r.repairs) notes.push('重新对齐或恢复');
@@ -274,21 +299,46 @@
           chosen.push(rows[i]);
         }
         if (!chosen.length) return;
-        const bytes = await read('play', { ids: chosen.map((r) => r.id) }, true);
-        if (ticket !== serial || bytes.length !== chosen.length * 24000) return;
-        const audio = context.createBuffer(1, chosen.length * 8000, 8000),
-          dest = audio.getChannelData(0);
-        for (let i = 0; i < dest.length; i++) dest[i] = decode(bytes[i * 3 + channel]);
-        bytes.fill(0);
-        source = context.createBufferSource();
-        source.buffer = audio;
-        source.connect(context.destination);
-        source.onended = () => {
-          if (ticket === serial) stop();
+        // Keep at most two short buffers. The 30-second transport bound
+        // doesn't limit how long a continuous section can play.
+        let nextTime = 0;
+        const enqueue = async (offset) => {
+          if (ticket !== serial || offset >= chosen.length) return;
+          const batch = chosen.slice(offset, offset + 30);
+          const bytes = await read('play', { ids: batch.map((r) => r.id) }, true);
+          if (ticket !== serial || bytes.length !== batch.length * 24000) return;
+          const audio = context.createBuffer(1, batch.length * 8000, 8000),
+            dest = audio.getChannelData(0);
+          for (let i = 0; i < dest.length; i++) dest[i] = decode(bytes[i * 3 + channel]);
+          bytes.fill(0);
+          const part = context.createBufferSource();
+          part.buffer = audio;
+          part.connect(context.destination);
+          if (source) queued = part;
+          else source = part;
+          const start = Math.max(context.currentTime, nextTime);
+          nextTime = start + audio.duration;
+          part.onended = () => {
+            if (ticket !== serial) return;
+            part.disconnect();
+            part.buffer = null;
+            source = queued;
+            queued = null;
+            if (offset + batch.length === chosen.length) {
+              stop();
+              return;
+            }
+            if (source)
+              enqueue(offset + 60).catch((e) => {
+                if (ticket === serial) fail(e);
+              });
+          };
+          part.start(start);
+          $('playing').textContent =
+            '正在回听 ' + $(tracks[channel]).textContent + ' · ' + chosen.length + ' 秒';
+          if (source === part && offset + 30 < chosen.length) await enqueue(offset + 30);
         };
-        $('playing').textContent =
-          '正在回听 ' + $(tracks[channel]).textContent + ' · ' + chosen.length + ' 秒';
-        source.start();
+        await enqueue(0);
       }
       tracks.forEach((id, i) => ($(id).onclick = () => play(i).catch(fail)));
       $('stop').onclick = stop;
@@ -307,12 +357,13 @@
         context?.close();
       });
       setInterval(() => {
-        if (rows[0] && rows[0].expires <= Date.now() + skew) {
+        if (rows.some((r) => r.expires <= Date.now() + skew)) {
           const current = rows[+$('cursor').value];
           rows = rows.filter((r) => r.expires > Date.now() + skew);
           $('cursor').max = Math.max(0, rows.length - 1);
           $('cursor').value = Math.max(0, rows.indexOf(current));
-          if (!rows.includes(current)) select();
+          if (!rows.includes(current) && !source) select();
+          if (!rows.length) select();
           events();
         }
       }, 1000);

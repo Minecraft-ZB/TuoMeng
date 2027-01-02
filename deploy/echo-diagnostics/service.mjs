@@ -62,17 +62,20 @@ export class Trace {
         int(gain, 0, 200) &&
         [8, 20].includes(margin) &&
         int(delay, -1, 5000) &&
-        int(at, now - 12000, now + 2000),
+        int(at, now - 120000, now + 120000),
     );
     const flags = decode(body.flags, 100);
     check(flags.every((x) => x <= 31));
     const bytes = decode(body.audio, 24000);
-    const expires = Math.min(now, at) + windowMs;
+    // Diagnostic events use client wall time. Keep that intact for matching,
+    // but use the receiver's clock for expiry, independent of OS clock drift.
+    const expires = now + windowMs;
     const info = {
       id: nonce(),
       run: session.id,
       seq,
       at,
+      receivedAt: now,
       capture,
       render,
       gain,
@@ -88,18 +91,51 @@ export class Trace {
     };
     // Hard memory ceiling even if clocks are skewed or clients reconnect.
     while (this.blocks.length >= 1200) this.blocks.shift().bytes.fill(0);
-    this.blocks.push({ info, bytes, expires });
+    this.blocks.push({ info, bytes, expires, who });
     session.last = now;
     session.seq = seq;
     return { ok: true };
   }
-  list(now) {
+  list(now, events = []) {
     this.expire(now);
+    const Windows = new Map();
+    for (const event of events) {
+      if (event.platform !== 'windows' || !event.user || !Number.isSafeInteger(event.at)) continue;
+      const kind = event.kind;
+      if (
+        ![
+          'voice.join',
+          'voice.leave',
+          'voice.reconnect',
+          'voice.gap',
+          'voice.disconnect',
+          'audio.issue',
+          'audio.state',
+          'voice.state',
+          'network.route',
+        ].includes(kind)
+      )
+        continue;
+      const bucket = event.user + ':' + Math.floor(event.at / 1000);
+      const list = Windows.get(bucket) || [];
+      list.push({ kind, at: event.at, muted: event.data?.muted });
+      Windows.set(bucket, list);
+    }
     return {
       now,
       paused: this.paused,
       live: !!this.session?.seq,
-      blocks: this.blocks.filter((r) => r.expires > now).map((r) => r.info),
+      blocks: this.blocks
+        .filter((r) => r.expires > now)
+        .map((r) => {
+          const key = String(r.who).slice(0, 10) + ':';
+          const sec = Math.floor(r.info.at / 1000);
+          const matching = [
+            ...(Windows.get(key + sec) || []),
+            ...(Windows.get(key + (sec + 1)) || []),
+          ].filter((e) => e.at >= r.info.at && e.at < r.info.at + 1000);
+          return { ...r.info, events: matching };
+        }),
     };
   }
   play(ids, now) {
@@ -135,7 +171,7 @@ export function serve(api, clock = Date.now) {
   timer.unref();
   async function permitted(auth, writer) {
     check(typeof auth === 'string' && /^Bearer [\w.~-]{15,512}$/.test(auth), 401);
-    const reply = await fetch(api + (writer ? '/api/v1/spaces' : '/api/v1/monitor/data?minutes=15'), {
+    const reply = await fetch(api + (writer ? '/api/v1/spaces' : '/api/v1/monitor/data?minutes=60'), {
       headers: { authorization: auth },
       redirect: 'error',
       signal: AbortSignal.timeout(3500),
@@ -192,7 +228,7 @@ export function serve(api, clock = Date.now) {
       if (write) return res.end(JSON.stringify(trace.write(body, digest(who.user.id), now)));
       switch (body.op) {
         case 'list':
-          return res.end(JSON.stringify(trace.list(now)));
+          return res.end(JSON.stringify(trace.list(now, who.events)));
         case 'play': {
           const bytes = trace.play(body.ids, now);
           res.setHeader('Content-Type', 'application/octet-stream');
