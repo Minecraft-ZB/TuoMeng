@@ -19,14 +19,24 @@ public final class TuoMengProjection implements AutoCloseable {
     private static TuoMengProjection pending;
     private Intent consent;
     private final Runnable onStopped;
+    private final boolean withAudio;
+    private final AudioStatus status;
+    TuoMengPlayback playback;
     private SurfaceTextureHelper helper;
     OrientationAwareScreenCapturer capturer;
     VideoSource source;
     int width, height;
     final int fps;
 
-    public TuoMengProjection(Intent consent, int width, int height, int fps, Runnable onStopped) {
+    public interface AudioStatus {
+        void onStatus(String value);
+    }
+
+    public TuoMengProjection(Intent consent, int width, int height, int fps,
+                             boolean withAudio, AudioStatus status, Runnable onStopped) {
         this.consent = consent;
+        this.withAudio = withAudio;
+        this.status = status;
         this.width = width;
         this.height = height;
         this.fps = fps;
@@ -66,6 +76,15 @@ public final class TuoMengProjection implements AutoCloseable {
         capturer.initialize(helper, context, source.getCapturerObserver());
         // This capturer accepts portrait dimensions and swaps them on rotation.
         capturer.startCapture(Math.min(width, height), Math.max(width, height), fps);
+        if (withAudio) {
+            try {
+                playback = TuoMengPlayback.open(context, capturer.playbackProjection(), factory, status);
+            } catch (RuntimeException failure) {
+                // The recorder has already been released. The display itself
+                // is usable, so return video only and tell the publisher why.
+                status.onStatus("failed");
+            }
+        }
     }
 
     /** Scale down only. Avoid stretching wide phones into a 16:9 frame. */
@@ -79,6 +98,11 @@ public final class TuoMengProjection implements AutoCloseable {
     @Override public void close() {
         if (pending == this) pending = null;
         consent = null;
+        if (playback != null) {
+            // A failed audio teardown must never keep pixel capture running.
+            try { playback.close(); } catch (RuntimeException ignored) {}
+            playback = null;
+        }
         // The SDK also stops its capturer when unpublishing. Its stop is idempotent.
         // Notification/system stop must cut off frames even if Dart is still busy.
         if (capturer != null) {

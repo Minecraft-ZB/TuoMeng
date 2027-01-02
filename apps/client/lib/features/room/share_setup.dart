@@ -114,15 +114,16 @@ class _ShareSetupState extends State<ShareSetup> {
       ?.$1;
 
   bool get _window => _selected?.type == rtc.SourceType.Window;
-  bool get _soundAvailable =>
-      widget.desktop &&
-      widget.supportsSound &&
-      _selected != null &&
-      (!_window ||
-          !RegExp(
-            r'^(托梦(?:\s+(?:·\s+)?DreamLink)?|TuoMeng|DreamLink)$',
-            caseSensitive: false,
-          ).hasMatch(_selected!.name.trim()));
+  bool get _soundAvailable {
+    if (!widget.supportsSound) return false;
+    if (!widget.desktop) return true;
+    return _selected != null &&
+        (!_window ||
+            !RegExp(
+              r'^(托梦(?:\s+(?:·\s+)?DreamLink)?|TuoMeng|DreamLink)$',
+              caseSensitive: false,
+            ).hasMatch(_selected!.name.trim()));
+  }
 
   void _confirm() {
     if (_picking || _problem != null || (widget.desktop && _selected == null)) return;
@@ -336,9 +337,19 @@ class _ShareSetupState extends State<ShareSetup> {
               contentPadding: EdgeInsets.zero,
               value: _audio,
               onChanged: (v) => setState(() => _audio = v),
-              title: Text(_window ? '共享此应用的声音' : '共享电脑声音'),
+              title: Text(
+                !widget.desktop
+                    ? '共享设备声音'
+                    : _window
+                    ? '共享此应用的声音'
+                    : '共享电脑声音',
+              ),
               subtitle: Text(
-                _window ? '包括同一进程的其他窗口。' : '包括其他应用和通知音，排除托梦本身。',
+                !widget.desktop
+                    ? '即使只选一个应用，也会共享整台设备上允许录制的媒体和游戏声。不含托梦语音和麦克风。'
+                    : _window
+                    ? '包括同一进程的其他窗口。'
+                    : '包括其他应用和通知音，排除托梦本身。',
                 style: const TextStyle(fontSize: 13, color: workspaceSubtle),
               ),
             ),
@@ -355,7 +366,7 @@ class _ShareSetupState extends State<ShareSetup> {
                 child: Text(
                   widget.desktop
                       ? (_window ? '频道成员可点开观看这个窗口。' : '频道成员可看到整块屏幕，包括弹出的通知。')
-                      : '下一步会向系统申请录屏权限。只共享画面，请留意屏幕上的通知。',
+                      : '下一步会向系统申请录屏权限。请留意屏幕上的通知。',
                   style: const TextStyle(fontSize: 13, color: dreamLilac, height: 1.45),
                 ),
               ),

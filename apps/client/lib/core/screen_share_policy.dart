@@ -29,15 +29,33 @@ class ShareSettings {
     audio: audio && allowAudio,
   );
 
-  // A compatibility path carries both voice and video over the same
-  // ordered stream. Keep keyframes small for the listener as well.
-  ShareSettings get forStream => ShareSettings(
-    width: math.min(width, 854),
-    height: math.min(height, 480),
-    fps: math.min(fps, 15),
-    bitrateKbps: math.min(bitrateKbps, audio ? 380 : 460),
-    audio: audio,
-  );
+  // The authenticated backup accepts 512 KiB/s per upstream socket.
+  // Leave room for the microphone, repair packets, audio and transport.
+  // Keep the requested size, frame rate and viewer layers independent.
+  static const backupVideoKbps = 3000;
+  ShareSettings forTransport({required bool backup}) =>
+      !backup || bitrateKbps <= backupVideoKbps ? this : ShareSettings(
+        width: width, height: height, fps: fps,
+        bitrateKbps: backupVideoKbps, audio: audio,
+      );
+
+  // The requested bitrate caps all VP8 streams together. With small images
+  // or little bandwidth there is no room for three useful renditions.
+  int get layerCount => width >= 960 && height >= 540 && bitrateKbps >= 1100
+      ? 3
+      : width >= 640 && height >= 360 && bitrateKbps >= 550
+      ? 2
+      : 1;
+
+  // WebRTC accepts transport priority on the first RID only. Marking
+  // h/f too makes AddTransceiver reject the entire simulcast sender.
+  lk.VideoEncoding _encoding(int rate, {required bool first}) =>
+      lk.VideoEncoding(
+        maxFramerate: fps,
+        maxBitrate: rate,
+        bitratePriority: first ? lk.Priority.veryLow : lk.Priority.low,
+        networkPriority: first ? lk.Priority.veryLow : lk.Priority.low,
+      );
 
   lk.ScreenShareCaptureOptions capture(String? sourceId) =>
       lk.ScreenShareCaptureOptions(
@@ -49,18 +67,26 @@ class ShareSettings {
         ),
       );
 
-  lk.VideoPublishOptions get publish => lk.VideoPublishOptions(
-    videoCodec: 'vp8',
-    simulcast: false,
-    backupVideoCodec: const lk.BackupVideoCodec(enabled: false),
-    degradationPreference: lk.DegradationPreference.balanced,
-    screenShareEncoding: lk.VideoEncoding(
-      maxFramerate: fps,
-      maxBitrate: bitrateKbps * 1000,
-      bitratePriority: lk.Priority.veryLow,
-      networkPriority: lk.Priority.veryLow,
-    ),
-  );
+  lk.VideoPublishOptions get publish {
+    final rates = layerRates(bitrateKbps * 1000, layerCount);
+    return lk.VideoPublishOptions(
+      videoCodec: 'vp8',
+      simulcast: layerCount > 1,
+      backupVideoCodec: const lk.BackupVideoCodec(enabled: false),
+      degradationPreference: lk.DegradationPreference.balanced,
+      screenShareEncoding: _encoding(rates.last, first: rates.length == 1),
+      screenShareSimulcastLayers: [
+        for (int i = 0; i < rates.length - 1; i++)
+          lk.VideoParameters(
+            dimensions: lk.VideoDimensions(
+              width >> (rates.length - 1 - i),
+              height >> (rates.length - 1 - i),
+            ),
+            encoding: _encoding(rates[i], first: i == 0),
+          ),
+      ],
+    );
+  }
 
   double downscale((int, int)? source) {
     if (source == null || source.$1 <= 0 || source.$2 <= 0) return 1.0;
@@ -71,6 +97,19 @@ class ShareSettings {
       math.max(long / math.max(width, height), short / math.min(width, height)),
     );
   }
+}
+
+enum ShareWatchQuality { auto, low, medium, high }
+
+List<int> layerRates(int total, int count) {
+  if (count == 1) return [total];
+  final low = math.min(
+    count == 3 ? 300000 : 480000,
+    total ~/ (count == 3 ? 9 : 4),
+  );
+  if (count == 2) return [low, total - low];
+  final mid = math.min(950000, total ~/ 4);
+  return [low, mid, total - low - mid];
 }
 
 class SharedDesktop {
@@ -87,18 +126,15 @@ class SharedDesktop {
 /// Includes only listeners who actually opened the shared desktop. A crashed
 /// receiver cannot leave a publisher streaming to nobody indefinitely.
 class ViewerLeases {
-  final _until = <String, ({int expires, bool stream})>{};
+  final _until = <String, int>{};
   int get count => _until.length;
-  bool get hasStreamViewer => _until.values.any((v) => v.stream);
+  bool contains(String identity) => _until.containsKey(identity);
 
-  void mark(
-    String id,
-    int nowMs, {
-    required bool watching,
-    bool viaStream = false,
-  }) {
+  // 0.4.2 flag 2 also means watching. A remote path must never determine
+  // another listener's quality; that peer selects its own SFU layer.
+  void mark(String id, int nowMs, {required bool watching}) {
     if (watching) {
-      _until[id] = (expires: nowMs + 13000, stream: viaStream);
+      _until[id] = nowMs + 13000;
     } else {
       _until.remove(id);
     }
@@ -107,7 +143,7 @@ class ViewerLeases {
   bool prune(int nowMs, Iterable<String> present) {
     final old = count;
     _until.removeWhere(
-      (key, lease) => nowMs >= lease.expires || !present.contains(key),
+      (key, lease) => nowMs >= lease || !present.contains(key),
     );
     return count != old;
   }
@@ -120,12 +156,6 @@ enum VideoBudget { normal, reduced, paused }
 /// A single latency spike must not flip screen sharing on/off. Congestion
 /// always takes capacity from video first, then gives it back gradually.
 class VoiceFirstBudget {
-  VoiceFirstBudget({ViewerLeases? viewers}) : _viewers = viewers;
-
-  final ViewerLeases? _viewers;
-  bool viaStream = false;
-  bool get streamLimited => viaStream || (_viewers?.hasStreamViewer ?? false);
-  ShareSettings limits(ShareSettings s) => streamLimited ? s.forStream : s;
   VideoBudget state = VideoBudget.normal;
   int _red = 0, _amber = 0, _green = 0;
   double? _best;
@@ -166,13 +196,13 @@ class VoiceFirstBudget {
   }
 
   int rate(ShareSettings settings) => switch (state) {
-    VideoBudget.normal => limits(settings).bitrateKbps,
-    VideoBudget.reduced => (limits(settings).bitrateKbps ~/ 3).clamp(100, 800),
+    VideoBudget.normal => settings.bitrateKbps,
+    VideoBudget.reduced => (settings.bitrateKbps ~/ 3).clamp(100, 800),
     VideoBudget.paused => 0,
   };
 
   ShareEncoding plan(ShareSettings settings, (int, int)? source, int viewers) {
-    final s = limits(settings);
+    final s = settings;
     return (
       active: viewers > 0 && state != VideoBudget.paused,
       bitrate: math.max(100, rate(s)) * 1000,
@@ -187,22 +217,33 @@ typedef ShareEncoding = ({bool active, int bitrate, int fps, double scale});
 /// Do not write the SSRC, layer configuration or any unrelated parameters
 /// copied from a stale negotiation. Native flutter_webrtc merges this patch.
 class ShareSenderPatch extends rtc.RTCRtpParameters {
-  ShareSenderPatch(this.plan, {this.sound = false});
+  ShareSenderPatch(
+    this.plan, {
+    this.sound = false,
+    this.soundEnabled = true,
+    this.layers = 1,
+  });
   final ShareEncoding plan;
   final bool sound;
+  final bool soundEnabled;
+  final int layers;
   @override
-  Map<String, dynamic> toMap() => {
-    'encodings': [
-      {
-        'active': plan.active,
-        if (!sound) ...{
-          'maxBitrate': plan.bitrate,
-          'maxFramerate': plan.fps,
-          'scaleResolutionDownBy': plan.scale,
-          'priority': 'very-low',
-          'networkPriority': 'very-low',
-        },
-      },
-    ],
-  };
+  Map<String, dynamic> toMap() {
+    final rates = layerRates(plan.bitrate, layers);
+    return {
+      'encodings': [
+        for (int i = 0; i < layers; i++)
+          {
+            'active': plan.active && (!sound || soundEnabled),
+            if (!sound) ...{
+              'maxBitrate': rates[i],
+              'maxFramerate': plan.fps,
+              'scaleResolutionDownBy': plan.scale * (1 << (layers - 1 - i)),
+              if (i == 0) 'priority': 'very-low',
+              if (i == 0) 'networkPriority': 'very-low',
+            },
+          },
+      ],
+    };
+  }
 }

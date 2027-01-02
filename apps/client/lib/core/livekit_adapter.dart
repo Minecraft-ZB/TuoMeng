@@ -120,6 +120,7 @@ class RealLiveKitAdapter
   final _flow = MicrophoneFlow();
   String? Function()? currentTicket;
   Future<void> Function()? renewTicket;
+  Future<String> Function()? displayTicket;
   void Function()? preferDirect;
   DirectRecovery? _directRecovery;
   DateTime? _lastSwitch;
@@ -323,6 +324,40 @@ class RealLiveKitAdapter
   Stream<LiveKitDisconnectInfo> get disconnectedStream =>
       _disconnectedController.stream;
 
+  Future<lk.Room> _connectPlayback(lk.Room main, String url, String trackId) async {
+    final grant = displayTicket;
+    bool active() => _current(main) &&
+        main.connectionState == lk.ConnectionState.connected &&
+        main.localParticipant?.permissions.canPublish == true;
+    if (grant == null || !active()) throw StateError('Cannot share audio');
+    var token = await grant();
+    if (!active()) throw StateError('Session changed');
+    final playback = await createVoiceRoom(
+      url,
+      VoiceTicket(() => active() ? token : '', () async {
+        if (active()) token = await grant();
+      }),
+      const lk.RoomOptions(adaptiveStream: false, dynacast: false),
+      displayAudioTrack: trackId,
+      fallback: () => Diagnostics.event('network.route', {
+        'category': 'voice', 'phase': 'changed', 'route': 'fallback',
+      }),
+    );
+    try {
+      if (!active()) throw StateError('Session changed');
+      await playback.connect(url, token,
+          connectOptions: const lk.ConnectOptions(autoSubscribe: false));
+      if (!active() || playback.localParticipant?.identity !=
+          '${main.localParticipant?.identity}.display-audio') {
+        throw StateError('Playback seat changed');
+      }
+      return playback;
+    } catch (_) {
+      await playback.dispose();
+      rethrow;
+    }
+  }
+
   lk.AudioCaptureOptions _buildCaptureOptions(
     AudioProcessingSettings audioProcessing,
     String? inputDeviceId,
@@ -418,6 +453,10 @@ class RealLiveKitAdapter
         dynacast: false,
       ),
       fallback: recovery.fallback,
+      onRoute: (route) {
+        if (_generation != generation || _intentionalDisconnect) return;
+        screenShare.routeLabel = route;
+      },
       onStream: () {
         if (_generation != generation || _intentionalDisconnect) return;
         usingStream = true;
@@ -439,6 +478,8 @@ class RealLiveKitAdapter
     try {
       await room.connect(url, token, connectOptions: const lk.ConnectOptions(autoSubscribe:false));
       if (!_current(room)) return;
+      screenShare.audioRoomFactory = (trackId) =>
+          _connectPlayback(room, url, trackId);
       screenShare.bind(room);
       if (usingStream) screenShare.restrictStream();
       Diagnostics.event('voice.transport', {
@@ -644,7 +685,7 @@ class RealLiveKitAdapter
     final issue = _flow.observe(
       reports,
       trackId: id,
-      hasPeers: room.remoteParticipants.isNotEmpty,
+      hasPeers: room.remoteParticipants.keys.any((id) => !id.endsWith('.display-audio')),
       pulse: pulse,
     );
     if (issue == null || _recovery.isClosed) return;
@@ -654,14 +695,15 @@ class RealLiveKitAdapter
       'phase': 'stalled',
       'stalled': true,
       'durationMs': _flow.stalledMs,
-      'count': room.remoteParticipants.length,
+      'count': room.remoteParticipants.keys
+          .where((id) => !id.endsWith('.display-audio')).length,
     }, level: 'error');
     _recovery.add(
       MicRecoveryRequest.frozen(
         issue,
         () =>
             _current(room) &&
-            room.remoteParticipants.isNotEmpty &&
+            room.remoteParticipants.keys.any((id) => !id.endsWith('.display-audio')) &&
             _flow.generation == revision &&
             _flow.reported &&
             identical(_microphone, mic) &&
@@ -775,6 +817,7 @@ class RealLiveKitAdapter
       if (localId != null && _sdkSpeakers.contains(localId)) localId,
     };
     final snapshots = room.remoteParticipants.values
+        .where((p) => !p.identity.endsWith('.display-audio'))
         .map((participant) {
           final muted = !participant.isMicrophoneEnabled();
           final id = participant.identity;

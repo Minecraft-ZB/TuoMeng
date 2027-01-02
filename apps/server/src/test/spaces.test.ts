@@ -705,6 +705,43 @@ test('screen sharing is negotiated per device and renewal cannot upgrade a voice
   assert.equal((await verifier.verify(muted.livekitToken)).video?.canPublish, false);
 });
 
+test('display playback follows its mobile seat, signed source, mute and leave', async t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const signer = new LiveKitServiceGateway(ctx.baseUrl, config.livekitApiKey, config.livekitApiSecret);
+  const verifier = new TokenVerifier(config.livekitApiKey, config.livekitApiSecret);
+  const removed: string[] = [];
+  const { rooms, spaces } = setup(db, {
+    async issueParticipantToken(params) { return signer.issueParticipantToken(params); },
+    async sharingScreen() { return true; },
+    async removeParticipant(_, id) { removed.push(id); },
+  });
+  const { id, inviteCode } = spaces.create(owner, '设备声音');
+  spaces.join(member, inviteCode);
+  const mobile = { ...ctx, screenShare: true, deviceKind:'mobile', shareVersion:2 } as const;
+  const desktop = await spaces.voice(owner, id, {...mobile, deviceKind:'desktop'});
+  await assert.rejects(rooms.issueDisplayAudio(desktop.sessionToken));
+  const old = await spaces.voice(member, id, {...mobile, shareVersion: undefined});
+  await assert.rejects(rooms.issueDisplayAudio(old.sessionToken));
+  const call = await spaces.voice(member, id, mobile);
+  const signed = await rooms.issueDisplayAudio(call.sessionToken);
+  const claims = await verifier.verify(signed.livekitToken);
+  assert.equal(claims.sub, call.participantId + '.display-audio');
+  assert.equal(JSON.parse(claims.metadata!).displayAudioOf,call.participantId);
+  assert.equal(JSON.parse((await verifier.verify(call.livekitToken)).metadata!).shareVersion,2);
+  assert.deepEqual(claims.video?.canPublishSources,['screen_share_audio']);
+  assert.equal(claims.video?.canSubscribe,false);
+  assert.equal(claims.video?.canPublishData,false);
+  assert.equal(claims.video?.room,call.roomId);
+  await spaces.changeMember(owner,id,{action:'voiceMute',userId:member.id,enabled:true});
+  await assert.rejects(rooms.issueDisplayAudio(call.sessionToken));
+  assert.ok(removed.includes(call.participantId + '.display-audio'));
+  removed.length=0;
+  await rooms.leaveRoom(call.sessionToken,call.roomId);
+  assert.deepEqual(removed.sort(),[call.participantId, call.participantId + '.display-audio']);
+  await assert.rejects(rooms.issueDisplayAudio(call.sessionToken));
+});
+
 test('admin mutes immediately reach media, survive renew and rejoin, and blocking revokes access', async t => {
   const db = new DatabaseSync(':memory:');
   t.after(() => db.close());
@@ -840,6 +877,27 @@ test('crashed clients release voice and pending moves after renewal grace, healt
   assert.equal(updated.channels[0]?.voiceCount, 1);
   assert.equal(updated.members.find(m => m.id === member.id)?.channelId, undefined);
   assert.equal(rooms.getRoomState(renewed.sessionToken, live.roomId).members.length, 1);
+});
+
+test('display sound capability is kept across restarts but cannot be added by renewal',async t=>{
+  const db=new DatabaseSync(':memory:');
+  t.after(()=>db.close());
+  const boot=()=>{
+    const instance=setup(db,{async sharingScreen(){return true}});
+    bindVoicePersistence(db,instance.rooms,instance.spaces);
+    return instance;
+  };
+  const first=boot();
+  const {id,inviteCode}=first.spaces.create(owner,'分享');
+  first.spaces.join(member,inviteCode);
+  const mobile={...ctx,deviceKind:'mobile',screenShare:true,shareVersion:2} as const;
+  const original=await first.spaces.voice(owner,id,mobile);
+  const legacy=await first.spaces.voice(member,id,ctx);
+  const {rooms}=boot();
+  await rooms.renewSession(legacy.sessionToken,mobile);
+  await assert.rejects(rooms.issueDisplayAudio(legacy.sessionToken));
+  assert.equal((await rooms.issueDisplayAudio(original.sessionToken)).livekitToken,'mock-media');
+  assert.equal(rooms.getMetricsSnapshot().concurrentOnlineMembers,2);
 });
 
 test('restored voice keeps moderation, discards replaced devices, explicit leaves and expired seats',async t=>{

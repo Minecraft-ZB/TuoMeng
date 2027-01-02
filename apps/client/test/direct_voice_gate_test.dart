@@ -88,6 +88,67 @@ class _Join {
 }
 
 void main() {
+  test('burst sends retry when writable in both directions, without duplicates', () {
+    var busy = true, armed = 0;
+    final delivered = <(int, bool)>[];
+    final writer = VoiceDatagramWriter((data, gateway) {
+      if (busy) return 0;
+      delivered.add((data.first, gateway));
+      return data.length;
+    }, () => armed++, now: () => 0);
+    writer.send([1], upstream: true);
+    writer.send([2], upstream: false);
+    expect(armed, 1);
+    writer.writable();
+    expect(armed, 2);
+    busy = false;
+    writer.writable();
+    writer.writable();
+    writer.send([3], upstream: true);
+    expect(delivered, [(1,true), (2,false), (3,true)]);
+    expect(writer.pending, 0);
+  });
+
+  test('stale bursts cannot delay new speech or leak into another call', () {
+    var ms = 0;
+    final delivered = <int>[];
+    final writer = VoiceDatagramWriter((data, gateway) {
+      if (ms < 60) return 0;
+      delivered.add(data.first);
+      return data.length;
+    }, () {}, now: () => ms);
+    for (var i = 0; i < 180; i++) {
+      writer.send([i], upstream: true);
+    }
+    expect(writer.pending, 96);
+    ms = 61;
+    writer.send([222], upstream: false);
+    writer.writable();
+    expect(delivered, [222]);
+    ms = 0;
+    writer.send([1], upstream: true);
+    writer.clear();
+    ms = 1;
+    writer.writable();
+    expect(writer.pending, 0);
+  });
+
+  test('route reports both directions and clears retired peers', () {
+    final labels = <String>[];
+    final report = VoicePathLabels(labels.add);
+    report.set('send', 'pending');
+    expect(labels.last, '正在检测');
+    report.set('send', 'udp');
+    report.set('recv', 'websocket');
+    expect(labels.last, 'UDP 直连 / HTTPS 直连（备用）');
+    report.set('send', null);
+    expect(labels.last, 'HTTPS 直连（备用）');
+    report.set('recv', 'system');
+    expect(labels.last, '系统线路');
+    report.set('recv', null);
+    expect(labels.last, '正在检测');
+  });
+
   testWidgets(
     'TCP first, then UDP: keep a healthy direct call off the system route',
     (tester) async {

@@ -10,7 +10,11 @@ function allowedSources(screenShare?: boolean) {
     : [TrackSource.MICROPHONE];
 }
 
+export const displayId = (id: string) => id + '.display-audio';
+
 export interface IssueLiveKitTokenParams {
+  shareVersion?: 2;
+  displayAudioOf?: string;
   screenShare?: boolean;
   roomId: string;
   participantId: string;
@@ -24,6 +28,7 @@ export interface IssueLiveKitTokenParams {
 
 export interface LiveKitGateway {
   isReady(): Promise<boolean>;
+  sharingScreen?(roomId: string, participantId: string): Promise<boolean>;
   connectedSeats?(): Promise<number>;
   ensureRoom(roomId: string, maxParticipants: number): Promise<void>;
   deleteRoom(roomId: string): Promise<void>;
@@ -128,6 +133,18 @@ export class LiveKitServiceGateway implements LiveKitGateway {
     }
   }
 
+  public async sharingScreen(roomId: string, participantId: string): Promise<boolean> {
+    try {
+      const p = await withTimeout(this.client.getParticipant(roomId, participantId), 1500);
+      return p.identity === participantId && p.state === ParticipantInfo_State.ACTIVE &&
+        p.permission?.canPublish === true &&
+        p.tracks.some(track => track.source === TrackSource.SCREEN_SHARE && !track.muted);
+    } catch (err) {
+      if (isNotFoundError(err)) return false;
+      throw Errors.livekitUnavailable();
+    }
+  }
+
   public async ensureRoom(roomId: string, maxParticipants: number): Promise<void> {
     try {
       await withTimeout(
@@ -135,7 +152,9 @@ export class LiveKitServiceGateway implements LiveKitGateway {
           name: roomId,
           emptyTimeout: 300,
           departureTimeout: 60,
-          maxParticipants,
+          // The room service enforces the people limit. Reserve one
+          // publish-only playback connection per person, never a voice seat.
+          maxParticipants: 2 * maxParticipants,
         }),
         5000,
       );
@@ -232,15 +251,20 @@ export class LiveKitServiceGateway implements LiveKitGateway {
   }
 
   public async issueParticipantToken(params: IssueLiveKitTokenParams): Promise<string> {
+    const playback = params.displayAudioOf !== undefined;
+    if (playback && (!params.displayAudioOf || params.participantId !== displayId(params.displayAudioOf) ||
+        params.isHostMuted || params.role !== 'member')) throw Errors.unauthorized();
     const token = new AccessToken(this.apiKey, this.apiSecret, {
       identity: params.participantId,
       name: params.nickname,
       metadata: JSON.stringify({
         role: params.role,
         isHostMuted: params.isHostMuted,
-        screenShare: params.screenShare === true,
+        screenShare: !playback && params.screenShare === true,
+        shareVersion: params.shareVersion,
+        displayAudioOf: params.displayAudioOf,
       }),
-      ttl: params.ttlSeconds,
+      ttl: playback ? Math.min(45, params.ttlSeconds) : params.ttlSeconds,
     });
 
     token.addGrant({
@@ -248,9 +272,10 @@ export class LiveKitServiceGateway implements LiveKitGateway {
       room: params.roomId,
       roomRecord: false,
       canPublish: !params.isHostMuted,
-      canPublishSources: params.isHostMuted ? [] : allowedSources(params.screenShare),
-      canSubscribe: !params.deafened,
-      canPublishData: !params.textMuted,
+      canPublishSources: playback ? [TrackSource.SCREEN_SHARE_AUDIO] :
+        params.isHostMuted ? [] : allowedSources(params.screenShare),
+      canSubscribe: !playback && !params.deafened,
+      canPublishData: !playback && !params.textMuted,
       canUpdateOwnMetadata: false,
     });
 

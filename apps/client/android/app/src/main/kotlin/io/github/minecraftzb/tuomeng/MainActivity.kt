@@ -175,6 +175,7 @@ class MainActivity : FlutterActivity() {
         grantResults: IntArray,
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (screenShare?.onRecordPermission(requestCode, grantResults) == true) return
         when (requestCode) {
             REQ_RECORD_AUDIO -> {
                 val pending = pendingMicPermissionResult

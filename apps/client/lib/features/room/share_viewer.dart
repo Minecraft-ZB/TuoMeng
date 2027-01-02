@@ -167,7 +167,7 @@ class _ViewerState extends State<_Viewer> {
           if (!_floating) ...[
             const SizedBox(height: 14),
             Text(
-              c.status ?? '正在加载共享画面…',
+              c.watchStatus ?? '正在加载共享画面…',
               textAlign: TextAlign.center,
               style: const TextStyle(color: workspaceSubtle, fontSize: 14),
             ),
@@ -199,6 +199,7 @@ class _ViewerState extends State<_Viewer> {
 
   Widget _header(String name, double width) {
     final c = widget.share;
+    final notice = !_floating && width < 470 && c.video != null ? c.watchStatus : null;
     return Container(
       color: const Color(0xde171820),
       padding: const EdgeInsets.symmetric(horizontal: 5),
@@ -210,15 +211,32 @@ class _ViewerState extends State<_Viewer> {
           ] else
             _icon(Icons.open_in_full_rounded, '展开观看', () => _minimize(false)),
           Expanded(
-            child: Text(
-              name,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: TextStyle(
-                color: moonlight,
-                fontWeight: FontWeight.w600,
-                fontSize: _floating ? 12 : 15,
-              ),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Flexible(
+                  child: Text(
+                    name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: TextStyle(
+                      color: moonlight,
+                      fontWeight: FontWeight.w600,
+                      fontSize: _floating ? 12 : 15,
+                    ),
+                  ),
+                ),
+                if (notice != null)
+                  Flexible(
+                    child: Text(
+                      notice,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(color: dreamLilac, fontSize: 12),
+                    ),
+                  ),
+              ],
             ),
           ),
           if (!_floating && c.streams.length > 1)
@@ -237,10 +255,8 @@ class _ViewerState extends State<_Viewer> {
   Widget _controls(double width) {
     final c = widget.share;
     final room = widget.room;
-    final received = c.videoRecvKbps;
-    final details = c.sharing
-        ? _broadcastStatus(c)
-        : c.status ?? (received == null ? '' : '下行 $received kbps');
+    final details = c.watchStatus ?? _pictureReading(c, sending: false);
+    final quality = c.hasWatchLayers ? _qualityLabel(c.watchQuality) : '单档';
     final muted = room.isManualMuted || room.isHostMuted || room.isDeafened;
     return ColoredBox(
       color: const Color(0xde171820),
@@ -263,11 +279,46 @@ class _ViewerState extends State<_Viewer> {
               tint: muted ? dreamCoral : dreamMint,
             ),
           Expanded(
-            child: Text(
-              details,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
-              style: const TextStyle(color: workspaceSubtle, fontSize: 13),
+            child: Tooltip(
+              message: '观看画质与实时数据',
+              child: InkWell(
+                key: const Key('watch_stats'),
+                onTap: () => _showShareDetails(context, room, c, viewing: true),
+                borderRadius: BorderRadius.circular(10),
+                child: SizedBox.expand(
+                  child: Row(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    children: [
+                      if (width >= 470) ...[
+                        Flexible(
+                          child: Text(
+                            details,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(color: workspaceSubtle, fontSize: 13),
+                          ),
+                        ),
+                        const SizedBox(width: 10),
+                      ],
+                      Flexible(
+                        flex: width >= 470 ? 0 : 1,
+                        child: FittedBox(
+                          fit: BoxFit.scaleDown,
+                          child: Text(
+                            '画质 · $quality',
+                            style: const TextStyle(
+                              color: dreamMint,
+                              fontSize: 14,
+                              fontWeight: FontWeight.w600,
+                            ),
+                          ),
+                        ),
+                      ),
+                      const Icon(Icons.expand_more_rounded, color: dreamMint, size: 19),
+                    ],
+                  ),
+                ),
+              ),
             ),
           ),
           if (c.hasRemoteAudio)

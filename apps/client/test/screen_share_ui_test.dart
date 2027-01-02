@@ -21,7 +21,17 @@ class _Share extends ScreenShareController {
   @override
   bool get canShare => true;
   @override
-  bool get hasAudioSupport => true;
+  bool hasAudioSupport = true;
+  @override
+  bool hasWatchLayers = true;
+  @override
+  int viewers = 0;
+  @override
+  int activeLayers = 0;
+  @override
+  int? videoSendKbps, videoSendWidth, videoSendHeight, videoSendFps;
+  @override
+  int? videoRecvKbps, videoRecvWidth, videoRecvHeight, videoRecvFps;
   @override
   bool get hasRemoteAudio => true;
   @override
@@ -38,6 +48,8 @@ class _Share extends ScreenShareController {
   String? error;
   @override
   String? status;
+  @override
+  String? watchStatus;
   @override
   double shareVolume = 1;
   final starts = <ShareChoice>[];
@@ -102,6 +114,8 @@ class _Call extends VoiceRoomController {
   @override
   int callGeneration = 1;
   @override
+  NetworkMetricsSnapshot networkMetrics = const NetworkMetricsSnapshot();
+  @override
   List<RoomMemberView> get members => [
     for (final (i, name) in ['小梦', '阿星', '酥酥'].indexed)
       RoomMemberView(
@@ -122,7 +136,15 @@ class _Call extends VoiceRoomController {
   @override
   bool get isInRoom => true;
   @override
-  bool get isManualMuted => true;
+  bool isManualMuted = true;
+  final micChanges = <bool>[];
+  @override
+  Future<void> setManualMuted(bool muted) async {
+    micChanges.add(muted);
+    isManualMuted = muted;
+    notifyListeners();
+  }
+
   @override
   RoomConnectionPhase get connectionPhase => RoomConnectionPhase.connected;
   ShareSettings? saved;
@@ -220,6 +242,13 @@ Future<void> tap(WidgetTester t, String key) async {
   await t.pumpAndSettle();
 }
 
+// A publication with no decoded frame keeps the loading spinner active.
+Future<void> _animateViewer(WidgetTester t) async {
+  for (int i = 0; i < 8; i++) {
+    await t.pump(const Duration(milliseconds: 70));
+  }
+}
+
 void mockDesktop(WidgetTester t) {
   final messenger = t.binding.defaultBinaryMessenger;
   messenger.setMockMethodCallHandler(
@@ -275,8 +304,9 @@ void main() {
     expect(parsed.manualMuted, true);
   });
 
-  testWidgets('Android edits custom bounds and never opts into system sound', (t) async {
+  testWidgets('Android with no media capture support cannot share sound', (t) async {
     final call = await _render(t, width: 360, height: 720);
+    call.screenShare.hasAudioSupport = false;
     await tap(t, 'share_stage');
     expect(find.textContaining('2500 kbps'), findsOneWidget);
     expect(_key('share_sound'), findsNothing);
@@ -301,6 +331,33 @@ void main() {
     expect(call.isManualMuted, true);
     await tap(t, 'share_dock');
     expect(call.screenShare.sharing, false);
+  });
+
+  testWidgets('Android device audio is opt-in on each share, independent of the microphone', (
+    t,
+  ) async {
+    final call = await _render(t, width: 320, height: 568);
+    await tap(t, 'share_stage');
+    final sound = _key('share_sound');
+    await t.ensureVisible(sound);
+    await t.pumpAndSettle();
+    expect(find.text('共享设备声音'), findsOneWidget);
+    expect(find.textContaining('即使只选一个应用'), findsOneWidget);
+    expect(t.widget<SwitchListTile>(sound).value, false);
+    await tap(t, 'share_sound');
+    await tap(t, 'share_start');
+    final first = call.screenShare.starts.single;
+    expect((first.window, first.sourceId, first.quality.audio), (false, null, true));
+    expect(find.text('正在共享画面和声音'), findsOneWidget);
+    expect(call.isManualMuted, true);
+    await tap(t, 'stop_broadcast');
+    await tap(t, 'share_stage');
+    expect(t.widget<SwitchListTile>(sound).value, false);
+    await tap(t, 'share_start');
+    expect(call.screenShare.starts.last.quality.audio, false);
+    expect(call.micChanges, isEmpty);
+    expect(call.isManualMuted, true);
+    await tap(t, 'stop_broadcast');
   });
 
   testWidgets('Windows selects one of many windows, switches sources and resets sound', (t) async {
@@ -355,13 +412,7 @@ void main() {
     await t.pumpAndSettle();
     expect(share.watching, false);
     await tap(t, 'share_watch');
-    Future<void> settle() async {
-      // The loading spinner intentionally keeps scheduling frames while the
-      // mock receiver has a publication but no decoded frame yet.
-      for (int i = 0; i < 8; i++) {
-        await t.pump(const Duration(milliseconds: 70));
-      }
-    }
+    Future<void> settle() => _animateViewer(t);
 
     await t.tap(_key('watch_video-b'));
     await settle();
@@ -420,6 +471,145 @@ void main() {
     expect(_key('share_viewer'), findsNothing);
     expect(_key('share_watch'), findsNothing);
     expect(call.isManualMuted, true);
+  });
+
+  testWidgets('watch quality only changes this receiver, old single streams cannot switch', (
+    t,
+  ) async {
+    final call = await _render(t, width: 320, height: 568, scale: 1.3);
+    final share = call.screenShare
+      ..streams = sources
+      ..watchingId = sources.first.id
+      ..refresh();
+    await _animateViewer(t);
+    await t.tap(_key('watch_stats'));
+    await _animateViewer(t);
+    expect(share.watchQuality, ShareWatchQuality.auto);
+    expect(find.text('视频上行'), findsNothing);
+    for (final option in [
+      ShareWatchQuality.low,
+      ShareWatchQuality.high,
+      ShareWatchQuality.medium,
+    ]) {
+      await t.tap(_key('watch_quality_${option.name}'));
+      await _animateViewer(t);
+      expect(share.watchQuality, option);
+      expect(share.watchingId, sources.first.id);
+    }
+    expect(share.starts, isEmpty);
+    expect(call.saved, isNull);
+    expect(call.micChanges, isEmpty);
+    expect(call.isManualMuted, true);
+    await t.tap(find.byTooltip('关闭实时数据'));
+    await _animateViewer(t);
+    expect(find.text('画质 · 均衡'), findsOneWidget);
+    share
+      ..hasWatchLayers = false
+      ..watchingId = sources.last.id
+      ..refresh();
+    await _animateViewer(t);
+    await t.tap(_key('watch_stats'));
+    await _animateViewer(t);
+    expect(find.textContaining('只发送一种画质'), findsOneWidget);
+    for (final option in ShareWatchQuality.values) {
+      expect(t.widget<TextButton>(_key('watch_quality_${option.name}')).onPressed, isNull);
+    }
+    await share.stopWatching();
+    await t.pumpAndSettle();
+    expect(find.text('这路观看已结束'), findsOneWidget);
+    expect(_key('watch_quality_high'), findsNothing);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('broadcast stats use measured values, update in place and expire on rejoin', (
+    t,
+  ) async {
+    final call = await _render(t, phone: false, width: 980, height: 660);
+    final share = call.screenShare
+      ..sharing = true
+      ..viewers = 1
+      ..routeLabel = '备用线路'
+      ..refresh();
+    await t.pumpAndSettle();
+    await tap(t, 'share_stats');
+    expect(find.text('视频下行'), findsNothing);
+    expect(find.text('备用线路'), findsOneWidget);
+    expect(find.text('1280 × 720'), findsNothing);
+    expect(find.text('采样中'), findsWidgets);
+    expect(_key('watch_quality_high'), findsNothing);
+    call.networkMetrics = const NetworkMetricsSnapshot(rttMs: 48.3);
+    share
+      ..videoSendWidth = 1080
+      ..videoSendHeight = 1920
+      ..videoSendFps = 19
+      ..videoSendKbps = 930
+      ..routeLabel = '直连'
+      ..refresh();
+    await t.pumpAndSettle();
+    for (final value in ['直连', '1080 × 1920', '19 帧/秒', '930 kbps', '49 ms']) {
+      expect(find.text(value), findsOneWidget);
+    }
+    expect(find.text('备用线路'), findsNothing);
+    call.callGeneration++;
+    share.refresh();
+    await t.pumpAndSettle();
+    expect(find.text('这次共享已结束'), findsOneWidget);
+    expect(find.text('930 kbps'), findsNothing);
+  });
+
+  testWidgets('watch and share stats are distinct, scrollable and updated in landscape', (t) async {
+    final call = await _render(t, width: 684, height: 320, scale: 1.3);
+    final share = call.screenShare
+      ..sharing = true
+      ..viewers = 3
+      ..activeLayers = 2
+      ..videoSendWidth = 1152
+      ..videoSendHeight = 648
+      ..videoSendFps = 28
+      ..videoSendKbps = 1931
+      ..watchingId = sources.last.id
+      ..streams = sources
+      ..videoRecvWidth = 640
+      ..videoRecvHeight = 360
+      ..videoRecvFps = 17
+      ..videoRecvKbps = 582
+      ..refresh();
+    await _animateViewer(t);
+    await t.tap(_key('watch_stats'));
+    await _animateViewer(t);
+    await t.tap(_key('watch_quality_low'));
+    await _animateViewer(t);
+    for (final value in ['1152 × 648', '640 × 360', '28 帧/秒', '17 帧/秒', '1931 kbps', '582 kbps']) {
+      expect(find.text(value), findsOneWidget);
+    }
+    await t.ensureVisible(find.text('语音往返延迟'));
+    await _animateViewer(t);
+    expect(find.text('语音往返延迟').hitTestable(), findsOneWidget);
+    expect(share.watchQuality, ShareWatchQuality.low);
+    expect(share.sharing, true);
+    expect(share.watchingId, sources.last.id);
+    expect(call.isManualMuted, true);
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('local share notice cannot hide remote loading and connectivity messages', (t) async {
+    final call = await _render(t, width: 360);
+    final share = call.screenShare
+      ..sharing = true
+      ..status = '等待观看，暂不传输画面'
+      ..watchingId = sources.last.id
+      ..streams = sources
+      ..refresh();
+    await _animateViewer(t);
+    final visible = _key('share_viewer');
+    expect(find.descendant(of: visible, matching: find.textContaining('正在加载')), findsOneWidget);
+    expect(find.descendant(of: visible, matching: find.textContaining('等待观看')), findsNothing);
+    share
+      ..watchStatus = '网络拥堵，已暂停观看'
+      ..refresh();
+    await _animateViewer(t);
+    expect(find.descendant(of: visible, matching: find.text('网络拥堵，已暂停观看')), findsOneWidget);
+    expect(t.takeException(), isNull);
   });
 
   testWidgets('congestion, no audience and errors do not block stop', (t) async {

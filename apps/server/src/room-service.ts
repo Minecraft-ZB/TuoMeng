@@ -1,7 +1,7 @@
 import { VoicePresence } from './voice-presence.js';
 import type { ServerConfig } from './config.js';
 import { Errors, isAppError } from './errors.js';
-import type { LiveKitGateway } from './livekit.js';
+import { displayId, type LiveKitGateway } from './livekit.js';
 import { AnonymousMetricsTracker, type AnonymousMetricsSnapshot } from './metrics.js';
 import {
   generateInviteCode,
@@ -18,6 +18,7 @@ type VoiceDevice = 'mobile' | 'desktop';
 
 export interface RoomMember {
   screenShare?: boolean;
+  shareVersion?: 2;
   deviceKind?: VoiceDevice;
   participantId: string;
   clientId: string;
@@ -66,6 +67,7 @@ export interface RoomRecord {
 
 export interface RequestEndpointContext {
   screenShare?: boolean;
+  shareVersion?: 2;
   deviceKind?: VoiceDevice;
   baseUrl: string;
   livekitUrl: string;
@@ -233,6 +235,8 @@ export class RoomService {
     this.presence = new VoicePresence(livekit,this.nowProvider);
   }
 
+  private get displayTtl() { return Math.min(this.config.livekitTokenTtlSeconds, 45); }
+
   public close() { this.presence.close(); }
   public async checkPresence() {
     this.pruneExpiredSpaceVoices();
@@ -252,7 +256,11 @@ export class RoomService {
     for (const room of saved) {
       if (!room.spaceId || !room.channelId || this.rooms.has(room.roomId)) continue;
       for (const member of room.members.values()) {
-        if ((member.sessionExp ?? 0) < cutoff) room.members.delete(member.participantId);
+        if ((member.sessionExp ?? 0) < cutoff) {
+          room.members.delete(member.participantId);
+        } else if (member.deviceKind === 'mobile' && member.shareVersion === 2 && member.screenShare) {
+          this.presence.playback.restore(room.roomId, member.participantId, member.isHostMuted, this.displayTtl);
+        }
       }
       if (room.members.size) this.rooms.set(room.roomId, room);
     }
@@ -489,7 +497,10 @@ export class RoomService {
     member.textMuted = textMuted;
     member.deafened = deafened;
     try {
-      await this.livekit.setParticipantHostMuted(room.roomId, member.participantId, voiceMuted, textMuted, deafened, member.screenShare);
+      await Promise.all([
+        this.livekit.setParticipantHostMuted(room.roomId, member.participantId, voiceMuted, textMuted, deafened, member.screenShare),
+        voiceMuted ? this.presence.playback.stop(member.participantId) : undefined,
+      ]);
     } catch (error) {
       // A partially applied media grant must not survive a failed change.
       if (room.members.get(member.participantId) === member) await this.detachMember(room, member);
@@ -520,6 +531,7 @@ export class RoomService {
     const firstMember: RoomMember = {
       deviceKind: ctx.deviceKind,
       screenShare: ctx.screenShare,
+      shareVersion: options ? ctx.shareVersion : undefined,
       participantId,
       clientId,
       nickname,
@@ -559,6 +571,7 @@ export class RoomService {
       role: firstMember.role,
       isHostMuted: firstMember.isHostMuted,
       screenShare: firstMember.screenShare,
+      shareVersion: firstMember.shareVersion,
       textMuted: firstMember.textMuted,
       deafened: firstMember.deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
@@ -677,6 +690,7 @@ export class RoomService {
 
     member.deviceKind = ctx.deviceKind;
     member.screenShare = ctx.screenShare;
+    member.shareVersion = options ? ctx.shareVersion : undefined;
     const session = signSessionToken(
       { sub: member.participantId, roomId: room.roomId, clientId: member.clientId, role: member.role },
       this.config.sessionSigningSecret,
@@ -691,6 +705,7 @@ export class RoomService {
       role: member.role,
       isHostMuted: member.isHostMuted,
       screenShare: member.screenShare,
+      shareVersion: member.shareVersion,
       textMuted: member.textMuted,
       deafened: member.deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
@@ -709,7 +724,7 @@ export class RoomService {
         // a successful takeover to a polling client until removal succeeds.
         const transfer = {
           completion: Promise.resolve().then(() =>
-            this.livekit.removeParticipant(room.roomId, existingMember.participantId)),
+            this.removeMedia(room, existingMember)),
           leaveRequested: false,
         };
         this.transfers.set(existingMember.participantId, transfer);
@@ -761,6 +776,43 @@ export class RoomService {
     return response;
   }
 
+  // A second Android audio device cannot live on the microphone connection.
+  // Bind its short grant to one current seat, never to a client-provided ID.
+  public async issueDisplayAudio(token: string): Promise<{ livekitToken: string }> {
+    const { room, member } = this.authenticateRoomMember(token, null);
+    const allowed = () => {
+      const active = this.authenticateRoomMember(token, room.roomId);
+      if (active.member !== member || !room.spaceId || !member.screenShare || member.shareVersion !== 2 ||
+          member.deviceKind !== 'mobile' || member.isHostMuted || this.transfers.has(member.participantId)) {
+        throw Errors.unauthorized('当前语音没有共享设备声音的权限');
+      }
+    };
+    allowed();
+    for (let i = 0; ; i++) {
+      if (await this.livekit.sharingScreen?.(room.roomId, member.participantId)) break;
+      if (i >= 4) throw Errors.livekitUnavailable('画面尚未开始共享');
+      await new Promise(resolve => setTimeout(resolve, 150 * (i + 1)));
+      allowed();
+    }
+    allowed();
+    const livekitToken = await this.livekit.issueParticipantToken({
+      roomId: room.roomId, participantId: displayId(member.participantId),
+      displayAudioOf: member.participantId, nickname: '共享声音', role: 'member',
+      isHostMuted: false, textMuted: true, deafened: true, shareVersion: 2,
+      ttlSeconds: this.displayTtl,
+    });
+    await this.presence.playback.issued(room.roomId, member.participantId, this.displayTtl, allowed);
+    allowed();
+    return { livekitToken };
+  }
+
+  private async removeMedia(room: RoomRecord, member: RoomMember): Promise<void> {
+    await Promise.all([
+      this.livekit.removeParticipant(room.roomId, member.participantId),
+      this.presence.playback.stop(member.participantId),
+    ]);
+  }
+
   public async renewSession(
     bearerToken: string,
     ctx: RequestEndpointContext,
@@ -799,6 +851,7 @@ export class RoomService {
       role: member.role,
       isHostMuted,
       screenShare: member.screenShare,
+      shareVersion: member.shareVersion,
       textMuted, deafened,
       ttlSeconds: this.config.livekitTokenTtlSeconds,
     });
@@ -937,7 +990,7 @@ export class RoomService {
 
     this.syncMetrics();
     try {
-      await this.livekit.removeParticipant(room.roomId, member.participantId);
+      await this.removeMedia(room, member);
     } catch {
       if (blocking) {
         // Membership is already revoked. Never report an unconfirmed media
@@ -1028,7 +1081,7 @@ export class RoomService {
     room.members.delete(target.participantId);
     this.syncMetrics();
 
-    await this.livekit.removeParticipant(room.roomId, target.participantId);
+    await this.removeMedia(room, target);
     return { ok: true };
   }
 

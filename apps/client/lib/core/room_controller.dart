@@ -478,6 +478,19 @@ class VoiceRoomController extends ChangeNotifier {
     if (_liveKit case RealLiveKitAdapter media) {
       media.currentTicket = () => _session?.livekitToken;
       media.renewTicket = _performBackgroundSessionRenew;
+      media.displayTicket = () async {
+        final current = _session;
+        if (current == null || current.isHostMuted) {
+          throw StateError('Display audio unavailable');
+        }
+        final token = await _api.displayAudioToken(
+            _settings.serverUrl, current.sessionToken);
+        if (_session?.participantId != current.participantId ||
+            _session?.roomId != current.roomId || _session?.isHostMuted != false) {
+          throw StateError('Session changed');
+        }
+        return token;
+      };
       media.preferDirect = () {
         if (!_readyForAudioFeedback || _openingMedia || _reconnectingSession) {
           return;

@@ -194,7 +194,7 @@ class TuoMengApiClient {
       if (uri.path.endsWith('/voice') ||
           uri.path.endsWith('/rooms') ||
           uri.path.endsWith('/rooms/join'))
-        'X-TM-Share': '1',
+        ...{'X-TM-Share': '1', 'X-TM-Share-Version': '2'},
       'Accept': 'application/json',
       if (body != null) 'Content-Type': 'application/json; charset=utf-8',
       ...?headers,
@@ -353,6 +353,19 @@ class TuoMengApiClient {
       },
     );
     return RoomSessionData.fromJson(data, fallbackNickname: nickname.trim());
+  }
+
+  Future<String> displayAudioToken(String server, String session) async {
+    final data = await _requestJson(
+      'POST',
+      _buildUri(server, '/api/v1/sessions/display-audio'),
+      headers: {'Authorization': 'Bearer $session'},
+    );
+    final token = data['livekitToken'];
+    if (token is! String || token.isEmpty) {
+      throw StateError('Missing display audio grant');
+    }
+    return token;
   }
 
   /// `POST /api/v1/sessions/renew`

@@ -11,19 +11,20 @@ import '../../core/room_controller.dart';
 import '../../core/screen_share.dart';
 import '../dream_ui.dart';
 import 'share_setup.dart';
+import 'voice_network.dart';
 
+part 'share_details.dart';
 part 'share_viewer.dart';
 
 String _name(SharedDesktop desktop) => desktop.name.trim().isEmpty ? '队友' : desktop.name.trim();
 
-String _broadcastStatus(ScreenShareController share) {
-  final quality = share.currentSettings;
-  final send = share.videoSendKbps;
-  final rate = send == null ? '' : ' · 上行 $send kbps';
-  return share.status ??
-      (share.viewers == 0
-          ? '等待观看'
-          : '${share.viewers} 人观看$rate · 最高 ${quality.height}p ${quality.fps} 帧');
+String _broadcastStatus(ScreenShareController share, {required bool narrow}) {
+  final notice = share.status;
+  if (notice != null) return notice;
+  if (share.viewers == 0) return '等待观看';
+  if (!narrow) return '${share.viewers} 人观看 · ${_pictureReading(share, sending: true)}';
+  final rate = share.videoSendKbps;
+  return rate == null ? '${share.viewers} 人观看' : '${share.viewers} 人 · ↑ $rate kbps';
 }
 
 Future<void> _choose(
@@ -79,7 +80,10 @@ Future<void> _choose(
       ),
     ),
   );
-  if (!context.mounted || picked == null || session != room.callGeneration || c != room.screenShare) {
+  if (!context.mounted ||
+      picked == null ||
+      session != room.callGeneration ||
+      c != room.screenShare) {
     return;
   }
   if (picked.isEmpty) return openShareSetup(context, room);
@@ -289,7 +293,7 @@ class ShareBroadcastBar extends StatelessWidget {
         final width = MediaQuery.sizeOf(context).width;
         final narrow = width < 480;
         final label = c.sendingShareAudio ? '正在共享画面和声音' : '正在共享屏幕';
-        final detail = _broadcastStatus(c);
+        final detail = _broadcastStatus(c, narrow: narrow);
         final channel = room.session?.roomName;
         return Material(
           color: const Color(0xff1c3937),
@@ -299,41 +303,69 @@ class ShareBroadcastBar extends StatelessWidget {
               padding: EdgeInsets.symmetric(horizontal: narrow ? 10 : 16),
               child: Row(
                 children: [
-                  Icon(
-                    c.sendingShareAudio ? Icons.surround_sound_rounded : Icons.screen_share_rounded,
-                    color: dreamMint,
-                    size: 22,
-                  ),
-                  const SizedBox(width: 10),
+                  if (width >= 360) ...[
+                    Icon(
+                      c.sendingShareAudio
+                          ? Icons.surround_sound_rounded
+                          : Icons.screen_share_rounded,
+                      color: dreamMint,
+                      size: 22,
+                    ),
+                    const SizedBox(width: 10),
+                  ],
                   Expanded(
                     child: Tooltip(
-                      message: '$label · $detail',
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Flexible(
-                            child: Text(
-                              narrow || channel == null ? label : '$label · $channel',
-                              maxLines: 1,
-                              overflow: TextOverflow.ellipsis,
-                              style: const TextStyle(
-                                fontSize: 14,
-                                height: 1.3,
-                                fontWeight: FontWeight.w700,
-                                color: dreamMint,
+                      message: '查看共享详情 · $detail',
+                      child: InkWell(
+                        key: const Key('share_stats'),
+                        onTap: () => _showShareDetails(context, room, c),
+                        borderRadius: BorderRadius.circular(8),
+                        child: Row(
+                          children: [
+                            Expanded(
+                              child: Column(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Flexible(
+                                    child: Text(
+                                      narrow || channel == null ? label : '$label · $channel',
+                                      maxLines: 1,
+                                      overflow: TextOverflow.ellipsis,
+                                      style: const TextStyle(
+                                        fontSize: 14,
+                                        height: 1.3,
+                                        fontWeight: FontWeight.w700,
+                                        color: dreamMint,
+                                      ),
+                                    ),
+                                  ),
+                                  Flexible(
+                                    child: Text(
+                                      detail,
+                                      overflow: TextOverflow.ellipsis,
+                                      maxLines: 1,
+                                      style: const TextStyle(
+                                        color: moonlight,
+                                        fontSize: 12,
+                                        height: 1.3,
+                                      ),
+                                    ),
+                                  ),
+                                ],
                               ),
                             ),
-                          ),
-                          Flexible(
-                            child: Text(
-                              detail,
-                              overflow: TextOverflow.ellipsis,
-                              maxLines: 1,
-                              style: const TextStyle(color: moonlight, fontSize: 12, height: 1.3),
-                            ),
-                          ),
-                        ],
+                            const Icon(Icons.insights_rounded, color: dreamMint, size: 20),
+                            if (!narrow)
+                              const Padding(
+                                padding: EdgeInsets.symmetric(horizontal: 6),
+                                child: Text(
+                                  '实时数据',
+                                  style: TextStyle(color: dreamMint, fontSize: 13),
+                                ),
+                              ),
+                          ],
+                        ),
                       ),
                     ),
                   ),

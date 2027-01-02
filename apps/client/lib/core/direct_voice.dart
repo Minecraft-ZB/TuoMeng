@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:collection';
 import 'dart:io';
 import 'dart:typed_data';
 
@@ -31,30 +32,44 @@ Future<lk.Room> createVoiceRoom(
   lk.RoomOptions options, {
   required void Function() fallback,
   void Function()? onStream,
+  void Function(String)? onRoute,
+  String? displayAudioTrack,
 }) async {
   final service = Uri.tryParse(url);
-  if (!directNetwork.canPreferVoice ||
-      service == null ||
-      !directNetwork.matches(service)) {
+  final direct = directNetwork.canPreferVoice && service != null &&
+      directNetwork.matches(service);
+  if (displayAudioTrack != null &&
+      (!Platform.isAndroid || displayAudioTrack.isEmpty)) {
+    throw StateError('Invalid isolated playback device');
+  }
+  if (!direct && displayAudioTrack == null) {
     _reportRoute('system');
+    onRoute?.call('系统线路');
     return lk.Room(roomOptions: options);
   }
+  final paths = VoicePathLabels(onRoute);
   // ignore: invalid_use_of_internal_member
   final engine = Engine(
     roomOptions: options,
     connectOptions: const lk.ConnectOptions(autoSubscribe:false),
     peerConnectionCreate: (config, [constraints = const {}]) async {
       // Re-enumerate on each peer creation, including a full reconnect.
-      final route = await directNetwork.forVoice(url);
+      final route = direct ? await directNetwork.forVoice(url) : null;
+      final Map<String, dynamic> peerConfig = {
+        ...config,
+        'tuomengDisplayAudio': ?displayAudioTrack,
+      };
       if (route == null) {
-        _reportRoute('system');
+        if (displayAudioTrack == null) _reportRoute('system');
+        final peer = await rtc.createPeerConnection(peerConfig, constraints);
+        paths.set(Object(), 'system');
         // A network switch can make a physical route available later.
         fallback();
-        return rtc.createPeerConnection(config, constraints);
+        return peer;
       }
-      _reportRoute('physical');
+      if (displayAudioTrack == null) _reportRoute('physical');
       final response = await rtc.WebRTC.invokeMethod('createPeerConnection', {
-        'configuration': config,
+        'configuration': peerConfig,
         'constraints': constraints.isNotEmpty
             ? constraints
             : {
@@ -64,18 +79,43 @@ Future<lk.Room> createVoiceRoom(
                 ],
               },
       });
+      final id = response['peerConnectionId'] as String;
+      paths.set(id, 'pending');
       return _PhysicalPeer(
-        response['peerConnectionId'] as String,
-        config,
+        id,
+        peerConfig,
         route,
         () => ticket.connect((grant) =>
             connectVoiceStream(directNetwork.endpoint!, route, grant)),
         fallback,
         onStream,
+        (value) => paths.set(id, value),
       );
     },
   );
   return lk.Room(roomOptions: options, engine: engine);
+}
+
+// Publisher and subscriber may choose different transports. Do not let the
+// last event overwrite the other direction or label a TCP path as UDP.
+class VoicePathLabels {
+  VoicePathLabels(this.onChange);
+  final void Function(String)? onChange;
+  final _active = <Object, String>{};
+  void set(Object id, String? route) {
+    if (route == null) {
+      _active.remove(id);
+    } else {
+      _active[id] = route;
+    }
+    final routes = _active.values.toSet();
+    final labels = [
+      if (routes.contains('udp')) 'UDP 直连',
+      if (routes.contains('websocket')) 'HTTPS 直连（备用）',
+      if (routes.contains('system')) '系统线路',
+    ];
+    onChange?.call(labels.isEmpty ? '正在检测' : labels.join(' / '));
+  }
 }
 
 const _voicePort = 7882;
@@ -106,6 +146,42 @@ bool _gatewayHost(
       p[7] == 'host';
 }
 
+/// A zero send result means the OS hasn't accepted this datagram. On
+/// Windows this is common for consecutive packets of a video keyframe.
+/// Keep their order, arm one write notification and never build up old media.
+class VoiceDatagramWriter {
+  VoiceDatagramWriter(this._send, this._ready, {int Function()? now})
+      : _now = now ?? _clock;
+  static final _watch = Stopwatch()..start();
+  static int _clock() => _watch.elapsedMilliseconds;
+  final int Function(List<int>, bool) _send;
+  final void Function() _ready;
+  final int Function() _now;
+  final _queue = ListQueue<(List<int>, bool, int)>();
+  int get pending => _queue.length;
+
+  void send(List<int> data, {required bool upstream}) {
+    if (data.isEmpty) return;
+    if (_queue.isEmpty && _send(data, upstream) != 0) return;
+    if (_queue.length >= 96) _queue.removeFirst();
+    _queue.addLast((data, upstream, _now()));
+    if (_queue.length == 1) _ready();
+  }
+
+  void writable() {
+    while (_queue.isNotEmpty) {
+      final (data, upstream, time) = _queue.first;
+      if (_now() - time <= 60 && _send(data, upstream) == 0) {
+        _ready();
+        return;
+      }
+      _queue.removeFirst();
+    }
+  }
+
+  void clear() => _queue.clear();
+}
+
 /// An extra ICE path, per peer, with one local WebRTC socket and one fixed
 /// server endpoint. No packet inspection, persistent state or shared listener.
 /// The original WebRTC stack authenticates ICE and encrypts/decrypts media.
@@ -116,6 +192,28 @@ class VoiceDatagramPath {
   }
   final VoiceRoute route;
   final RawDatagramSocket _socket;
+  late final _writer = VoiceDatagramWriter((data, upstream) {
+    if (upstream) {
+      if (_udpBlocked || _stream != null) return data.length;
+      return _socket.send(data, route.gateway, _voicePort);
+    }
+    return _socket.send(data, route.local, _peerPort!);
+  }, _armWrite);
+  Timer? _retryWrite;
+  bool _retrying = false;
+
+  void _armWrite() {
+    if (!_retrying) {
+      _socket.writeEventsEnabled = true;
+      return;
+    }
+    // Winsock may signal "writable" before an overlapped send completes.
+    // Yield to incoming voice and UI instead of spinning on repeated events.
+    _retryWrite ??= Timer(const Duration(milliseconds: 1), () {
+      _retryWrite = null;
+      if (!_closed) _socket.writeEventsEnabled = true;
+    });
+  }
   final Future<WebSocket> Function()? _connect;
   Timer? _compatibility;
   WebSocket? _stream;
@@ -127,6 +225,7 @@ class VoiceDatagramPath {
   bool get closed => _closed;
   void Function()? onUnavailable;
   void Function()? onStream;
+  void Function(String)? onRoute;
 
   static Future<VoiceDatagramPath> open(
     VoiceRoute route, {
@@ -137,6 +236,17 @@ class VoiceDatagramPath {
       0,
       reuseAddress: false,
     );
+    // Absorb short keyframe bursts without losing concurrent audio or ICE.
+    if (Platform.isWindows || Platform.isAndroid) {
+      for (final option in Platform.isWindows ? [0x1002, 0x1001] : [8, 7]) {
+        try {
+          socket.setRawOption(RawSocketOption.fromInt(
+            RawSocketOption.levelSocket, option, 1024 * 1024));
+        } on SocketException {
+          // The OS can keep its default on devices with a lower limit.
+        }
+      }
+    }
     if (Platform.isWindows) {
       try {
         // Winsock IP_UNICAST_IF takes an interface index in network byte order.
@@ -185,6 +295,7 @@ class VoiceDatagramPath {
       }
       _stream = stream;
       _reportRoute('websocket');
+      onRoute?.call('websocket');
       onStream?.call();
       stream.listen(
         (data) {
@@ -193,7 +304,7 @@ class VoiceDatagramPath {
               data.isNotEmpty &&
               data.length <= 8192) {
             try {
-              _socket.send(data, route.local, _peerPort!);
+              _writer.send(data, upstream: false);
             } on SocketException {
               close();
             }
@@ -211,7 +322,20 @@ class VoiceDatagramPath {
   }
 
   void _handle(RawSocketEvent event) {
-    if (event != RawSocketEvent.read || _closed) return;
+    if (_closed) return;
+    if (event == RawSocketEvent.write) {
+      try {
+        _retrying = true;
+        _writer.writable();
+      } on SocketException {
+        _writer.clear();
+        _socketError();
+      } finally {
+        _retrying = false;
+      }
+      return;
+    }
+    if (event != RawSocketEvent.read) return;
     try {
       Datagram? packet;
       while ((packet = _socket.receive()) != null) {
@@ -228,7 +352,7 @@ class VoiceDatagramPath {
                 _tryStream,
               );
               try {
-                _socket.send(data.data, route.gateway, _voicePort);
+                _writer.send(data.data, upstream: true);
               } on SocketException {
                 _socketError();
                 return;
@@ -239,10 +363,13 @@ class VoiceDatagramPath {
             data.port == _voicePort &&
             _peerPort != null &&
             _stream == null) {
-          if (!_udpConfirmed) _reportRoute('udp');
+          if (!_udpConfirmed) {
+            _reportRoute('udp');
+            onRoute?.call('udp');
+          }
           _udpConfirmed = true;
           _compatibility?.cancel();
-          _socket.send(data.data, route.local, _peerPort!);
+          _writer.send(data.data, upstream: false);
         }
       }
     } on SocketException {
@@ -265,6 +392,8 @@ class VoiceDatagramPath {
     _closed = true;
     _compatibility?.cancel();
     unawaited(_stream?.close());
+    _retryWrite?.cancel();
+    _writer.clear();
     _socket.close();
     onUnavailable?.call();
     onUnavailable = null;
@@ -484,17 +613,22 @@ class VoiceCandidateGate {
 
 class _PhysicalPeer extends RTCPeerConnectionNative {
   _PhysicalPeer(super.id, super.configuration, this.route, this.connectStream,
-      this.fallback, this.onStream);
+      this.fallback, this.onStream, this.onRoute);
+  final void Function(String?) onRoute;
   final void Function() fallback;
   final void Function()? onStream;
   final VoiceRoute route;
   final Future<WebSocket> Function() connectStream;
   late final _gate = VoiceCandidateGate(
-    onFallback: fallback,
+    onFallback: () {
+      onRoute('system');
+      fallback();
+    },
     route: route,
     open: () async {
       final path = await VoiceDatagramPath.open(route, connect: connectStream);
       path.onStream = onStream;
+      path.onRoute = onRoute;
       return path;
     },
     connected: () =>
@@ -530,12 +664,14 @@ class _PhysicalPeer extends RTCPeerConnectionNative {
   @override
   Future<void> dispose() {
     _gate.close();
+    onRoute(null);
     return super.dispose();
   }
 
   @override
   Future<void> close() {
     _gate.close();
+    onRoute(null);
     return super.close();
   }
 }

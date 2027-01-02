@@ -28,6 +28,12 @@ def prepare = tasks.register("prepareTuomengDisplay", Sync) {
             replace("if(forceSWCodec) {", "return softwareVideoEncoderFactory.createEncoder",
                     'if(forceSWCodec || "VP8".equalsIgnoreCase(videoCodecInfo.name)) {\n            ')
         }
+        // Share the one consented projection. Never call getMediaProjection
+        // twice, or attempt to reuse an old intent on Android 14+.
+        edit("com/cloudwebrtc/webrtc/OrientationAwareScreenCapturer.java") { replace ->
+            replace("private MediaProjection mediaProjection;", "\n",
+                    'private MediaProjection mediaProjection;\n    MediaProjection playbackProjection() { return mediaProjection; }')
+        }
         edit("com/cloudwebrtc/webrtc/GetUserMediaImpl.java") { replace ->
             replace("if (mediaProjectionData == null) {", "String trackId = stateProvider.getNextTrackUUID();", '''
         TuoMengProjection projection = TuoMengProjection.consume();
@@ -54,6 +60,89 @@ def prepare = tasks.register("prepareTuomengDisplay", Sync) {
         info.capturer = projection.capturer;
         VideoTrack displayTrack;
         ''')
+            replace("if (displayTrack  != null) {", "\n", '''
+        if (projection.playback != null) {
+            AudioTrack sound = projection.playback.track;
+            mediaStream.addTrack(sound);
+            stateProvider.putLocalTrack(sound.id(), new LocalAudioTrack(sound));
+            ConstraintsMap entry = new ConstraintsMap();
+            entry.putString("kind", "audio");
+            entry.putString("id", sound.id());
+            entry.putString("label", "screen_audio");
+            entry.putBoolean("enabled", false);
+            entry.putBoolean("remote", false);
+            entry.putString("readyState", sound.state().toString());
+            audioTracks.pushMap(entry);
+        }
+        if (displayTrack != null) {''')
+        }
+        edit("com/cloudwebrtc/webrtc/MethodCallHandlerImpl.java") { replace ->
+            replace("options.networkIgnoreMask = networkIgnoreMask;", "\n",
+                    '''options.networkIgnoreMask = networkIgnoreMask;
+    TuoMengPlayback.useVoiceNetworkPolicy(networkIgnoreMask);''')
+            replace("String peerConnectionId = peerConnectionInit(new ConstraintsMap(configuration),",
+                    "ConstraintsMap res = new ConstraintsMap();", '''
+        String peerConnectionId = peerConnectionInit(new ConstraintsMap(configuration), new ConstraintsMap(constraints));
+        if (peerConnectionId == null) {
+          resultError("createPeerConnection", "Invalid playback connection", result);
+          break;
+        }
+        ''')
+            replace("PeerConnectionObserver observer = new PeerConnectionObserver(conf, this, messenger, peerConnectionId);",
+                    "observer.setPeerConnection(peerConnection);", '''
+    TuoMengPlayback sound = null;
+    if (configuration.hasKey(TuoMengPlayback.KEY)) {
+      Object marker = configuration.toMap().get(TuoMengPlayback.KEY);
+      if (!(marker instanceof String)) return null;
+      sound = TuoMengPlayback.resolve((String) marker);
+      if (sound == null) return null;
+    }
+    PeerConnectionObserver observer = new PeerConnectionObserver(conf, this, messenger, peerConnectionId);
+    PeerConnection peerConnection;
+    try {
+      PeerConnectionFactory selected = sound == null ? mFactory : sound.bind(peerConnectionId);
+      peerConnection = selected.createPeerConnection(conf, parseMediaConstraints(constraints),
+          new SafePeerConnectionObserver(observer));
+      if (peerConnection == null) {
+        TuoMengPlayback.detach(peerConnectionId);
+        return null;
+      }
+      if (sound != null) peerConnection.setAudioPlayout(false);
+    } catch (RuntimeException error) {
+      TuoMengPlayback.detach(peerConnectionId);
+      if (sound != null) return null;
+      throw error;
+    }
+    ''')
+            replace("track.setEnabled(enabled);", "\n", '''track.setEnabled(enabled);
+    TuoMengPlayback.setEnabled(id, enabled);''')
+            replace("public void trackDispose(final String trackId) {", "\n", '''public void trackDispose(final String trackId) {
+    TuoMengPlayback.releaseTrack(trackId);''')
+            replace("boolean res = peerConnection.addStream(mediaStream);", "\n", '''
+      for (AudioTrack audio : mediaStream.audioTracks) {
+        if (!TuoMengPlayback.accepts(id, audio)) {
+          resultError("addStream", "Audio source does not match this connection", result);
+          return;
+        }
+      }
+      boolean res = peerConnection.addStream(mediaStream);''')
+        }
+        // Deny a mismatched sender even if Dart selects a stale/ordinary
+        // connection. Never let the microphone ADM carry a playback track.
+        edit("com/cloudwebrtc/webrtc/PeerConnectionObserver.java") { replace ->
+            replace("peerConnection.dispose();", "\n", '''peerConnection.dispose();
+    TuoMengPlayback.detach(id);''')
+            def guard = '''
+    if (!TuoMengPlayback.accepts(id, track)) {
+      resultError("playback", "Audio source does not match this connection", result);
+      return;
+    }
+    '''
+            replace("RtpSender sender = peerConnection.addTrack(track, streamIds);", "\n",
+                    guard + "RtpSender sender = peerConnection.addTrack(track, streamIds);")
+            replace("public void addTransceiver(MediaStreamTrack track, Map<String, Object> transceiverInit, Result result) {",
+                    "\n", "public void addTransceiver(MediaStreamTrack track, Map<String, Object> transceiverInit, Result result) {" + guard)
+            replace("sender.setTrack(track, false);", "\n", guard + "sender.setTrack(track, false);")
         }
     }
 }

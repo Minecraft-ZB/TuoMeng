@@ -5,7 +5,7 @@ import type { SpaceService } from './space-service.js';
 
 type Seat = Pick<
   RoomMember,
-  'participantId' | 'clientId' | 'deviceKind' | 'joinedAt' | 'joinedSeq' | 'sessionExp' | 'pendingChannelId'
+  'participantId' | 'clientId' | 'screenShare' | 'shareVersion' | 'deviceKind' | 'joinedAt' | 'joinedSeq' | 'sessionExp' | 'pendingChannelId'
 >;
 interface SavedRoom {
   roomId: string;
@@ -67,6 +67,8 @@ export function bindVoicePersistence(db: DatabaseSync, rooms: RoomService, space
         clientId: m.clientId,
         participantId: m.participantId,
         deviceKind: m.deviceKind,
+        screenShare: m.screenShare,
+        shareVersion: m.shareVersion,
         joinedAt: m.joinedAt,
         joinedSeq: m.joinedSeq,
         sessionExp: m.sessionExp,

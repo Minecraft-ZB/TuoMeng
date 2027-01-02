@@ -6,6 +6,7 @@ import 'package:livekit_client/livekit_client.dart' as lk;
 import '../platform/android_screen_share.dart';
 import 'diagnostics.dart';
 import 'screen_share_policy.dart';
+import 'screen_share_sound.dart';
 import 'share_permission.dart';
 
 /// Owns exactly one consent, its local tracks and their publication SIDs.
@@ -22,6 +23,13 @@ class DesktopCapture {
   String? sid;
   (int, int)? source;
   String? _windowId;
+  DisplayRoomFactory? audioRoomFactory;
+  DisplaySoundRoom? playback;
+  bool Function(String)? mayHearPlayback;
+  bool _audioFailed = false;
+  Future<void>? _releasingAudio;
+  StreamSubscription<String>? _audioListener;
+  void Function(String)? onAudioStatus;
   bool _closed = false;
   bool _projection = false;
 
@@ -32,7 +40,17 @@ class DesktopCapture {
   }) async {
     if (Platform.isAndroid) {
       _systemStop = AndroidScreenShare.stopped.listen((_) => onEnded());
+      if (settings.audio) {
+        _audioListener = AndroidScreenShare.audioStatus.listen((s) {
+          if (s == 'failed') {
+            _failPlayback();
+          } else if (!_closed && !_audioFailed && audio != null) {
+            onAudioStatus?.call(s);
+          }
+        });
+      }
       _projection = await AndroidScreenShare.start(
+        audio: settings.audio,
         width: settings.width,
         height: settings.height,
         fps: settings.fps,
@@ -46,7 +64,11 @@ class DesktopCapture {
     }
     final options = settings.capture(id);
     final tracks = settings.audio
-        ? await lk.LocalVideoTrack.createScreenShareTracksWithAudio(options)
+        ? Platform.isAndroid
+              ? await createPlaybackTracks(options)
+              : await lk.LocalVideoTrack.createScreenShareTracksWithAudio(
+                  options,
+                )
         : [await lk.LocalVideoTrack.createScreenShareTrack(options)];
     _tracks.addAll(tracks);
     if (_closed) return false;
@@ -62,6 +84,11 @@ class DesktopCapture {
     for (final track in _tracks) {
       track.mediaStreamTrack.enabled = false;
     }
+    if (Platform.isAndroid &&
+        settings.audio &&
+        (audio == null || _audioFailed)) {
+      _failPlayback();
+    }
     beforePublish();
     final pub = await local.publishVideoTrack(
       picture,
@@ -69,22 +96,99 @@ class DesktopCapture {
     );
     sid = pub.sid;
     if (_closed) return false;
+    // With RID simulcast the SFU learns the video SSRCs from initial RTP,
+    // unlike single-layer SDP. Keep capture disabled (black only) until its
+    // first keyframe has identified the layers, before disabling encoders.
+    if (settings.layerCount > 1) {
+      await Future<void>.delayed(const Duration(milliseconds: 650));
+      if (_closed) return false;
+    }
     if (audio case final sound?) {
-      await local.publishAudioTrack(
-        sound,
-        publishOptions: const lk.AudioPublishOptions(
-          name: 'screen_audio',
-          encoding: lk.AudioEncoding(maxBitrate: 96000),
-          dtx: false,
-          red: false,
-        ),
-      );
+      try {
+        var target = local;
+        if (Platform.isAndroid) {
+          final factory = audioRoomFactory;
+          final id = sound.mediaStreamTrack.id;
+          if (factory == null || id == null || id.isEmpty) {
+            throw StateError('Missing isolated audio room');
+          }
+          final aux = DisplaySoundRoom(
+            room,
+            await factory(id),
+            mayHearPlayback ?? (_) => false,
+          );
+          if (_closed || _audioFailed || sound != audio) {
+            await aux.close();
+            return !_closed;
+          }
+          playback = aux;
+          aux.attach(_failPlayback);
+          target = aux.room.localParticipant!;
+        }
+        await target.publishAudioTrack(
+          sound,
+          publishOptions: const lk.AudioPublishOptions(
+            name: 'screen_audio',
+            encoding: lk.AudioEncoding(maxBitrate: 96000),
+            dtx: false,
+            red: false,
+          ),
+        );
+      } catch (e) {
+        if (!Platform.isAndroid) rethrow;
+        Diagnostics.issue('displayAudio', e);
+        _failPlayback();
+      }
     }
     return !_closed;
   }
 
+  void _failPlayback() {
+    if (_closed) return;
+    _audioFailed = true;
+    final sound = audio;
+    final aux = playback;
+    final listener = _audioListener;
+    audio = null;
+    playback = null;
+    _audioListener = null;
+    sound?.mediaStreamTrack.enabled = false;
+    onAudioStatus?.call('failed');
+    if (sound == null && listener == null && aux == null) return;
+    _releasingAudio = _releasePlayback(sound, aux, listener);
+  }
+
+  Future<void> _releasePlayback(
+    lk.LocalAudioTrack? sound,
+    DisplaySoundRoom? aux,
+    StreamSubscription<String>? listener,
+  ) async {
+    try {
+      await listener?.cancel();
+      if (sound != null && !sound.isDisposed) {
+        await sound.mediaStreamTrack.stop();
+      }
+    } catch (e) {
+      Diagnostics.issue('mediaRelease', e);
+    }
+    try {
+      await aux?.close();
+    } catch (e) {
+      Diagnostics.issue('mediaRelease', e);
+    }
+    if (sound != null && !sound.isDisposed) {
+      try {
+        await sound.dispose();
+      } catch (e) {
+        Diagnostics.issue('mediaRelease', e);
+      }
+    }
+  }
+
   ShareEncoding? _requested, _applied;
   bool _writing = false;
+  bool _audioWasActive = false;
+  bool get _mayPlay => playback?.hasListeners ?? true;
   int _failures = 0;
   Future<void> checkWindow() async {
     final window = _windowId;
@@ -105,9 +209,13 @@ class DesktopCapture {
     if (_writing) return;
     _writing = true;
     try {
-      while (!_closed && _requested != _applied) {
+      while (!_closed &&
+          (_requested != _applied ||
+              _audioWasActive != (_requested!.active && _mayPlay))) {
         final desired = _requested!;
+        final sendSound = desired.active && _mayPlay;
         if (!desired.active) _gate(false);
+        if (!sendSound) audio?.mediaStreamTrack.enabled = false;
         // Read native senders each time. Applying a partial patch to a
         // disposable wrapper leaves LiveKit's own cached parameters intact.
         // ignore: invalid_use_of_internal_member
@@ -117,18 +225,32 @@ class DesktopCapture {
         if (_closed) return;
         for (final track in _tracks) {
           if (_closed) return;
-          final sender = senders.firstWhere(
+          if (track is lk.LocalAudioTrack && track != audio) continue;
+          final roomForAudio = playback?.room;
+          // ignore: invalid_use_of_internal_member
+          final soundPc = roomForAudio?.engine.publisher?.pc;
+          final pool = track == audio && roomForAudio != null
+              ? await soundPc!.getSenders()
+              : senders;
+          final sender = pool.firstWhere(
             (s) =>
                 s.senderId == track.sender?.senderId &&
                 s.track?.id == track.mediaStreamTrack.id,
           );
-          final patch = ShareSenderPatch(desired, sound: track == audio);
+          final count = sender.parameters.encodings?.length ?? 0;
+          final patch = ShareSenderPatch(
+            desired,
+            sound: track == audio,
+            soundEnabled: sendSound,
+            layers: track == audio ? 1 : count.clamp(1, 3),
+          );
           if (!await sender.setParameters(patch)) {
             throw StateError('Sender limits rejected');
           }
         }
         if (_closed) return;
         _applied = desired;
+        _audioWasActive = sendSound;
         _failures = 0;
         if (desired.active && _requested == desired) _gate(true);
       }
@@ -150,8 +272,10 @@ class DesktopCapture {
 
   void _gate(bool enabled) {
     for (final track in _tracks) {
-      if (track.mediaStreamTrack.enabled != enabled) {
-        track.mediaStreamTrack.enabled = enabled;
+      if (track is lk.LocalAudioTrack && track != audio) continue;
+      final allow = enabled && (track != audio || _mayPlay);
+      if (track.mediaStreamTrack.enabled != allow) {
+        track.mediaStreamTrack.enabled = allow;
       }
     }
   }
@@ -163,12 +287,24 @@ class DesktopCapture {
     final listener = _systemStop;
     _systemStop = null;
     if (listener != null) await listener.cancel();
+    await _audioListener?.cancel();
+    _audioListener = null;
     // Release MediaProjection even if the server is unreachable and
     // unpublishing has to wait for a network timeout.
     if (_projection || listener != null) {
       _projection = false;
       try {
         await AndroidScreenShare.stop();
+      } catch (e) {
+        Diagnostics.issue('mediaRelease', e);
+      }
+    }
+    await _releasingAudio;
+    final aux = playback;
+    playback = null;
+    if (aux != null) {
+      try {
+        await aux.close();
       } catch (e) {
         Diagnostics.issue('mediaRelease', e);
       }

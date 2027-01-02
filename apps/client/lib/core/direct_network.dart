@@ -112,6 +112,7 @@ Future<WebSocket> _connectVoiceStream(
       timeout: const Duration(milliseconds: 1350),
     );
     try {
+      socket.setOption(SocketOption.tcpNoDelay, true);
       final secure = await SecureSocket.secure(
         socket,
         host: url.host,
