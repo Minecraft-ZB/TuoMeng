@@ -31,15 +31,35 @@ void main() {
     expect(b.plan(high, null, 1).bitrate, 16000000);
     b.viaStream = true;
     final stream = b.plan(high, null, 1);
-    expect((stream.bitrate, stream.fps), (1500000, 20));
+    expect((stream.bitrate, stream.fps), (460000, 15));
     const low = ShareSettings(fps: 10, bitrateKbps: 300);
     final capped = b.plan(low, null, 1);
     expect((capped.bitrate, capped.fps), (300000, 10));
     b.state = VideoBudget.reduced;
-    expect(b.plan(high, null, 1).bitrate, 800000);
+    expect(b.plan(high, null, 1).bitrate, 153000);
     expect(b.plan(high, null, 0).active, isFalse);
     b.state = VideoBudget.paused;
     expect(b.plan(high, null, 1).active, isFalse);
+  });
+
+  test('A constrained listener protects voice until departure or expiry', () {
+    const q = ShareSettings(width: 1920, height: 1080, fps: 60, audio: true);
+    final peers = ViewerLeases();
+    final budget = VoiceFirstBudget(viewers: peers);
+    peers.mark('a', 0, watching: true);
+    expect(budget.limits(q), same(q));
+    peers.mark('a', 5, watching: true, viaStream: true);
+    final limited = budget.limits(q);
+    expect((limited.width, limited.height, limited.fps), (854, 480, 15));
+    expect(budget.rate(q), 380);
+    expect(budget.plan(q, (1920, 1080), 1).scale, 2.25);
+    peers.mark('b', 10, watching: true);
+    expect(budget.streamLimited, isTrue);
+    peers.prune(13005, ['a', 'b']);
+    expect(budget.limits(q), same(q));
+    peers.mark('b', 13010, watching: true, viaStream: true);
+    peers.mark('b', 13011, watching: false);
+    expect(budget.streamLimited, isFalse);
   });
 
   test('Clamp persisted settings, preserve aspect ratio, never upscale', () {

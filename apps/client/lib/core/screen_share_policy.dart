@@ -29,6 +29,16 @@ class ShareSettings {
     audio: audio && allowAudio,
   );
 
+  // A compatibility path carries both voice and video over the same
+  // ordered stream. Keep keyframes small for the listener as well.
+  ShareSettings get forStream => ShareSettings(
+    width: math.min(width, 854),
+    height: math.min(height, 480),
+    fps: math.min(fps, 15),
+    bitrateKbps: math.min(bitrateKbps, audio ? 380 : 460),
+    audio: audio,
+  );
+
   lk.ScreenShareCaptureOptions capture(String? sourceId) =>
       lk.ScreenShareCaptureOptions(
         sourceId: sourceId,
@@ -77,12 +87,18 @@ class SharedDesktop {
 /// Includes only listeners who actually opened the shared desktop. A crashed
 /// receiver cannot leave a publisher streaming to nobody indefinitely.
 class ViewerLeases {
-  final _until = <String, int>{};
+  final _until = <String, ({int expires, bool stream})>{};
   int get count => _until.length;
+  bool get hasStreamViewer => _until.values.any((v) => v.stream);
 
-  void mark(String id, int nowMs, {required bool watching}) {
+  void mark(
+    String id,
+    int nowMs, {
+    required bool watching,
+    bool viaStream = false,
+  }) {
     if (watching) {
-      _until[id] = nowMs + 13000;
+      _until[id] = (expires: nowMs + 13000, stream: viaStream);
     } else {
       _until.remove(id);
     }
@@ -91,7 +107,7 @@ class ViewerLeases {
   bool prune(int nowMs, Iterable<String> present) {
     final old = count;
     _until.removeWhere(
-      (key, until) => nowMs >= until || !present.contains(key),
+      (key, lease) => nowMs >= lease.expires || !present.contains(key),
     );
     return count != old;
   }
@@ -104,9 +120,12 @@ enum VideoBudget { normal, reduced, paused }
 /// A single latency spike must not flip screen sharing on/off. Congestion
 /// always takes capacity from video first, then gives it back gradually.
 class VoiceFirstBudget {
-  // The compatibility relay shares a 512 KiB/s upload allowance with
-  // the microphone. Leave headroom for keyframes, voice and retransmits.
+  VoiceFirstBudget({ViewerLeases? viewers}) : _viewers = viewers;
+
+  final ViewerLeases? _viewers;
   bool viaStream = false;
+  bool get streamLimited => viaStream || (_viewers?.hasStreamViewer ?? false);
+  ShareSettings limits(ShareSettings s) => streamLimited ? s.forStream : s;
   VideoBudget state = VideoBudget.normal;
   int _red = 0, _amber = 0, _green = 0;
   double? _best;
@@ -147,20 +166,20 @@ class VoiceFirstBudget {
   }
 
   int rate(ShareSettings settings) => switch (state) {
-    VideoBudget.normal =>
-      viaStream ? math.min(settings.bitrateKbps, 1500) : settings.bitrateKbps,
-    VideoBudget.reduced => (settings.bitrateKbps ~/ 3).clamp(100, 800),
+    VideoBudget.normal => limits(settings).bitrateKbps,
+    VideoBudget.reduced => (limits(settings).bitrateKbps ~/ 3).clamp(100, 800),
     VideoBudget.paused => 0,
   };
 
-  ShareEncoding plan(ShareSettings limits, (int, int)? source, int viewers) => (
-    active: viewers > 0 && state != VideoBudget.paused,
-    bitrate: math.max(100, rate(limits)) * 1000,
-    fps: state == VideoBudget.normal
-        ? viaStream ? math.min(limits.fps, 20) : limits.fps
-        : math.min(limits.fps, 12),
-    scale: limits.downscale(source),
-  );
+  ShareEncoding plan(ShareSettings settings, (int, int)? source, int viewers) {
+    final s = limits(settings);
+    return (
+      active: viewers > 0 && state != VideoBudget.paused,
+      bitrate: math.max(100, rate(s)) * 1000,
+      fps: state == VideoBudget.normal ? s.fps : math.min(s.fps, 12),
+      scale: s.downscale(source),
+    );
+  }
 }
 
 typedef ShareEncoding = ({bool active, int bitrate, int fps, double scale});

@@ -68,7 +68,11 @@ class ScreenShareController extends ChangeNotifier with WidgetsBindingObserver {
     if (_networkPaused && (sharing || watching)) return '网络拥堵，已暂停画面，优先保障语音';
     if (sharing && viewers == 0) return '等待观看，暂不传输画面';
     if (sharing && _budget.state == VideoBudget.reduced) return '网络波动，已降低共享画质';
-    if (sharing && _budget.viaStream) return '正在使用备用线路，已限制画质以保护语音';
+    if (sharing && _budget.streamLimited) {
+      final side = _budget.viaStream ? '本机' : '观看端';
+      final s = _budget.limits(_settings);
+      return '$side使用备用线路，优先语音 · 最高 ${s.height}p ${s.fps} 帧 · ${s.bitrateKbps} kbps';
+    }
     if (watching && _background) return '已暂停观看';
     return null;
   }
@@ -132,7 +136,7 @@ class ScreenShareController extends ChangeNotifier with WidgetsBindingObserver {
   void bind(lk.Room room) {
     _room = room;
     _grants = SharePermission(room);
-    _budget = VoiceFirstBudget();
+    _budget = VoiceFirstBudget(viewers: _leases);
     _background = _resuming = false;
     _meter.clear();
     _error = null;
@@ -314,7 +318,9 @@ class ScreenShareController extends ChangeNotifier with WidgetsBindingObserver {
     if (pub == null || local == null || !connected) return;
     try {
       await local.publishData(
-        [active ? 1 : 0, ...pub.sid.codeUnits],
+        // 0 stops watching, 1 is regular, 2 requests the voice-safe relay
+        // budget. Only a path class is shared, never addresses or VPN state.
+        [if (!active) 0 else if (_budget.viaStream) 2 else 1, ...pub.sid.codeUnits],
         topic: watchTopic,
         reliable: true,
         destinationIdentities: [pub.participant.identity],
@@ -331,18 +337,19 @@ class ScreenShareController extends ChangeNotifier with WidgetsBindingObserver {
         event.topic != watchTopic ||
         from == null ||
         event.data.length != sid.length + 1 ||
-        event.data.first > 1 ||
+        event.data.first > 2 ||
         !identical(from, _room?.remoteParticipants[from.identity]) ||
         String.fromCharCodes(event.data.skip(1)) != sid) {
       return;
     }
-    final prior = viewers;
+    final prior = (viewers, _budget.streamLimited);
     _leases.mark(
       from.identity,
       _clock.elapsedMilliseconds,
-      watching: event.data.first == 1,
+      watching: event.data.first != 0,
+      viaStream: event.data.first == 2,
     );
-    if (viewers != prior) {
+    if ((viewers, _budget.streamLimited) != prior) {
       _updateSender();
       _report('changed');
       _notify();
@@ -453,7 +460,8 @@ class ScreenShareController extends ChangeNotifier with WidgetsBindingObserver {
     _releaseGrants?.cancel();
     _releaseGrants = null;
     late final DesktopCapture capture;
-    capture = DesktopCapture(room, _settings, () {
+    final captureLimits = _budget.viaStream ? _settings.forStream : _settings;
+    capture = DesktopCapture(room, captureLimits, () {
       if (_capture == capture) unawaited(stop());
     });
     _capture = capture;
@@ -546,6 +554,7 @@ class ScreenShareController extends ChangeNotifier with WidgetsBindingObserver {
   void restrictStream() {
     if (_budget.viaStream) return;
     _budget.viaStream = true;
+    if (watching) _sendWatch(_remote, _receiving);
     if (!sharing) return;
     _updateSender(force: true);
     _notify();
