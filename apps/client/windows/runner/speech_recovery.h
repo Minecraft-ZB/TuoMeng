@@ -386,6 +386,108 @@ class SpeechRecovery {
     for (int k = 2; k < hop; k++) fallback[k] *= boost;
   }
 
+  // Track short-lived changes in the acoustic path independently of the
+  // coarse AEC delay. The filter can lose its lock for several syllables
+  // after a Bluetooth playout buffer changes. Measure the *original*
+  // microphone spectrum, not the already suppressed output.
+  std::array<float, lags> matches{};
+  Magnitudes leak{};
+  int matched_ms = 0;
+  float local_share = 0, voiced = 0;
+  float tone = 0, independent_run = 0;
+  float coherent = 0;
+  float MatchPlayback() {
+    matched_ms = 0;
+    local_share = voiced = 0;
+    independent_run = std::max(0.f, independent_run - .09f);
+    tone = std::max(0.f, tone - .08f);
+    const auto clean = residual_bins->GetView();
+    const auto echo_bins = echo_ptr->GetView();
+    Magnitudes mic{};
+    float power = .001f;
+    for (int k = 2; k < hop; ++k) {
+      const int p = 2 * k;
+      const float x = clean[p] + echo_bins[p];
+      const float y = clean[p + 1] + echo_bins[p + 1];
+      mic[k] = std::sqrt(x * x + y * y);
+      if (k < bands) power += mic[k] * mic[k];
+    }
+    const float norm = std::sqrt(power);
+    int position = 0;
+    float best = 0, average = 0, similarity = 0;
+    // Compare the voice range (100 Hz to 5 kHz) across the existing
+    // 700 ms render history. Blend recent and instantaneous similarity
+    // so a single loud syllable cannot permanently move the delay.
+    for (int lag = 1; lag < lags - 1; ++lag) {
+      const int j = (latest + lags - lag) % lags;
+      float score = 0;
+      if (strengths[j] > .25f && norm > .45f) {
+        for (int k = 2; k < bands; ++k) score += mic[k] * spectra[j][k];
+        score /= norm * strengths[j];
+      }
+      matches[lag] += .25f * (score - matches[lag]);
+      const float rank = .6f * matches[lag] + .4f * score;
+      average += rank;
+      if (rank > best) {
+        position = j;
+        best = rank;
+        similarity = score;
+      }
+    }
+    average /= lags - 2;
+    // Subtract the analysis delay, using the same 10 ms grid as
+    // QuietReference. This estimate never changes the WebRTC clock.
+    if (best > .57f && best - average > .15f && similarity > .56f)
+      matched_ms = std::max(1, (latest + lags - position) % lags * 10 - 20);
+    const float confidence =
+        std::clamp((best - .44f) / .19f, 0.f, 1.f) *
+        std::clamp((best - average - .08f) / .12f, 0.f, 1.f) *
+        std::clamp((similarity - .42f) / .22f, 0.f, 1.f);
+    const float evidence =
+        std::clamp((best - .62f) / .14f, 0.f, 1.f) *
+        std::clamp((best - average - .17f) / .13f, 0.f, 1.f);
+    coherent += (evidence > coherent ? .30f : .13f) * (evidence - coherent);
+    if (confidence <= 0) return 0;
+    // Estimate room gain from the shared component. Adjacent render
+    // frames cover fractional delay, drift and early reflections.
+    const float scale = std::min(4.f, similarity * norm / strengths[position]);
+    float novel = 0, peak = 0;
+    for (int k = 1; k < hop; ++k) {
+      const float here = spectra[position][k];
+      const float before = spectra[(position + lags - 1) % lags][k];
+      const float after = spectra[(position + 1) % lags][k];
+      const float expected = scale * scale *
+          (here * here + .34f * (before * before + after * after));
+      const float captured = mic[k] * mic[k];
+      leak[k] = std::clamp((3.f * expected - .55f * captured) /
+                               (captured + .45f * expected + .0002f),
+                           0.f, 1.f);
+      if (k < bands) {
+        const float extra = std::max(0.f, captured - 3.f * expected);
+        novel += extra;
+        if (k >= 3) peak = std::max(peak, extra);
+      }
+    }
+    // Overlapping local speech can occupy the same bins. Release part
+    // of the attenuation when independent components are clearly audible.
+    local_share = std::clamp((novel / power - .06f) / .14f, 0.f, 1.f);
+    if (peak > .04f * power + .30f && peak > .18f * novel)
+      tone = std::min(1.f, tone + .245f);
+    const float dominant = std::clamp((best - average - .22f) / .095f, 0.f, 1.f) *
+                           std::clamp((best - .64f) / .16f, 0.f, 1.f);
+    // A brief reflection can look novel in one frequency band. Only
+    // sustained, concentrated energy without a dominant playback match
+    // can actively recover speech the first stage has removed.
+    independent_run = std::min(
+        1.f, independent_run + .35f * local_share * (1.f - .9f * dominant));
+    const float protect = std::clamp(2.f * independent_run, 0.f, 1.f);
+    local_share *=
+        1.f - std::clamp(2.0f * coherent - .93f, 0.f, .94f) * (1.f - protect);
+    voiced =
+        std::clamp((tone - .56f) * 4.f, 0.f, 1.f) * protect * (1.f - dominant);
+    return confidence;
+  }
+
   void Forward(Frame& frame, webrtc::Pffft::FloatBuffer* spectrum) {
     auto temp = scratch->GetView();
     for (int i = 0; i < size; i++) temp[i] = frame[i] * window[i];
@@ -470,11 +572,26 @@ class SpeechRecovery {
     for (float v : render) render_power += v * v;
     render_average = .99f * render_average + .01f * render_power / hop;
     strong_reference = std::max(.995f * strong_reference, render_average);
+    const float match = MatchPlayback();
     if (strong_reference < .006f) {
       trust = 0;
       fallback_weight = 0;
-      if (ms > 0) QuietReference(ms, *residual_bins, apm_power);
+      if (ms > 0) {
+        // Outside the normal +/- 30 ms search window the old estimate
+        // can bring back a whole syllable from the speaker.
+        const int restore_ms =
+            matched_ms > 0 && std::abs(matched_ms - ms) >= 40 ? matched_ms : ms;
+        QuietReference(restore_ms, *residual_bins, apm_power);
+      }
       fallback_weight *= SpeechSupport(*residual_bins);
+      if (voiced > 0 && ms > 0) {
+        const float restore = std::min(1.f, 6.f * match) * voiced;
+        if (restore > fallback_weight) {
+          for (int k = 2; k < hop; ++k)
+            fallback[k] = 1.74f * (1.f - leak[k]);
+          fallback_weight = restore;
+        }
+      }
     } else {
       stationary = 0;
     }
@@ -509,6 +626,17 @@ class SpeechRecovery {
       }
       residual[p] = gain * residual[p] * mix + apm[p] * (1.f - mix);
       residual[p + 1] = gain * residual[p + 1] * mix + apm[p + 1] * (1.f - mix);
+      if (match > 0 && trust < 1.f) {
+        // Apply the guard after both mixing paths, including recovered
+        // speech. Leave bins already recovered by a trusted independent
+        // linear filter alone to avoid suppressing local speech twice.
+        const float keep =
+            1.f + match * (1.f - trust) * (.44f * local_share -
+                           .97f * leak[k] * (1.f - .32f * local_share) -
+                           .84f * (1.f - leak[k]) * (1.f - local_share));
+        residual[p] *= keep;
+        residual[p + 1] *= keep;
+      }
     }
     fft.BackwardTransform(*residual_bins, scratch.get(), true);
     auto temp = scratch->GetView();

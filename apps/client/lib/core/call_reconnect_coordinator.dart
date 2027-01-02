@@ -18,6 +18,11 @@ class CallReconnectCoordinator {
     return job;
   }
 
+  // Brief network changes normally recover in place. Bound a stalled
+  // transport without resetting the clock on repeated SDK notifications.
+  static const sdkGrace = Duration(seconds: 6);
+  Stopwatch? _interruption;
+  int get interruptedMs => _interruption?.elapsedMilliseconds ?? 0;
   Timer? _sdk, _deadline, _retry, _probe, _renewal, _poll;
   bool _recovering = false;
   bool get recovering => _recovering;
@@ -36,13 +41,15 @@ class CallReconnectCoordinator {
 
   void watchSdk(void Function() timeout) {
     if (_recovering || watchingSdk) return;
-    _sdk = Timer(const Duration(seconds: 20), () {
+    _interruption = Stopwatch()..start();
+    _sdk = Timer(sdkGrace, () {
       _sdk = null;
       timeout();
     });
   }
 
   void endSdkWatch() {
+    _interruption = null;
     _sdk?.cancel();
     _sdk = null;
   }

@@ -1282,22 +1282,73 @@ void main() {
       });
     }
 
-    for (final recovered in [true, false]) {
-      testWidgets('SDK recovery deadline survives repeated events, restored=$recovered', (tester) async {
-        final env = await createJoinedController();
-        final room = env.controller;
-        addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
-        env.liveKit.phase.add(RoomConnectionPhase.reconnecting);
-        await tester.pump();
-        await tester.pump(const Duration(seconds: 15));
-        env.liveKit.phase.add(recovered ? RoomConnectionPhase.connected : RoomConnectionPhase.reconnecting);
-        await tester.pump();
-        await tester.pump(const Duration(seconds: 6));
-        expect(env.liveKit.connectedTokens, ['lk_1', if (!recovered) 'lk_2']);
-        expect(room.connectionPhase, RoomConnectionPhase.connected);
-        await room.leaveRoom();
-      });
+    for (final platform in ['windows', 'android']) {
+      for (final action in ['restored', 'stuck', 'left']) {
+        testWidgets('$platform SDK recovery at six seconds ($action)', (tester) async {
+          var renewals = 0;
+          final env = await createJoinedController(
+            platform: _MobileBridge(platform),
+            onRenew: () async { renewals++; },
+          );
+          final room = env.controller;
+          addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+          await room.setManualMuted(true);
+          env.liveKit.micEnabledHistory.clear();
+          env.liveKit.phase.add(RoomConnectionPhase.reconnecting);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 5100));
+          env.liveKit.phase.add(RoomConnectionPhase.reconnecting);
+          await tester.pump();
+          await tester.pump(const Duration(milliseconds: 899));
+          expect(renewals, 0);
+          expect(env.liveKit.connectedTokens, ['lk_1']);
+          if (action == 'restored') {
+            env.liveKit.phase.add(RoomConnectionPhase.connected);
+            await tester.pump();
+          } else if (action == 'left') {
+            await room.leaveRoom();
+          }
+          await tester.pump(const Duration(milliseconds: 1));
+          await tester.pump(Duration.zero);
+          expect(renewals, action == 'stuck' ? 1 : 0);
+          await tester.pump(const Duration(seconds: 22));
+          expect(env.liveKit.connectedTokens, ['lk_1', if (action == 'stuck') 'lk_2']);
+          expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+          if (action != 'left') {
+            expect(room.connectionPhase, RoomConnectionPhase.connected);
+            await room.leaveRoom();
+          }
+        });
+      }
     }
+
+    testWidgets('stalled SDK retries immediately once, then backs off', (tester) async {
+      var renewals = 0;
+      final env = await createJoinedController(
+        onRenew: () async {
+          if (++renewals == 1) throw StateError('still offline');
+        },
+      );
+      final room = env.controller;
+      addTearDown(() async { room.dispose(); await env.bridge.dispose(); });
+      await room.setManualMuted(true);
+      env.liveKit.micEnabledHistory.clear();
+      env.liveKit.phase.add(RoomConnectionPhase.reconnecting);
+      await tester.pump();
+      await tester.pump(const Duration(seconds: 6));
+      await tester.pump(Duration.zero);
+      expect(renewals, 1);
+      env.liveKit.phase.add(RoomConnectionPhase.connected);
+      await tester.pump(const Duration(milliseconds: 2999));
+      expect(room.connectionPhase, RoomConnectionPhase.reconnecting);
+      expect(renewals, 1);
+      await tester.pump(const Duration(milliseconds: 1));
+      expect(renewals, 2);
+      expect(room.connectionPhase, RoomConnectionPhase.connected);
+      expect(env.liveKit.connectedTokens, ['lk_1', 'lk_2']);
+      expect(env.liveKit.micEnabledHistory, isNot(contains(true)));
+      await room.leaveRoom();
+    });
 
     testWidgets('a missing seat that moved to another device is never reclaimed', (tester) async {
       var probes = 0;

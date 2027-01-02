@@ -278,6 +278,58 @@ void RepeatedChanges(Change change) {
           "missing or spurious in-place acoustic repair");
 }
 
+// The quiet playback recovery is exposed to two clocks. A Bluetooth speaker
+// can change its buffering by several frames while the AEC still reports
+// the old delay. Use changing voiced harmonics, not a stationary sine wave.
+void VerifyBluetoothTiming() {
+  auto pipe = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  constexpr int frames = 1150;
+  constexpr std::array<int, 3> delays{30, 38, 41};
+  constexpr int local_start = 820;
+  std::vector<float> rendered(frames * samples), echoes(frames * samples),
+      spoken(frames * samples);
+  Metrics changing, duet;
+  double playback_phase = 0, local_phase = 0;
+  Noise hiss{695};
+  for (int frame = 0; frame < frames; ++frame) {
+    const int lag = frame < 300 ? delays[0] : delays[(frame / 90) % 3];
+    Block playback{}, input{};
+    for (int i = 0; i < samples; ++i) {
+      const int t = frame * samples + i;
+      playback_phase += (135 + (frame / 13 * 43) % 151) * 6.2831853 / 48000;
+      local_phase += (209 + (frame / 17 * 53) % 147) * 6.2831853 / 48000;
+      float voice = 0, interrupt = 0;
+      for (int h = 1; h <= 12; h++) {
+        voice += static_cast<float>(std::sin(h * playback_phase)) / (h + 1);
+        interrupt += static_cast<float>(std::sin(h * local_phase)) / (h + 1);
+      }
+      playback[i] = rendered[t] =
+          voice * (.080f + .024f * std::sin(.00072f * t));
+      const int ref = t - lag * samples - 214 - t / 35000;
+      echoes[t] = ref < 710 ? 0.f : 12600.f * (rendered[ref] +
+          .42f * rendered[ref - 229] - .22f * rendered[ref - 709]);
+      spoken[t] = frame < local_start ? 0.f : interrupt * 1150.f;
+      input[i] = echoes[t] + spoken[t] + hiss.Next() * 15.f;
+    }
+    pipe->ProcessBlock(samples, input.data(), playback, 1000 + frame * 10);
+    Require(pipe->valid, "Bluetooth capture stalled");
+    for (int i = 0; i < samples; ++i) {
+      const int t = frame * samples + i - latency;
+      if (t < 300 * samples) continue;
+      if (t < local_start * samples)
+        changing.Add(echoes[t], 0, input[i]);
+      else
+        duet.Add(echoes[t], spoken[t], input[i]);
+    }
+  }
+  std::printf("Bluetooth buffer steps: echo %.1f dB, local %.1f%%, "
+              "double talk %.1f dB\n", changing.Reduction(),
+              100 * duet.Retention(), duet.ReturnLoss());
+  Require(changing.Reduction() >= 15, "Bluetooth echo during delay changes");
+  Require(duet.Retention() >= .85 && duet.ReturnLoss() >= 10,
+          "Bluetooth interruption suppressed or echo returned");
+}
+
 void VerifyAmbientNoise() {
   // First lock to an audible source. The same steady noise must not be
   // restored as speech when a much quieter participant starts talking.
@@ -369,6 +421,7 @@ int main() {
   VerifyLiveSwitch();
   VerifyRecoveryAndLevels();
   VerifyAmbientNoise();
+  VerifyBluetoothTiming();
   RepeatedChanges(Change::voices);
   RepeatedChanges(Change::volume);
   RepeatedChanges(Change::delay);

@@ -664,6 +664,7 @@ class VoiceRoomController extends ChangeNotifier {
           if (phase == RoomConnectionPhase.reconnecting) ++_disconnectRevision;
           return;
         }
+        final interruptedMs = _recovery.interruptedMs;
         if (phase == RoomConnectionPhase.reconnecting && !_openingMedia) {
           _watchSdkRecovery();
         } else {
@@ -686,7 +687,7 @@ class VoiceRoomController extends ChangeNotifier {
             phase == RoomConnectionPhase.connected &&
             !_reconnectingSession &&
             !_openingMedia) {
-          unawaited(_handleLiveKitReconnected());
+          unawaited(_handleLiveKitReconnected(interruptedMs));
         }
         _safeNotify();
       }),
@@ -2277,7 +2278,7 @@ class VoiceRoomController extends ChangeNotifier {
     _safeNotify();
   }
 
-  Future<void> _handleLiveKitReconnected() async {
+  Future<void> _handleLiveKitReconnected(int interruptedMs) async {
     final generation = _audioSession;
     final revision = _disconnectRevision;
     bool stale() =>
@@ -2303,6 +2304,7 @@ class VoiceRoomController extends ChangeNotifier {
     Diagnostics.event('voice.reconnect', {
       'phase': 'restored',
       'reason': 'sdk_recover',
+      'durationMs': interruptedMs,
     });
     _safeNotify();
   }
@@ -2326,7 +2328,7 @@ class VoiceRoomController extends ChangeNotifier {
       Diagnostics.event('voice.reconnect', {
         'phase': 'stalled',
         'reason': 'sdk_timeout',
-        'durationMs': 20000,
+        'durationMs': _recovery.interruptedMs,
       }, level: 'warn');
       unawaited(
         _handleUnexpectedLiveKitDisconnect(
@@ -2424,6 +2426,7 @@ class VoiceRoomController extends ChangeNotifier {
         ? '麦克风发送中断，正在重新连接语音…'
         : '网络波动，正在自动重连语音…';
     Diagnostics.event('voice.reconnect', {'phase': 'start', 'reason': reason});
+    final sdkWaitMs = _recovery.interruptedMs;
     final elapsed = Stopwatch()..start();
     _recovery.begin(() {
       if (!_currentCall(generation) || !_reconnectingSession) return;
@@ -2446,7 +2449,13 @@ class VoiceRoomController extends ChangeNotifier {
       await _closeLostTransport();
       if (!_currentCall(generation)) return;
     }
-    _scheduleVoiceRetry(generation, elapsed, 1);
+    _scheduleVoiceRetry(
+      generation,
+      elapsed,
+      1,
+      sdkWaitMs,
+      immediate: reason == 'sdk_timeout',
+    );
   }
 
   Future<void> _closeLostTransport() async {
@@ -2475,8 +2484,18 @@ class VoiceRoomController extends ChangeNotifier {
     }
   }
 
-  void _scheduleVoiceRetry(int generation, Stopwatch elapsed, int attempt) {
-    final delay = CallReconnectCoordinator.backoff(attempt);
+  void _scheduleVoiceRetry(
+    int generation,
+    Stopwatch elapsed,
+    int attempt,
+    int sdkWaitMs, {
+    bool immediate = false,
+  }) {
+    // The SDK deadline already gave the connection time to recover.
+    // Only skip the initial delay, not the backoff after a failed attempt.
+    final delay = immediate
+        ? Duration.zero
+        : CallReconnectCoordinator.backoff(attempt);
     Diagnostics.event('voice.reconnect', {
       'phase': 'retry',
       'attempt': attempt,
@@ -2484,7 +2503,7 @@ class VoiceRoomController extends ChangeNotifier {
     });
     _recovery.retry(delay, () {
       if (_currentCall(generation) && _reconnectingSession) {
-        unawaited(_retryVoice(generation, elapsed, attempt));
+        unawaited(_retryVoice(generation, elapsed, attempt, sdkWaitMs));
       }
     });
   }
@@ -2493,6 +2512,7 @@ class VoiceRoomController extends ChangeNotifier {
     int generation,
     Stopwatch elapsed,
     int attempt,
+    int sdkWaitMs,
   ) async {
     var stage = 'renew';
     Diagnostics.event('voice.reconnect', {
@@ -2574,7 +2594,7 @@ class VoiceRoomController extends ChangeNotifier {
         if (!_currentCall(generation)) return;
       }
       _statusMessage = '语音还没连上，正在自动重试（已尝试 $attempt 次）…';
-      _scheduleVoiceRetry(generation, elapsed, attempt + 1);
+      _scheduleVoiceRetry(generation, elapsed, attempt + 1, sdkWaitMs);
       _safeNotify();
       return;
     }
@@ -2588,6 +2608,7 @@ class VoiceRoomController extends ChangeNotifier {
     Diagnostics.event('voice.reconnect', {
       'phase': 'restored',
       'attempt': attempt,
+      'elapsedMs': sdkWaitMs + elapsed.elapsedMilliseconds,
       'durationMs': elapsed.elapsedMilliseconds,
     });
     if (_bridge.supportsAudioOutputRouteSwitch) {
