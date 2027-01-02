@@ -40,6 +40,7 @@ class MainActivity : FlutterActivity() {
     private var network: TuoMengNetwork? = null
     private var chatSave: ChatSave? = null
     private var chatClipboard: TuoMengChatClipboard? = null
+    private var screenShare: TuoMengScreenShare? = null
 
     private var methodChannel: MethodChannel? = null
     private var eventChannel: EventChannel? = null
@@ -105,6 +106,7 @@ class MainActivity : FlutterActivity() {
         apkInstaller = TuoMengApkInstaller(this)
 
         val messenger = flutterEngine.dartExecutor.binaryMessenger
+        screenShare = TuoMengScreenShare(this, messenger)
         network = TuoMengNetwork(applicationContext, messenger)
         chatClipboard = TuoMengChatClipboard(applicationContext, messenger)
         chatSave = ChatSave(this, messenger)
@@ -146,6 +148,8 @@ class MainActivity : FlutterActivity() {
 
     private fun stopEngineCall() {
         ++resumeGeneration
+        screenShare?.close()
+        screenShare = null
         sessionCleanup.close(
             stopAudio = { if (::audioController.isInitialized) audioController.stopCallSession() },
             stopService = { TuoMengVoiceService.stop(this) },
@@ -153,6 +157,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (screenShare?.onActivityResult(requestCode, resultCode, data) == true) return
         if (requestCode == ChatSave.REQUEST) {
             chatSave?.selected(if (resultCode == RESULT_OK) data?.data else null)
             return

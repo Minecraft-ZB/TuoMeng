@@ -1,0 +1,61 @@
+// flutter_webrtc 1.8.0 ignores Android display constraints, swallows the system
+// stop callback and retains the projection Intent. Patch only the build copy.
+// A plugin upgrade must never quietly bypass the consent or teardown path.
+def generated = layout.buildDirectory.dir("generated/tuomengDisplay/java")
+def prepare = tasks.register("prepareTuomengDisplay", Sync) {
+    from("src/main/java")
+    from(rootProject.file("screen-capture"))
+    into(generated)
+    inputs.file(rootProject.file("screen-capture.gradle"))
+    doLast {
+        def java = generated.get().asFile
+        def edit = { String path, Closure body ->
+            def src = new File(java, path)
+            def text = src.getText("UTF-8").replace("\r\n", "\n")
+            body { String begin, String end, String replacement ->
+                def start = text.indexOf(begin)
+                def stop = text.indexOf(end, start + begin.length())
+                if (start < 0 || start != text.lastIndexOf(begin) || stop < 0) {
+                    throw new GradleException("Recheck flutter_webrtc Android display integration: " + path)
+                }
+                text = text.substring(0, start) + replacement + text.substring(stop)
+            }
+            src.setText(text, "UTF-8")
+        }
+        // Force the *publisher* to use software VP8. Keep hardware decoding
+        // available to viewers and preserve all of WebRTC's audio settings.
+        edit("org/webrtc/video/CustomVideoEncoderFactory.java") { replace ->
+            replace("if(forceSWCodec) {", "return softwareVideoEncoderFactory.createEncoder",
+                    'if(forceSWCodec || "VP8".equalsIgnoreCase(videoCodecInfo.name)) {\n            ')
+        }
+        edit("com/cloudwebrtc/webrtc/GetUserMediaImpl.java") { replace ->
+            replace("if (mediaProjectionData == null) {", "String trackId = stateProvider.getNextTrackUUID();", '''
+        TuoMengProjection projection = TuoMengProjection.consume();
+        if (projection == null) {
+            mediaStream.dispose();
+            resultError("getDisplayMedia", "Screen sharing requires fresh approval.", result);
+            return;
+        }
+        PeerConnectionFactory pcFactory = stateProvider.getPeerConnectionFactory();
+        try {
+            projection.start(applicationContext, pcFactory);
+        } catch (RuntimeException failure) {
+            projection.close();
+            mediaStream.dispose();
+            resultError("getDisplayMedia", "Could not start screen sharing.", result);
+            return;
+        }
+        VideoSource videoSource = projection.source;
+        VideoCapturerInfoEx info = new VideoCapturerInfoEx();
+        info.width = projection.width;
+        info.height = projection.height;
+        info.fps = projection.fps;
+        info.isScreenCapture = true;
+        info.capturer = projection.capturer;
+        VideoTrack displayTrack;
+        ''')
+        }
+    }
+}
+android.sourceSets.main.java.setSrcDirs([generated])
+tasks.named("preBuild").configure { dependsOn(prepare) }

@@ -15,6 +15,8 @@ class RtcNetworkMonitor {
     required this.onSample,
     this.publisher,
     this.onPublisherStats,
+    this.shareAudioIds,
+    this.onVideoStats,
   });
 
   final Iterable<rtc.RTCPeerConnection> Function() connections;
@@ -23,6 +25,8 @@ class RtcNetworkMonitor {
   final rtc.RTCPeerConnection? Function()? publisher;
   final void Function(List<rtc.StatsReport> stats, int? pulse)?
   onPublisherStats;
+  final Set<String> Function()? shareAudioIds;
+  final void Function(List<List<rtc.StatsReport>> reports)? onVideoStats;
   final _sampler = RtcMetricsSampler();
   final _window = <double>[];
   int? _lastSummary, _lastAlert;
@@ -85,9 +89,13 @@ class RtcNetworkMonitor {
       final pc = publisher?.call();
       final index = pc == null ? -1 : peers.indexWhere((p) => identical(p, pc));
       final pulse = index >= 0 && microphoneEnabled() ? capturePulse() : null;
-      final reports = await Future.wait(peers.map(_read));
+      final raw = await Future.wait(peers.map(_read));
       final frames = await pulse;
       if (owner != _timer) return;
+      final ids = shareAudioIds?.call();
+      final reports = ids == null || ids.isEmpty
+          ? raw
+          : raw.map((list) => withoutSharedAudio(list, ids)).toList();
       final sending = revision == _micRevision && microphoneEnabled();
       onPublisherStats?.call(
         sending && index >= 0 && identical(pc, publisher?.call())
@@ -110,6 +118,12 @@ class RtcNetworkMonitor {
       }
       onSample(sample);
       _report(sample, reports.every((s) => s.isEmpty));
+      // An optional video meter must not reset a healthy microphone sampler.
+      try {
+        onVideoStats?.call(raw);
+      } catch (e) {
+        Diagnostics.issue('videoStats', e);
+      }
     } catch (e) {
       // Missing data must not terminate a call or leave a frozen reading.
       resetSender();
@@ -122,6 +136,27 @@ class RtcNetworkMonitor {
     } finally {
       _polling = false;
     }
+  }
+
+  /// Preserve transport and codec reports while excluding the separate
+  /// loopback audio SSRC from microphone bitrate, health and loss accounting.
+  static List<rtc.StatsReport> withoutSharedAudio(
+    List<rtc.StatsReport> reports,
+    Set<String> ids,
+  ) {
+    final skip = <String>{};
+    for (final r in reports) {
+      if (ids.contains(r.values['trackIdentifier'])) skip.add(r.id);
+    }
+    for (final r in reports) {
+      if (skip.contains(r.values['mediaSourceId']) ||
+          skip.contains(r.values['trackId'])) {
+        skip.add(r.id);
+      }
+    }
+    return reports.where((r) =>
+      !skip.contains(r.id) && !skip.contains(r.values['localId'])
+    ).toList();
   }
 
   // Missing WebRTC reports and a late timer are useful clues. A quiet room,

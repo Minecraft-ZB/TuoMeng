@@ -4,6 +4,7 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:tuomeng/core/models.dart';
 import 'package:tuomeng/core/portraits.dart';
 import 'package:tuomeng/core/room_controller.dart';
+import 'package:tuomeng/core/screen_share.dart';
 import 'package:tuomeng/core/space_client.dart';
 import 'package:tuomeng/features/dream_ui.dart';
 import 'package:tuomeng/features/room/channel_chat.dart';
@@ -84,7 +85,22 @@ class _Chat extends Fake implements SpaceClient {
   });
 }
 
+// Exercise the same toolbar geometry as a live, connected call.
+class _Sharing extends ScreenShareController {
+  @override
+  bool get connected => true;
+  @override
+  bool get canShare => true;
+}
+
 class _Call extends Fake with ChangeNotifier implements VoiceRoomController {
+  _Call() {
+    addTearDown(screenShare.dispose);
+  }
+
+  @override
+  final ScreenShareController screenShare = _Sharing();
+
   @override
   RoomConnectionPhase connectionPhase = RoomConnectionPhase.connected;
 
@@ -310,6 +326,7 @@ void main() {
         ),
       );
       await t.pumpAndSettle();
+      expect(find.byKey(const Key('share_stage')).hitTestable(), findsOneWidget);
       final grid = find.byKey(const Key('voice_members'));
       expect(
         t.widget<SingleChildScrollView>(grid).scrollDirection,

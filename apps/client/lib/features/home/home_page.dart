@@ -18,6 +18,7 @@ import '../dream_ui.dart';
 import '../room/space_panel.dart';
 import '../room/voice_network.dart';
 import '../room/voice_dock.dart';
+import '../room/share_controls.dart';
 import 'server_rail.dart';
 import 'server_order.dart';
 import 'profile_editor.dart';
@@ -1468,7 +1469,12 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
             notices: notices,
             dock: live ? _callDock : null,
           );
-    final page = content;
+    final page = Column(
+      children: [
+        if (live && bounds.maxHeight >= 230) ShareBroadcastBar(room),
+        Expanded(child: content),
+      ],
+    );
 
     // Tie the notice to this room's lifetime. A disconnect removes it
     // immediately and can never leave a dialog over the next room.
@@ -1497,6 +1503,7 @@ class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
           },
           child: Focus(autofocus: true, child: page),
         ),
+        if (live && !lobby.firstVoiceMuted) ShareLayer(room),
         if (live &&
             lobby.firstVoiceMuted &&
             room.connectionPhase == RoomConnectionPhase.connected) ...[

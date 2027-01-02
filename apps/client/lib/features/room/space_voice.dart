@@ -8,6 +8,7 @@ import 'latency.dart';
 import 'space_shared.dart';
 import 'member_actions.dart';
 import 'voice_avatar.dart';
+import 'share_controls.dart';
 
 /// Voice rooms never create a chat widget or start a message poll.
 class VoiceStage extends StatelessWidget {
@@ -59,7 +60,7 @@ class VoiceStage extends StatelessWidget {
             children: [
               if (!short && count > 0)
                 Padding(
-                  padding: EdgeInsets.fromLTRB(inset, 16, inset, 10),
+                  padding: EdgeInsets.fromLTRB(inset, 8, inset, 6),
                   child: Row(
                     children: [
                       const Icon(
@@ -76,7 +77,10 @@ class VoiceStage extends StatelessWidget {
                           fontWeight: FontWeight.w600,
                         ),
                       ),
-                      if (current && live.any((m) => !m.isLocal)) ...[
+                      if (current && room?.screenShare != null) ...[
+                        const SizedBox(width: 8),
+                        Expanded(child: ShareStageActions(room!)),
+                      ] else if (current && live.any((m) => !m.isLocal)) ...[
                         const SizedBox(width: 10),
                         const Expanded(
                           child: Text(
@@ -306,6 +310,7 @@ class VoiceStage extends StatelessWidget {
         ),
       ),
     );
+    final share = room?.screenShare;
     final info = Row(
       children: [
         if (m != null || locked)
@@ -326,6 +331,24 @@ class VoiceStage extends StatelessWidget {
                   : workspaceSubtle,
               size: compact ? 16 : 18,
             ),
+          ),
+        if (m != null && share != null && !compact)
+          ListenableBuilder(
+            listenable: share,
+            builder: (_, child) {
+              final live = m.isLocal
+                  ? share.sharing
+                  : share.streams.any((s) => s.identity == m.participantId);
+              return live
+                  ? const Padding(
+                      padding: EdgeInsets.only(left: 5),
+                      child: Tooltip(
+                        message: '正在共享屏幕',
+                        child: Icon(Icons.screen_share_rounded, size: 17, color: dreamLilac),
+                      ),
+                    )
+                  : const SizedBox.shrink();
+            },
           ),
         if (!compact) const Spacer() else const SizedBox(width: 4),
         if (m != null)

@@ -22,6 +22,9 @@ subprojects {
     // 不存在的 android-37 目录导致失败。通过官方 AGP Variant API finalizeDsl 在 DSL 锁定前
     // 补齐 compileSdkMinor = 0，确保本地 Docker 与 GitHub Actions CI 稳定构建。
     plugins.withId("com.android.library") {
+        if (project.name == "flutter_webrtc") {
+            project.apply(from = rootProject.file("screen-capture.gradle"))
+        }
         extensions.configure<LibraryAndroidComponentsExtension> {
             finalizeDsl { ext ->
                 val sdk = ext.compileSdk

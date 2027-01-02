@@ -191,6 +191,10 @@ class TuoMengApiClient {
     }
     final mergedHeaders = <String, String>{
       'X-TM-Trace': ?trace,
+      if (uri.path.endsWith('/voice') ||
+          uri.path.endsWith('/rooms') ||
+          uri.path.endsWith('/rooms/join'))
+        'X-TM-Share': '1',
       'Accept': 'application/json',
       if (body != null) 'Content-Type': 'application/json; charset=utf-8',
       ...?headers,

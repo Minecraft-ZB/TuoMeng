@@ -10,6 +10,7 @@ import '../../core/room_controller.dart';
 import '../../platform/platform_bridge.dart';
 import '../dream_ui.dart';
 import '../settings/game_settings.dart';
+import 'share_controls.dart';
 
 part 'mobile_voice_controls.dart';
 
@@ -118,6 +119,7 @@ class WorkspaceVoiceDock extends StatelessWidget {
               children: [_connection(), _channel()],
             ),
           ),
+          ShareDockButton(room, size: 36),
           _leave(36),
         ],
       ),
@@ -154,6 +156,7 @@ class WorkspaceVoiceDock extends StatelessWidget {
                 width: width < 380 ? 100 : 138,
                 child: _gain(small: true),
               ),
+            if (width >= 350) ShareDockButton(room, size: 38),
             _leave(38),
           ],
         ),
@@ -191,6 +194,7 @@ class WorkspaceVoiceDock extends StatelessWidget {
             SizedBox(width: size, child: _identity(iconOnly: true))
           else
             SizedBox(width: 90, child: _identity()),
+          if (width >= 420) ShareDockButton(room, size: size),
           ..._controls(size),
           _leave(size),
         ],

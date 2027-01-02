@@ -18,6 +18,7 @@ class DesktopFrame extends StatefulWidget {
 
 class _DesktopFrameState extends State<DesktopFrame> with WindowListener {
   bool _maximized = false;
+  bool _fullScreen = false;
   bool _focused = true;
 
   @override
@@ -48,12 +49,16 @@ class _DesktopFrameState extends State<DesktopFrame> with WindowListener {
   void onWindowFocus() => setState(() => _focused = true);
   @override
   void onWindowBlur() => setState(() => _focused = false);
+  @override
+  void onWindowEnterFullScreen() => setState(() => _fullScreen = true);
+  @override
+  void onWindowLeaveFullScreen() => setState(() => _fullScreen = false);
 
   @override
   Widget build(BuildContext context) {
     return Column(
       children: [
-        Material(
+        if (!_fullScreen) Material(
           color: railBase,
           child: SizedBox(
             height: 32,

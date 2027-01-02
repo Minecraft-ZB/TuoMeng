@@ -19,6 +19,7 @@ import 'mic_policy.dart';
 import 'microphone_flow.dart';
 import 'models.dart';
 import 'profile_store.dart';
+import 'screen_share.dart';
 
 /// 托梦语音房间与会话核心控制器。
 ///
@@ -273,6 +274,8 @@ class VoiceRoomController extends ChangeNotifier {
   String? get spaceInviteCode => _spaceCall ? _spaceInviteCode : null;
   bool get isSpaceCall => _spaceCall;
   UserProfileSettings get settings => _settings;
+  ScreenShareController? get screenShare =>
+      _liveKit is RealLiveKitAdapter ? _liveKit.screenShare : null;
   bool get initialized => _initialized;
   bool _localTest = false;
   bool get isBusy => _busy || _localTest || _leaving != null;
@@ -1573,6 +1576,24 @@ class VoiceRoomController extends ChangeNotifier {
   Future<void> retryMicrophoneSettings() async {
     if (!_disposed && isInRoom && _policy.shouldPublishMicrophone) {
       await _applyMicPolicyToLiveKit(forceRestartTrack: true);
+      _safeNotify();
+    }
+  }
+
+  Future<void> setShareQuality(ShareSettings settings) async {
+    if (_disposed) return;
+    final choice = settings.bounded(allowAudio:false);
+    _settings = _settings.copyWith(
+      shareWidth:choice.width,
+      shareHeight:choice.height,
+      shareFps:choice.fps,
+      shareKbps:choice.bitrateKbps,
+    );
+    _safeNotify();
+    try {
+      await _profileStore.save(_settings);
+    } catch (_) {
+      _statusMessage = '本次已调整共享画质，重启后可能需要重新设置';
       _safeNotify();
     }
   }

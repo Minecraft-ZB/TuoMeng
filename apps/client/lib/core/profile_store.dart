@@ -24,6 +24,10 @@ class UserProfileSettings {
     this.deafened = false,
     this.listeningLevels = const {},
     this.autoBalanceTeammates = true,
+    this.shareWidth = 1280,
+    this.shareHeight = 720,
+    this.shareFps = 30,
+    this.shareKbps = 2500,
     this.voiceQuality = VoiceQuality.standard,
     this.pttVirtualKeyCode = 0x56,
     this.pttModifiers = 0,
@@ -49,6 +53,8 @@ class UserProfileSettings {
   }) : _playbackSuppressionEnabled = playbackSuppressionEnabled;
 
   final String clientId;
+  static int _qualityValue(Object? value, int min, int max, int fallback) =>
+      value is int && value >= min && value <= max ? value : fallback;
   final String serverUrl;
   final String nickname;
   final String lastRoomName;
@@ -61,6 +67,8 @@ class UserProfileSettings {
   final bool deafened;
   final Map<String, double> listeningLevels;
   final bool autoBalanceTeammates;
+  // Remember quality only. A previous source or permission is never consent.
+  final int shareWidth, shareHeight, shareFps, shareKbps;
   final VoiceQuality voiceQuality;
   final int pttVirtualKeyCode;
   final int pttModifiers;
@@ -100,6 +108,10 @@ class UserProfileSettings {
     bool? deafened,
     Map<String, double>? listeningLevels,
     bool? autoBalanceTeammates,
+    int? shareWidth,
+    int? shareHeight,
+    int? shareFps,
+    int? shareKbps,
     VoiceQuality? voiceQuality,
     int? pttVirtualKeyCode,
     int? pttModifiers,
@@ -136,6 +148,10 @@ class UserProfileSettings {
       deafened: deafened ?? this.deafened,
       listeningLevels: listeningLevels ?? this.listeningLevels,
       autoBalanceTeammates: autoBalanceTeammates ?? this.autoBalanceTeammates,
+      shareWidth: shareWidth ?? this.shareWidth,
+      shareHeight: shareHeight ?? this.shareHeight,
+      shareFps: shareFps ?? this.shareFps,
+      shareKbps: shareKbps ?? this.shareKbps,
       voiceQuality: voiceQuality ?? this.voiceQuality,
       pttVirtualKeyCode: pttVirtualKeyCode ?? this.pttVirtualKeyCode,
       pttModifiers: pttModifiers ?? this.pttModifiers,
@@ -182,6 +198,10 @@ class UserProfileSettings {
     'deafened': deafened,
     'listeningLevels': listeningLevels,
     'autoBalanceTeammates': autoBalanceTeammates,
+    'shareWidth': shareWidth,
+    'shareHeight': shareHeight,
+    'shareFps': shareFps,
+    'shareKbps': shareKbps,
     'voiceQuality': voiceQuality.name,
     'pttVirtualKeyCode': pttVirtualKeyCode,
     'pttModifiers': pttModifiers,
@@ -225,6 +245,10 @@ class UserProfileSettings {
       manualMuted: json['manualMuted'] != false,
       deafened: json['deafened'] == true,
       autoBalanceTeammates: json['autoBalanceTeammates'] != false,
+      shareWidth: _qualityValue(json['shareWidth'], 320, 1920, 1280),
+      shareHeight: _qualityValue(json['shareHeight'], 180, 1080, 720),
+      shareFps: _qualityValue(json['shareFps'], 5, 60, 30),
+      shareKbps: _qualityValue(json['shareKbps'], 150, 16000, 2500),
       listeningLevels: {
         if (json['listeningLevels'] is Map)
           for (final e in (json['listeningLevels'] as Map).entries)

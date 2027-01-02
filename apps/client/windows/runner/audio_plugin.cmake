@@ -97,7 +97,26 @@ replace_audio("  if (capture_audio) {" [=[
     result->Error("Bad Arguments", "Desktop source unavailable");
     return;
   }
+  // Windows can deny a background process permission to steal focus.
+  // A failed Start must never look like a live, watchable screen. Start
+  // before opening loopback or registering any tracks with Flutter.
+  RTCDesktopCapturerOptions options;
+  options.show_cursor = show_cursor;
+  options.focus_window = false;
+  options.allow_wgc_window_capturer = selected->type() == kWindow;
+  options.wgc_border_required = true;
+  auto desktop_capturer =
+      base_->desktop_device_->CreateDesktopCapturerWithOptions(selected, options);
+  if (!desktop_capturer.get() ||
+      desktop_capturer->Start(uint32_t(fps)) != RTCDesktopCapturer::CS_RUNNING) {
+    result->Error("CaptureFailed", "Desktop capture could not start");
+    return;
+  }
   if (capture_audio) {]=])
+replace_audio([=[  scoped_refptr<RTCDesktopCapturer> desktop_capturer =
+      base_->desktop_device_->CreateDesktopCapturer(source, show_cursor);]=]
+    [=[  // Started and checked above.]=])
+replace_audio("  desktop_capturer->Start(uint32_t(fps));" "  // Capture already running.")
 replace_audio("CreateLoopbackCapturer(source_id);" [=[CreateLoopbackCapturer(
         selected->type() == kWindow ? source_id : std::string("display"));]=])
 set(screen_copy "${CMAKE_CURRENT_BINARY_DIR}/dreamlink_screen_capture.cc")

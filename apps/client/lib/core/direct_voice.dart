@@ -30,8 +30,8 @@ Future<lk.Room> createVoiceRoom(
   VoiceTicket ticket,
   lk.RoomOptions options, {
   required void Function() fallback,
-  }
-) async {
+  void Function()? onStream,
+}) async {
   final service = Uri.tryParse(url);
   if (!directNetwork.canPreferVoice ||
       service == null ||
@@ -42,7 +42,7 @@ Future<lk.Room> createVoiceRoom(
   // ignore: invalid_use_of_internal_member
   final engine = Engine(
     roomOptions: options,
-    connectOptions: const lk.ConnectOptions(),
+    connectOptions: const lk.ConnectOptions(autoSubscribe:false),
     peerConnectionCreate: (config, [constraints = const {}]) async {
       // Re-enumerate on each peer creation, including a full reconnect.
       final route = await directNetwork.forVoice(url);
@@ -71,6 +71,7 @@ Future<lk.Room> createVoiceRoom(
         () => ticket.connect((grant) =>
             connectVoiceStream(directNetwork.endpoint!, route, grant)),
         fallback,
+        onStream,
       );
     },
   );
@@ -125,6 +126,7 @@ class VoiceDatagramPath {
   int get port => _socket.port;
   bool get closed => _closed;
   void Function()? onUnavailable;
+  void Function()? onStream;
 
   static Future<VoiceDatagramPath> open(
     VoiceRoute route, {
@@ -183,6 +185,7 @@ class VoiceDatagramPath {
       }
       _stream = stream;
       _reportRoute('websocket');
+      onStream?.call();
       stream.listen(
         (data) {
           if (!_closed &&
@@ -481,14 +484,19 @@ class VoiceCandidateGate {
 
 class _PhysicalPeer extends RTCPeerConnectionNative {
   _PhysicalPeer(super.id, super.configuration, this.route, this.connectStream,
-      this.fallback);
+      this.fallback, this.onStream);
   final void Function() fallback;
+  final void Function()? onStream;
   final VoiceRoute route;
   final Future<WebSocket> Function() connectStream;
   late final _gate = VoiceCandidateGate(
     onFallback: fallback,
     route: route,
-    open: () => VoiceDatagramPath.open(route, connect: connectStream),
+    open: () async {
+      final path = await VoiceDatagramPath.open(route, connect: connectStream);
+      path.onStream = onStream;
+      return path;
+    },
     connected: () =>
         iceConnectionState ==
             rtc.RTCIceConnectionState.RTCIceConnectionStateCompleted ||

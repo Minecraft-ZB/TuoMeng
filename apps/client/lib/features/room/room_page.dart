@@ -9,6 +9,7 @@ import '../dream_ui.dart';
 import 'latency.dart';
 import 'voice_network.dart';
 import 'voice_avatar.dart';
+import 'share_controls.dart';
 import '../settings/settings_page.dart';
 
 /// 兼容自托管的匿名 TM- 临时房。常驻服务器只使用独立的 SpacePanelView。
@@ -205,6 +206,7 @@ class _RoomPageState extends State<RoomPage> {
             ],
           ),
         ),
+        ShareDockButton(ctrl, size: compact ? 36 : 44),
         if (invite != null && (!compact || width > 370))
           IconButton(
             tooltip: '复制服务器邀请码',
@@ -308,6 +310,7 @@ class _RoomPageState extends State<RoomPage> {
                 return Column(
                   crossAxisAlignment: CrossAxisAlignment.stretch,
                   children: [
+                    if (box.maxHeight >= 310) ShareBroadcastBar(ctrl),
                     if (box.maxHeight >= 175)
                       _header(ctrl, box.maxWidth, short)
                     else
@@ -403,7 +406,10 @@ class _RoomPageState extends State<RoomPage> {
             ),
           ),
         );
-        return page;
+        return Stack(
+          fit: StackFit.expand,
+          children: [page, SafeArea(child: ShareLayer(ctrl))],
+        );
       },
     );
   }

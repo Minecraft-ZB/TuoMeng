@@ -20,6 +20,7 @@ import 'local_voice_activity.dart';
 import 'models.dart';
 import 'rtc_network_metrics.dart';
 import 'teammate_balance.dart';
+import 'screen_share.dart';
 
 /// LiveKit 远端成员快照（来自 SFU 实时状态）。
 class LiveKitRemoteParticipantSnapshot {
@@ -115,6 +116,7 @@ abstract interface class MicrophoneHealthSource {
 /// 基于官方 `livekit_client` + `flutter_webrtc` 的真实语音房间适配器。
 class RealLiveKitAdapter
     implements LiveKitAdapter, VoiceQualityControls, MicrophoneHealthSource {
+  final screenShare = ScreenShareController();
   final _flow = MicrophoneFlow();
   String? Function()? currentTicket;
   Future<void> Function()? renewTicket;
@@ -400,6 +402,7 @@ class RealLiveKitAdapter
         }, level: 'warn');
       },
     );
+    var usingStream = false;
     final room = await createVoiceRoom(
       url,
       grant,
@@ -415,6 +418,11 @@ class RealLiveKitAdapter
         dynacast: false,
       ),
       fallback: recovery.fallback,
+      onStream: () {
+        if (_generation != generation || _intentionalDisconnect) return;
+        usingStream = true;
+        screenShare.restrictStream();
+      },
     );
     if (_generation != generation) {
       await room.dispose();
@@ -429,8 +437,10 @@ class RealLiveKitAdapter
     final clock = Stopwatch()..start();
     Diagnostics.event('voice.transport', {'phase': 'connecting'});
     try {
-      await room.connect(url, token);
+      await room.connect(url, token, connectOptions: const lk.ConnectOptions(autoSubscribe:false));
       if (!_current(room)) return;
+      screenShare.bind(room);
+      if (usingStream) screenShare.restrictStream();
       Diagnostics.event('voice.transport', {
         'phase': 'connected',
         'durationMs': clock.elapsedMilliseconds,
@@ -483,7 +493,7 @@ class RealLiveKitAdapter
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.TrackMutedEvent>((event) {
-        if (!_current(room)) return;
+        if (!_current(room) || event.publication.source != lk.TrackSource.microphone) return;
         if (event.participant == room.localParticipant) {
           _localAudioChanged.add(null);
           _flow.reset();
@@ -501,7 +511,7 @@ class RealLiveKitAdapter
         _emitRemoteParticipantsSnapshot(room);
       })
       ..on<lk.TrackUnmutedEvent>((event) {
-        if (!_current(room)) return;
+        if (!_current(room) || event.publication.source != lk.TrackSource.microphone) return;
         if (event.participant == room.localParticipant) {
           _localAudioChanged.add(null);
           _flow.reset();
@@ -509,8 +519,8 @@ class RealLiveKitAdapter
         }
         _emitRemoteParticipantsSnapshot(room);
       })
-      ..on<lk.LocalTrackPublishedEvent>((_) {
-        if (!_current(room)) return;
+      ..on<lk.LocalTrackPublishedEvent>((event) {
+        if (!_current(room) || event.publication.source != lk.TrackSource.microphone) return;
         _localAudioChanged.add(null);
         _flow.reset();
         _monitor?.resetSender();
@@ -526,7 +536,7 @@ class RealLiveKitAdapter
         unawaited(_checkMicrophone(room));
       })
       ..on<lk.TrackSubscribedEvent>((event) {
-        if (!_current(room)) return;
+        if (!_current(room) || event.publication.source == lk.TrackSource.screenShareAudio) return;
         final track = event.track;
         if (track is lk.RemoteAudioTrack) {
           unawaited(
@@ -570,7 +580,7 @@ class RealLiveKitAdapter
         }
       })
       ..on<lk.DataReceivedEvent>((event) {
-        if (!_current(room)) return;
+        if (!_current(room) || event.topic == ScreenShareController.watchTopic) return;
         if (!_dataMessagesController.isClosed) {
           _dataMessagesController.add(
             LiveKitDataMessage(
@@ -713,12 +723,15 @@ class RealLiveKitAdapter
       // ignore: invalid_use_of_internal_member
       publisher: () => room.engine.publisher?.pc,
       onPublisherStats: (stats, pulse) => _observeSender(room, stats, pulse),
+      shareAudioIds: screenShare.audioIds,
+      onVideoStats: screenShare.stats,
       microphoneEnabled: () =>
           room.localParticipant?.isMicrophoneEnabled() ?? false,
       onSample: (metrics) {
         if (identical(room, _room) && !_networkMetricsController.isClosed) {
           _directRecovery?.sample(metrics.rttMs);
           _networkMetricsController.add(metrics);
+          screenShare.network(metrics);
         }
       },
     )..start();
@@ -905,6 +918,7 @@ class RealLiveKitAdapter
       if (!identical(room.remoteParticipants[id], participant)) continue;
       for (final pub in participant.audioTrackPublications.toList()) {
         if (!_current(room)) return;
+        if(pub.source == lk.TrackSource.screenShareAudio) continue;
         if (!identical(room.remoteParticipants[id], participant) ||
             !participant.audioTrackPublications.contains(pub)) {
           continue;
@@ -973,6 +987,7 @@ class RealLiveKitAdapter
     _invalidateLevels = false;
     _lastVolumes = Map<String, double>.from(participantVolumes);
     _lastDeafened = deafened;
+    screenShare.setDeafened(deafened);
     final room = _room;
     if (room == null) {
       return;
@@ -1010,6 +1025,11 @@ class RealLiveKitAdapter
     _roomListener = null;
     final room = _room;
     _room = null;
+    try {
+      await screenShare.detach().timeout(const Duration(seconds:2));
+    } catch(e) {
+      Diagnostics.issue('mediaRelease',e);
+    }
     await listener?.dispose();
     if (room != null) {
       try {
@@ -1032,6 +1052,7 @@ class RealLiveKitAdapter
   @override
   Future<void> dispose() async {
     await disconnect();
+    screenShare.dispose();
     await _recovery.close();
     await _localAudioChanged.close();
     await _activeSpeakersController.close();

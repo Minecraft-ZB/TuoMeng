@@ -18,6 +18,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
@@ -78,6 +79,13 @@
             android:name=".TuoMengVoiceService"
             android:exported="false"
             android:foregroundServiceType="microphone|mediaPlayback"
+            android:stopWithTask="true" />
+
+        <!-- 投屏授权只在本次共享有效。结束共享不能连带关闭前台语音。 -->
+        <service
+            android:name=".TuoMengDisplayService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection"
             android:stopWithTask="true" />
 
         <!-- 仅暴露应用私有更新目录中的已验签 APK 给系统安装器 -->
