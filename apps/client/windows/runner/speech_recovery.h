@@ -396,8 +396,10 @@ class SpeechRecovery {
   float local_share = 0, voiced = 0;
   float tone = 0, independent_run = 0;
   float coherent = 0;
+  float measured_gain = 1.f;
   float MatchPlayback() {
     matched_ms = 0;
+    measured_gain = 1.f;
     local_share = voiced = 0;
     independent_run = std::max(0.f, independent_run - .09f);
     tone = std::max(0.f, tone - .08f);
@@ -451,6 +453,11 @@ class SpeechRecovery {
     // Estimate room gain from the shared component. Adjacent render
     // frames cover fractional delay, drift and early reflections.
     const float scale = std::min(4.f, similarity * norm / strengths[position]);
+    // Only use high-confidence playback matches. A loud local speaker can
+    // also raise the input/render ratio, without matching the waveform.
+    const float certain = std::clamp((similarity - .76f) * 9.f, 0.f, 1.f) *
+        std::clamp((best - .69f) * 10.f, 0.f, 1.f) * evidence;
+    measured_gain = 1.f + certain * std::max(0.f, scale - 1.f);
     float novel = 0, peak = 0;
     for (int k = 1; k < hop; ++k) {
       const float here = spectra[position][k];
@@ -595,6 +602,10 @@ class SpeechRecovery {
     } else {
       stationary = 0;
     }
+    // Do not restore playback harmonics as an interrupter when a loud
+    // acoustic copy of the speaker explains the microphone spectrum.
+    const float speaker_only = match * (1.f - local_share) *
+        std::clamp((measured_gain - 1.15f) * 2.f, 0.f, 1.f);
     const float retained =
         std::sqrt(apm_power / (mid_power + high_power + 1.f));
     residual[0] = apm[0] * (1.f - trust);
@@ -634,8 +645,10 @@ class SpeechRecovery {
             1.f + match * (1.f - trust) * (.44f * local_share -
                            .97f * leak[k] * (1.f - .32f * local_share) -
                            .84f * (1.f - leak[k]) * (1.f - local_share));
-        residual[p] *= keep;
-        residual[p + 1] *= keep;
+        const float protected_gain =
+            keep * (1.f - .94f * speaker_only * (.33f + .67f * leak[k]));
+        residual[p] *= protected_gain;
+        residual[p + 1] *= protected_gain;
       }
     }
     fft.BackwardTransform(*residual_bins, scratch.get(), true);

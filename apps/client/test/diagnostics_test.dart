@@ -123,6 +123,28 @@ void main() {
     },
   );
 
+  test('trace failures retain the stage but never the audio', () async {
+    bind();
+    await log.settle();
+    const stages = ['verify', 'notification', 'capture', 'processing', 'network'];
+    for (final stage in stages) {
+      log.record('audio.issue', {
+        'operation': 'upload',
+        'category': 'microphone',
+        'reason': stage,
+        'phase': 'failed',
+        'code': 'FORMAT',
+        'count': 3,
+        'audio': 'never-send',
+      }, level: 'warn');
+    }
+    await log.flush();
+    final rows = batches.expand(_events).map((e) => e['data'] as Map)
+        .where((e) => e['operation'] == 'upload');
+    expect(rows.map((r) => r['reason']), orderedEquals(stages));
+    expect(rows.every((r) => !r.containsKey('audio')), isTrue);
+  });
+
   Future<void> restart({String version = '0.3.9'}) async {
     log.dispose();
     await log.settle();

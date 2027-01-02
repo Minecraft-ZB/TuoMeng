@@ -330,6 +330,45 @@ void VerifyBluetoothTiming() {
           "Bluetooth interruption suppressed or echo returned");
 }
 
+// The volume of the OS mix is not an upper bound on the echo captured by
+// a nearby mic. Start a second voice during an 8 ms Bluetooth clock shift.
+void CheckSpeakerGain() {
+  auto pipe = std::make_unique<PlaybackPipeline>(EchoMode::bluetooth);
+  constexpr int frames = 1600, join = 1000;
+  std::vector<float> rendered(frames * samples), echoes(frames * samples);
+  Metrics arrival;
+  double phase = 0, second = 0;
+  for (int frame = 0; frame < frames; ++frame) {
+    Block playback{}, input{};
+    for (int i = 0; i < samples; ++i) {
+      const int t = frame * samples + i;
+      phase += (127 + (frame / 13 * 43) % 151) * 6.2831853 / 48000;
+      second += (209 + (frame / 17 * 53) % 147) * 6.2831853 / 48000;
+      float voice = 0;
+      for (int h = 1; h <= 12; ++h) {
+        voice += .014f * static_cast<float>(std::sin(h * phase)) / (h + 1);
+        if (frame >= join)
+          voice += .036f * static_cast<float>(std::sin(h * second)) / (h + 1);
+      }
+      playback[i] = rendered[t] = voice;
+      const int ref = t - 620 * 48 - std::clamp((frame - join) * 2, 0, 384);
+      const float wire = ref < 1730 ? 0.f : rendered[ref] +
+          .21f * rendered[ref - 359] - .12f * rendered[ref - 920] +
+          .18f * rendered[ref - 1730];
+      input[i] = echoes[t] = 6.f * 32768.f * std::tanh(14.f * wire) / 14.f;
+    }
+    pipe->ProcessBlock(samples, input.data(), playback, 1000 + frame * 10);
+    Require(pipe->valid, "Bluetooth capture stalled on join");
+    for (int i = 0; i < samples; ++i) {
+      const int t = frame * samples + i - latency;
+      if (t >= (join + 62) * samples && t < (join + 462) * samples)
+        arrival.Add(echoes[t], 0, input[i]);
+    }
+  }
+  std::printf("Loud speaker on join: echo %.1f dB\n", arrival.Reduction());
+  Require(arrival.Reduction() >= 36, "speaker restored as a second talker");
+}
+
 void VerifyAmbientNoise() {
   // First lock to an audible source. The same steady noise must not be
   // restored as speech when a much quieter participant starts talking.
@@ -422,6 +461,7 @@ int main() {
   VerifyRecoveryAndLevels();
   VerifyAmbientNoise();
   VerifyBluetoothTiming();
+  CheckSpeakerGain();
   RepeatedChanges(Change::voices);
   RepeatedChanges(Change::volume);
   RepeatedChanges(Change::delay);

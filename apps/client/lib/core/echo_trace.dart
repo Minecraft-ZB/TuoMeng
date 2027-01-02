@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 
+import 'diagnostics.dart';
+
 typedef EchoPost = Future<Map<String, dynamic>> Function(Map<String, Object?>);
 
 /// Only attached for the operator on a packaged Windows service. The native
@@ -16,6 +18,7 @@ class EchoTracePump {
     this.people, {
     this.control = _control,
     this.take = _take,
+    this.emit = Diagnostics.event,
   }) {
     source.addListener(sync);
     sync();
@@ -27,6 +30,25 @@ class EchoTracePump {
   final int Function() people;
   final Future<bool> Function(int) control;
   final Future<Object?> Function() take;
+  final void Function(String, Map<String, Object?>, {String level}) emit;
+  int _accepted = 0;
+
+  // Emit fixed labels only. No body, identifiers, credentials or exception text.
+  void _report(String phase, String reason, [Object? error]) {
+    emit(
+      error == null ? 'audio.state' : 'audio.issue',
+      {
+        'category': 'microphone',
+        'operation': 'upload',
+        'phase': phase,
+        'reason': reason,
+        'count': _accepted,
+        if (error != null) 'code': Diagnostics.code(error),
+      },
+      level: error == null ? 'info' : 'warn',
+    );
+  }
+
   static Future<bool> _control(int value) async =>
       await const MethodChannel(
         'tuomeng/windows_shell',
@@ -82,9 +104,11 @@ class EchoTracePump {
     final epoch = _epoch;
     bool live() => epoch == _epoch && !_disposed && sender() == _sender;
     _busy = true;
+    var stage = 'verify';
     try {
       if (_id == null) {
         if (_now < _beginAt) return;
+        _accepted = 0;
         final reply = await post({'op': 'start'});
         if (!live()) return;
         final id = reply['id'];
@@ -92,6 +116,7 @@ class EchoTracePump {
           throw const FormatException();
         }
         _id = id;
+        stage = 'notification';
         final enabled = await control(_announced == _sender ? 2 : 1);
         if (!live()) return;
         if (!enabled) throw StateError('notification');
@@ -99,12 +124,19 @@ class EchoTracePump {
         _lastAudio = _now;
         return;
       }
+      stage = 'capture';
       final data = await take();
       if (!live()) return;
       if (data == true && _now - _lastAudio < 6000) return;
       if (data is! Map) throw StateError('no frames');
+      stage = 'processing';
+      // The Windows engine can return read-only external typed data.
+      // Encode the borrowed bytes directly. Never write into an engine buffer.
       final audio = data['audio'] as Uint8List;
       final flags = data['flags'] as Uint8List;
+      if (audio.length != 24000 || flags.length != 100) {
+        throw const FormatException();
+      }
       final body = <String, Object?>{
         'op': 'chunk',
         'id': _id,
@@ -115,11 +147,16 @@ class EchoTracePump {
         'audio': base64Encode(audio),
         'flags': base64Encode(flags),
       };
-      audio.fillRange(0, audio.length, 0);
       _lastAudio = _now;
-      await post(body);
-    } catch (_) {
+      stage = 'network';
+      final confirmation = await post(body);
+      if (!live()) return;
+      if (confirmation['ok'] != true) throw const FormatException();
+      ++_accepted;
+      if (_accepted == 1 || _accepted % 60 == 0) _report('success', 'capture');
+    } catch (error) {
       if (live()) {
+        _report('failed', stage, error);
         // Leave voice alone if diagnostics are unavailable or congested.
         _beginAt = _now + 15000;
         _stop();

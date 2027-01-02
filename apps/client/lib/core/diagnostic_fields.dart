@@ -220,6 +220,7 @@ final _enums = <String, Set<String>>{
     'signal',
     'media_absent',
     'capture',
+    'processing',
     'sender',
     'noPackets',
     'mic_stalled',
