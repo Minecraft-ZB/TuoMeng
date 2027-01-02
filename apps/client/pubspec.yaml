@@ -2,7 +2,7 @@ name: tuomeng
 description: "托梦（TuoMeng）开源低延迟多端语音聊天软件"
 publish_to: 'none'
 
-version: 0.4.4+28
+version: 0.4.5+29
 
 environment:
   sdk: ">=3.10.0 <4.0.0"

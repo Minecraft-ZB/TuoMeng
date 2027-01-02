@@ -1,0 +1,105 @@
+import 'dart:async';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:tuomeng/core/echo_trace.dart';
+
+void main() {
+  testWidgets('stop on mute and never send a late result to another room', (
+    tester,
+  ) async {
+    final session = ValueNotifier<String?>(null);
+    final control = <int>[];
+    final posts = <Map<String, Object?>>[];
+    final pending = Completer<Object?>();
+    final bytes = Uint8List(24000);
+    var read = 0;
+    final pump = EchoTracePump(
+      session,
+      () => session.value,
+      (body) async {
+        posts.add(body);
+        return {'id': 'abcd' * 6};
+      },
+      () => 3,
+      control: (cmd) async {
+        control.add(cmd);
+        return true;
+      },
+      take: () async {
+        if (read++ > 0) return pending.future;
+        return {
+          'age': 1000,
+          'seq': 1,
+          'capture': 42,
+          'render': 12,
+          'delay': 512,
+          'margin': 20,
+          'gain': 100,
+          'audio': bytes,
+          'flags': Uint8List(100),
+        };
+      },
+    );
+    expect(posts, isEmpty);
+    session.value = 'first';
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 410));
+    expect(posts.last['members'], 3);
+    expect((posts.last['audio']! as String).length, 32000);
+    await tester.pump(const Duration(milliseconds: 410));
+    session.value = null;
+    expect(control, [1, 0]);
+    expect(posts.last['op'], 'stop');
+    session.value = 'second';
+    pending.complete(true);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 410));
+    expect(control, [1, 0, 1]);
+    expect(posts.where((p) => p['op'] == 'chunk'), hasLength(1));
+    pump.dispose();
+    expect(control.last, 0);
+    session.dispose();
+  });
+
+  testWidgets('failed operator check never starts a tap', (tester) async {
+    final source = ValueNotifier('member');
+    var calls = 0;
+    final pump = EchoTracePump(
+      source,
+      () => source.value,
+      (_) async => {},
+      () => 2,
+      control: (cmd) async {
+        calls++;
+        return true;
+      },
+    );
+    await tester.pump();
+    expect(calls, 0);
+    pump.dispose();
+    source.dispose();
+  });
+
+  testWidgets('late authorization cannot arm a muted sender', (tester) async {
+    final session = ValueNotifier<String?>('call');
+    final response = Completer<Map<String, dynamic>>();
+    var calls = 0;
+    final pump = EchoTracePump(
+      session,
+      () => session.value,
+      (_) => response.future,
+      () => 1,
+      control: (cmd) async {
+        calls++;
+        return true;
+      },
+    );
+    session.value = null;
+    response.complete({'id': 'abcd' * 6});
+    await tester.pump();
+    expect(calls, 0);
+    pump.dispose();
+    session.dispose();
+  });
+}

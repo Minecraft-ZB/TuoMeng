@@ -9,6 +9,7 @@
 #include <string>
 
 #include "capture_frame.h"
+#include "echo_trace.h"
 #include "capture_plugin.h"
 #include "microphone_activity.h"
 #include "wasapi_audio.h"
@@ -75,6 +76,7 @@ struct Capture {
       CloseHandle(worker);
     }
     if (stop) CloseHandle(stop);
+    echo_trace.Discard(meter.report.session);
     SecureZeroMemory(mono.data(), sizeof(mono));
     AcquireSRWLockExclusive(&report_lock);
     if (published.session == meter.report.session) published = {};
@@ -100,6 +102,7 @@ struct Capture {
         if (!frame.Process(tick, mono.data(), gain_percent.load())) return false;
         --flush_blocks;
       }
+      echo_trace.Discard(meter.report.session);
       frame.pipeline.Muted();
       meter.Muted(GetTickCount64());
       Publish();
@@ -126,6 +129,7 @@ struct Capture {
     // as transmitted speech, and drain pending lookahead on the next tap.
     if (!track->enabled()) {
       packet_muted = true;
+      echo_trace.Discard(meter.report.session);
       frame.pipeline.Muted();
       meter.Muted(GetTickCount64());
       Publish();
@@ -141,8 +145,17 @@ struct Capture {
     meter.Observe(frame.pipeline.power, GetTickCount64(), speaking,
                   frame.pipeline.recognized, frame.pipeline.delay.load());
     Publish();
-    if (Starting() && track->enabled())
+    if (Starting() && track->enabled()) {
       source->CaptureFrame(frame.output.data(), 16, 48000, 1, 480);
+      if (echo_trace.active() && track->enabled()) {
+        const auto& p = frame.pipeline;
+        echo_trace.Push(GetTickCount64(), meter.report.session, p.reference_id,
+                        p.trace_reference.data(), mono.data(), frame.output.data(),
+                        p.coverage.samples, p.coverage.adjusted, p.delay.load(),
+                        p.margin(), meter.report.gain_percent,
+                        p.repair != CaptureRepair::none);
+      }
+    }
     return true;
   }
 

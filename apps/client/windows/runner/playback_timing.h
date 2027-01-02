@@ -27,6 +27,9 @@ class PlaybackTimeline {
       phase_ = 0;
       fresh_ = true;
     }
+    // Keep the sample clock continuous. Translate it back to the shared
+    // performance clock when reading, without inserting a gap every packet.
+    packet_offset_ = timestamp - write_at_;
     rate_ = rate;
     started_ = true;
   }
@@ -49,7 +52,10 @@ class PlaybackTimeline {
         for (int j = 0; j < kTaps; ++j)
           sample += taps[j] * history_[(cursor_ + kTaps - j) % kTaps];
       }
-      if (current_.count == 0) current_.first = write_at_;
+      if (current_.count == 0) {
+        current_.first = write_at_;
+        current_.offset = packet_offset_;
+      }
       current_.data[current_.count++] = sample;
       ++write_at_;
       if (current_.count == kChunk) End();
@@ -72,16 +78,40 @@ class PlaybackTimeline {
   // Never delay the microphone. Leave a small margin *in the past* on the
   // render side to absorb scheduling jitter, then advance at capture pace.
   // Reset to the wall clock when the capture stream has been interrupted.
-  void Read(int64_t now, int margin_ms, Block& out) {
-    const int64_t target = now - 48 * margin_ms;
-    if (!reading_ || std::abs(target - next_) > 1440) {
-      next_ = target;
-      reading_ = true;
-    }
-    const auto first = next_ - 480;
-    out.fill(0.0f);
+  struct Coverage {
+    int samples = 0;
+    bool adjusted = false;
+  };
+  Coverage Read(int64_t now, int margin_ms, Block& out) {
     auto index = read_.load(std::memory_order_relaxed);
     const auto end = write_.load(std::memory_order_acquire);
+    int64_t target = now - 48 * margin_ms;
+    bool fresh = false;
+    int64_t frontier = 0;
+    if (index != end) {
+      // The producer cannot reuse these slots until read_ is released.
+      const auto& last = slots_[(end - 1) % kSlots];
+      target -= last.offset;
+      frontier = last.first + last.count;
+      fresh = end != seen_ && std::abs(frontier - target) <= 1440;
+    }
+    seen_ = end;
+    const auto expected = next_;
+    // A 30 ms dead zone exceeds BOTH render margins. Even a few ppm of
+    // drift could previously leave us reading future samples for minutes.
+    // Ignore ordinary callback jitter, bound accumulated error to 3 ms.
+    if (!reading_ || std::abs(target - next_) > 480) {
+      next_ = target;
+    } else {
+      next_ = std::clamp(next_, target - 144, target + 144);
+    }
+    // Only follow newly delivered packets. Never keep replaying the tail
+    // when playback pauses or the capture worker has stalled.
+    if (fresh && next_ > frontier) next_ = frontier;
+    Coverage coverage{0, reading_ && expected != next_};
+    reading_ = true;
+    const auto first = next_ - 480;
+    out.fill(0.0f);
     while (index != end) {
       const auto& part = slots_[index % kSlots];
       if (part.first >= next_) break;
@@ -89,6 +119,7 @@ class PlaybackTimeline {
       const auto from = std::max(part.first, first);
       const auto to = std::min(finish, next_);
       if (from < to) {
+        coverage.samples += static_cast<int>(to - from);
         std::copy_n(part.data.data() + (from - part.first), to - from,
                     out.data() + (from - first));
       }
@@ -97,6 +128,8 @@ class PlaybackTimeline {
     }
     read_.store(index, std::memory_order_release);
     next_ += 480;
+    coverage.samples = std::min(480, coverage.samples);
+    return coverage;
   }
 
  private:
@@ -107,11 +140,14 @@ class PlaybackTimeline {
     std::array<float, kChunk> data{};
     int count = 0;
     int64_t first = 0;
+    int64_t offset = 0;
   };
   std::array<Packet, kSlots> slots_{};
   std::atomic<unsigned> write_{0};
   std::atomic<unsigned> read_{0};
   Packet current_;
+  unsigned seen_ = 0;
+  int64_t packet_offset_ = 0;
   int64_t write_at_ = 0;
   int64_t next_ = 0;
   int phase_ = 0;

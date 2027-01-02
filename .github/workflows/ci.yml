@@ -85,6 +85,9 @@ jobs:
           c++ -std=c++17 -Wall -Wextra -Werror packaging/windows/test-chat-clipboard.cpp -o "$RUNNER_TEMP/test-clipboard"
           "$RUNNER_TEMP/test-clipboard"
 
+      - name: Test operator audio isolation, expiry and revocation
+        run: node --test deploy/echo-diagnostics/service.test.mjs
+
       - name: Test the optional authenticated voice path
         working-directory: packaging/voice
         run: |

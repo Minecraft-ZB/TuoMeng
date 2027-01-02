@@ -84,6 +84,10 @@ class TuoMengApiClient {
     String server, String token, Map<String,Object?> body,
   ) => _monitorPost(server, token, 'diagnostics', body);
 
+  Future<Map<String,dynamic>> echoDiagnostic(
+    String server, String token, Map<String,Object?> body,
+  ) => _monitorPost(server, token, 'monitor/echo/write', body);
+
   Future<Uri> monitorLink(String server, String token) async {
     final reply = await _monitorPost(server, token, 'monitor/code', const {});
     final code = reply['code'];

@@ -2,6 +2,7 @@
 // No system audio. The same timeline and Process() run in the live callback.
 #include "../../apps/client/windows/runner/playback_pipeline.h"
 #include "../../apps/client/windows/runner/echo_test_audio.h"
+#include "../../apps/client/windows/runner/echo_trace.h"
 #ifdef _WIN32
 #include "../../apps/client/windows/runner/playback_suppression.h"
 #include "../../apps/client/windows/runner/echo_test.h"
@@ -59,6 +60,40 @@ void Timeline(int rate) {
   for (float x : block) assert(x == 0.0f);
 }
 
+void Drift(int margin, int sign) {
+  PlaybackTimeline t;
+  PlaybackTimeline::Block block;
+  int64_t written = 0;
+  int missed = 0, corrections = 0;
+  for (int i = 1; i <= 16000; ++i) {
+    // Accelerate relative drift; one render packet every 10 ms + 5 ms lag.
+    const int64_t now = i * 480 + sign * i / 4;
+    while (written + 480 + 240 <= now) {
+      t.Begin(written, 48000, false);
+      for (int j = 0; j < 480; ++j) t.Sample(.04f);
+      t.End();
+      written += 480;
+    }
+    const auto status = t.Read(now, margin, block);
+    if (i > 5 && status.samples < 360) ++missed;
+    if (status.adjusted) ++corrections;
+  }
+  assert(missed < 16 && corrections > 0);
+  // A valid silent stream is distinguishable from a stopped mixer.
+  for (int i = 0; i < 10; ++i) {
+    t.Begin(written, 48000, false);
+    for (int j = 0; j < 480; ++j) t.Sample(0.f);
+    t.End();
+    written += 480;
+    const auto status = t.Read(written, margin, block);
+    if (i >= 5) {
+      assert(status.samples == 480);
+      for (auto x : block) assert(x == 0);
+    }
+  }
+  assert(t.Read(written + 10000, margin, block).samples == 0);
+}
+
 void Integrated(int rate, int lag_ms, EchoMode mode) {
   auto pipeline = std::make_unique<PlaybackPipeline>(mode);
   constexpr int blocks = 620;
@@ -110,6 +145,47 @@ void Integrated(int rate, int lag_ms, EchoMode mode) {
   pipeline = std::make_unique<PlaybackPipeline>(mode);
   assert(pipeline->delay.load() == -1 && pipeline->match.load() == 0);
   assert(pipeline->last_sound.load() == 0 && pipeline->reduction.load() == -1);
+}
+void DiagnosticFrames() {
+  using tuomeng::EchoTrace;
+  auto tap = std::make_unique<EchoTrace>();
+  EchoTrace::Chunk result;
+  PlaybackTimeline::Block render;
+  render.fill(0.1f);
+  std::array<int16_t, 480> input{}, output{};
+  input.fill(-3000);
+  uint64_t now = 100;
+  auto add = [&](int count, int input_id = 5) {
+    while (count--) {
+      now += 10;
+      tap->Push(now, input_id, 23, render.data(), input.data(), output.data(),
+                480, true, 510, 20, 100, false);
+    }
+  };
+  add(100);
+  assert(!tap->Take(now, result));
+  tap->Set(true, now);
+  add(99);
+  tap->Discard(5);
+  add(1);
+  assert(!tap->Take(now, result));
+  add(99, 6);
+  assert(!tap->Take(now, result));
+  add(1, 6);
+  assert(tap->Take(now, result));
+  assert(result.capture == 6 && result.delay == 510 && result.used == 100);
+  for (auto bits : result.flags) assert(bits == 15);
+  for (int j = 0; j < 24000; j += 3) {
+    assert(result.bytes[j] >= 128 && result.bytes[j] != 255);
+    assert(result.bytes[j + 1] < 128 && result.bytes[j + 2] == 255);
+  }
+  add(401);
+  assert(tap->Take(now, result) && now - result.start <= 3000);
+  tap->Set(false, now);
+  assert(!tap->Take(now, result));
+  tap->Set(true, now);
+  add(451);
+  assert(!tap->Take(now, result) && !tap->active());
 }
 void LocalReplay() {
   using namespace tuomeng::selftest;
@@ -175,7 +251,9 @@ void LocalReplay() {
 }  // namespace
 
 int main() {
+  DiagnosticFrames();
   LocalReplay();
+  for (int sign : {-1, 1}) for (int margin : {8, 20}) Drift(margin, sign);
 #ifdef _WIN32
   assert(!tuomeng::selftest::Start("", "", "auto"));
 #ifdef TM_TEST_VOICE

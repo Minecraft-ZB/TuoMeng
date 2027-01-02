@@ -26,6 +26,8 @@ struct PlaybackPipeline {
   double before = 0, after = 0;
   uint64_t last_report = 0;
   CapturePower power{};
+  PlaybackTimeline::Coverage coverage{};
+  PlaybackTimeline::Block trace_reference{};
   CaptureRepair repair = CaptureRepair::none;
   uint64_t reference_id = 0;
   int64_t last_tick = 0;

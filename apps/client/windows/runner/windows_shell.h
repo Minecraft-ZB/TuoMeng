@@ -68,6 +68,21 @@ inline std::optional<int64_t> AvailableBytes(const std::string& path) {
   return static_cast<int64_t>(free_bytes.QuadPart);
 }
 
+inline bool TraceNotice(HWND window) {
+  NOTIFYICONDATAW data{};
+  data.cbSize = sizeof(data);
+  data.hWnd = window;
+  data.uID = 1;
+  data.uFlags = NIF_INFO;
+  data.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+  wcscpy_s(data.szInfoTitle, L"\u6258\u68a6 \u00b7 \u56de\u58f0\u8bca\u65ad\u5f55\u97f3");
+  wcscpy_s(data.szInfo,
+      L"\u6b63\u5728\u4e0a\u4f20\u9ea6\u514b\u98ce\u548c\u7535\u8111\u64ad\u653e\u58f0"
+      L"\uff0c\u5305\u62ec\u961f\u53cb\u8bed\u97f3\u3002\u4e91\u7aef\u4fdd\u7559 20 \u5206\u949f"
+      L"\uff0c\u95ed\u9ea6\u5373\u505c\u3002\u8bf7\u786e\u4fdd\u961f\u53cb\u77e5\u60c5\u3002");
+  return ::Shell_NotifyIconW(NIM_MODIFY, &data) != FALSE;
+}
+
 inline bool TrayHint(HWND window, bool mention = false) {
   NOTIFYICONDATAW data{};
   data.cbSize = sizeof(data);

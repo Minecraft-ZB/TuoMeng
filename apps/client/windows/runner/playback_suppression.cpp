@@ -21,6 +21,7 @@
 #include <utility>
 
 #include "playback_pipeline.h"
+#include "echo_trace.h"
 
 namespace tuomeng {
 namespace {
@@ -385,17 +386,20 @@ bool ProcessPlaybackFrame(PlaybackPipeline& pipeline, float* samples,
   unsigned generation = 0;
   const auto now = GetTickCount64();
   const auto status = state.load();
+  pipeline.coverage = {};
   uint64_t stream = status == State::off || status == State::headphones ? 1 : 0;
   if (status == State::ready && TryAcquireSRWLockExclusive(&session_lock)) {
     if (active && active->generation == reset_id.load()) {
       generation = active->generation;
       stream = active->stream;
       pipeline.mode = active->mode;
-      active->timeline.Read(tick, pipeline.margin(), block);
+      pipeline.coverage = active->timeline.Read(tick, pipeline.margin(), block);
       if (got_reference) *got_reference = true;
     }
     ReleaseSRWLockExclusive(&session_lock);
   }
+  if (echo_trace.active()) pipeline.trace_reference = block;
+  else pipeline.trace_reference.fill(0.f);
   pipeline.ObserveClock(tick, stream);
   const bool far_only = pipeline.ProcessBlock(480, samples, block, now);
   if (generation && TryAcquireSRWLockShared(&session_lock)) {

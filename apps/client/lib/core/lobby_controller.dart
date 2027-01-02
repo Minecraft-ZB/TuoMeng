@@ -10,6 +10,7 @@ import 'package:path/path.dart' as p;
 import 'package:url_launcher/url_launcher.dart';
 
 import 'diagnostics.dart';
+import 'echo_trace.dart';
 import 'models.dart';
 import 'portraits.dart';
 import 'room_controller.dart';
@@ -172,6 +173,7 @@ class LobbyController extends ChangeNotifier {
     this.packaged = const String.fromEnvironment('TUOMENG_DEFAULT_SERVER'),
   });
   final VoiceRoomController room;
+  EchoTracePump? _trace;
   final LoginVault vault;
   final String packaged;
   final String? executable;
@@ -272,6 +274,33 @@ class LobbyController extends ChangeNotifier {
       monitor: monitor ?? d.monitor,
       monitorLink: () => room.api.monitorLink(server, token),
     );
+    if (Platform.isWindows && d.monitor && !usingCustomService &&
+        server == InviteLinkParser.normalizeServerUrl(packaged) &&
+        Uri.tryParse(server)?.isScheme('https') == true) {
+      _trace ??= EchoTracePump(
+        room,
+        () {
+          if (_disposed || !d.monitor || !signedIn || endpoint != server ||
+              _userId != account || !room.isSpaceCall ||
+              !room.isCapturingAudio ||
+              room.connectionPhase != RoomConnectionPhase.connected) {
+            return null;
+          }
+          return room.session?.participantId;
+        },
+        (body) {
+          if (_disposed || !d.monitor || _userId != account ||
+              endpoint != server || _token == null) {
+            throw StateError('inactive');
+          }
+          return room.api.echoDiagnostic(server, _token!, body);
+        },
+        () => room.members.length,
+      );
+    } else {
+      _trace?.dispose();
+      _trace = null;
+    }
   }
 
   bool _disposed = false;
@@ -356,6 +385,8 @@ class LobbyController extends ChangeNotifier {
       endpoint.isEmpty ? start() : _run(_loadLogin);
 
   Future<void> _loadLogin() async {
+    _trace?.dispose();
+    _trace = null;
     Diagnostics.instance?.unbind();
     Diagnostics.event('account.session', {
       'phase': 'start',
@@ -837,6 +868,8 @@ class LobbyController extends ChangeNotifier {
     if (_userId != null) {
       unawaited(ChatCache.clear(ChatCache.owner(endpoint, _userId!)));
     }
+    _trace?.dispose();
+    _trace = null;
     Diagnostics.instance?.unbind();
     activeSpace = null;
     activeChannel = 'default';
@@ -1187,6 +1220,8 @@ class LobbyController extends ChangeNotifier {
 
   @override
   void dispose() {
+    _trace?.dispose();
+    _trace = null;
     Diagnostics.instance?.unbind();
     _disposed = true;
     _poll = null;

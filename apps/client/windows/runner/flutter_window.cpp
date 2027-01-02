@@ -12,6 +12,7 @@
 #ifdef TUOMENG_USE_APM
 #include "acoustic_processor.h"
 #include "capture_diagnostics.h"
+#include "echo_trace.h"
 #endif
 #include "windows_cue.h"
 #include "playback_suppression.h"
@@ -181,6 +182,26 @@ void HandleAudioMethod(const flutter::MethodCall<Value>& call,
     return;
   }
 #ifdef TUOMENG_USE_APM
+  if (call.method_name() == "takeEchoTrace") {
+    tuomeng::EchoTrace::Chunk block;
+    const auto now = GetTickCount64();
+    if (!tuomeng::echo_trace.Take(now, block)) {
+      result->Success(Value(tuomeng::echo_trace.active()));
+      return;
+    }
+    result->Success(Value(flutter::EncodableMap{
+        {Value("seq"), Value(block.seq)},
+        {Value("age"), Value(static_cast<int>(now - block.start))},
+        {Value("capture"), Value(block.capture)},
+        {Value("render"), Value(static_cast<int64_t>(block.render))},
+        {Value("delay"), Value(block.delay)},
+        {Value("margin"), Value(block.margin)},
+        {Value("gain"), Value(block.gain)},
+        {Value("flags"), Value(std::vector<uint8_t>(block.flags.begin(), block.flags.end()))},
+        {Value("audio"), Value(std::vector<uint8_t>(block.bytes.begin(), block.bytes.end()))}}));
+    SecureZeroMemory(&block, sizeof(block));
+    return;
+  }
   if (call.method_name() == "captureDiagnostics") {
     const auto info = tuomeng::ReadCaptureDiagnostics();
     result->Success(Value(flutter::EncodableMap{
@@ -272,6 +293,14 @@ bool FlutterWindow::OnCreate() {
       const auto* value = std::get_if<bool>(call.arguments());
       bool enabled = value && *value;
       reply->Success(Value(value && tuomeng::shell::Startup(&enabled)));
+#ifdef TUOMENG_USE_APM
+    } else if (method == "echoTrace") {
+      const auto* state = std::get_if<int32_t>(call.arguments());
+      const bool enabled = state && (*state == 1 || *state == 2);
+      const bool accepted = !enabled || *state == 2 || tuomeng::shell::TraceNotice(GetHandle());
+      tuomeng::echo_trace.Set(enabled && accepted, GetTickCount64());
+      reply->Success(Value(accepted));
+#endif
     } else if (method == "trayHint" || method == "mention") {
       reply->Success(Value(tuomeng::shell::TrayHint(GetHandle(), method == "mention")));
     } else if (method == "freeBytes") {
@@ -396,6 +425,9 @@ void FlutterWindow::OnDestroy() {
       network_channel_->SetMethodCallHandler(nullptr);
       network_channel_.reset();
     }
+#ifdef TUOMENG_USE_APM
+    tuomeng::echo_trace.Set(false, GetTickCount64());
+#endif
     if (audio_channel_) {
       audio_channel_->SetMethodCallHandler(nullptr);
       audio_channel_.reset();
